@@ -1,9 +1,10 @@
 // Boots a Linux vmlinux on one vCPU with its console on ttyS0:
 //
-//     firecracker VMLINUX [--initrd FILE] [--drive FILE] [CMDLINE]
+//     firecracker VMLINUX [--initrd FILE] [--drive FILE] [--tap NAME] [CMDLINE]
 //
 // --drive attaches a disk image as a virtio block device, /dev/vda; with
-// no CMDLINE, it is the root file system.
+// no CMDLINE, it is the root file system. --tap attaches a TAP device on
+// the host as a virtio network device, MAC 06:00:AC:10:00:02.
 // The interrupt controllers and the PIT are KVM's; this handles the VM
 // exits for the serial port and the i8042 reset that `reboot=k` uses.
 // Standard input goes to the serial port; on a terminal, raw, with ^A x to
@@ -17,11 +18,14 @@ const console = @import("console.egg")
 const input = @import("input.egg")
 const virtio = @import("virtio.egg")
 const acpi = @import("acpi.egg")
+const vnet = @import("net.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
 const DEFAULT_CMDLINE = "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd"
 const ROOT_CMDLINE = " root=/dev/vda rw"
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE] [CMDLINE]"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE] [--tap NAME] [CMDLINE]"
+// Frames from the TAP device waiting for the guest's receive buffers.
+const RX_FRAMES = 256
 
 const I8042_COMMAND = 0x64
 const I8042_RESET: u64 = 0xfe
@@ -34,21 +38,24 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     }
     var initrd = ""
     var drive = ""
+    var tap = ""
     var cmdline = ""
     // Given, even as "": the defaults are only for no CMDLINE at all.
     var have_cmdline = false
     var i = 2
     while (i < args.len()) {
         const arg = args.get(i)
-        if (arg == "--initrd" or arg == "--drive") {
+        if (arg == "--initrd" or arg == "--drive" or arg == "--tap") {
             if (i + 1 == args.len()) {
                 io.eprint(USAGE)
                 return
             }
             if (arg == "--initrd") {
                 initrd = args.get(i + 1)
-            } else {
+            } else if (arg == "--drive") {
                 drive = args.get(i + 1)
+            } else {
+                tap = args.get(i + 1)
             }
             i = i + 2
         } else {
@@ -69,12 +76,12 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    run(io, files, a, threads, args.get(1), initrd, drive, full) catch |e| {
+    run(io, files, a, threads, args.get(1), initrd, drive, tap, full) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
 
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drive: str, cmdline: str) !void {
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drive: str, tap: str, cmdline: str) !void {
     const start = time.monotonic()
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
@@ -96,7 +103,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
     try boot.write_boot_data(mem, a, cmdline, initrd_addr, initrd_size)
     // The ACPI tables, and the RSDP's address in the zero page's
     // acpi_rsdp_addr.
-    const rsdp = try acpi.write_tables(mem, a, @len(drive) > 0)
+    const rsdp = try acpi.write_tables(mem, a, @len(drive) > 0, @len(tap) > 0)
     try mem.write_le(boot.ZERO_PAGE_START + 0x070, 8, rsdp)
     var blk = virtio.Blk.none()
     if (@len(drive) > 0) {
@@ -105,6 +112,23 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
     }
     defer blk.disk.close()
     var blk_line = false
+
+    // The network device, its frames from the TAP device on a channel, and
+    // kick: whether the receive thread may wake the guest (vnet.rx_loop).
+    var netdev = vnet.NetDevice.none()
+    if (@len(tap) > 0) {
+        netdev = vnet.NetDevice.init(try kvm.open_tap(a, tap), vnet.DEFAULT_MAC)
+        io.eprint("[vmm] tap ", tap, ": eth0, MAC 06:00:ac:10:00:02")
+    }
+    defer kvm.close_file(netdev.tap)
+    const frames = threads.channel(Buf(u8), RX_FRAMES)
+    defer frames.close()
+    const kick = threads.atomic(0)
+    defer kick.close()
+
+    if (netdev.tap >= 0) {
+        threads.spawn(vnet.rx_loop, frames.sender(), kick.clone(), a, vm, netdev.tap).detach()
+    }
 
     const vcpu = try vm.create_vcpu(0)
     const cpuid = try k.supported_cpuid(a)
@@ -195,6 +219,22 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
                     }
                     try vm.irq_line(a, virtio.IRQ, level)
                 }
+            } else if (netdev.owns(exit.addr)) {
+                // Frames waiting go in first: the interrupt handler's read
+                // of InterruptStatus finds them there. kick is set before,
+                // so a frame that comes after the draining wakes the guest,
+                // and again after, as the access may give or take buffers.
+                set_kick(kick, netdev.wants_rx(mem))
+                netdev.receive(mem, a, frames)
+                if (exit.write) {
+                    netdev.write(mem, a, frames, exit.addr, exit.size, exit.data)
+                } else {
+                    try vcpu.complete_read(exit, netdev.read(exit.addr, exit.size))
+                }
+                set_kick(kick, netdev.wants_rx(mem))
+                if (netdev.take_irq()) {
+                    try vm.irq_pulse(a, vnet.IRQ)
+                }
             } else if (!exit.write) {
                 try vcpu.complete_read(exit, 0)
             }
@@ -212,6 +252,14 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
             io.eprint("[vmm] exit reason ", exit.reason, ", detail ", exit.detail)
             return error.UnexpectedExit
         }
+    }
+}
+
+fn set_kick(kick: Atomic, on: bool) void {
+    if (on) {
+        kick.store(1)
+    } else {
+        kick.store(0)
     }
 }
 

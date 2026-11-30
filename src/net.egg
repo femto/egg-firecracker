@@ -1,0 +1,282 @@
+// A virtio network device on the virtio-mmio transport (virtq.egg), as in
+// Firecracker: one region of registers, one interrupt line, a receive
+// queue (0) and a transmit queue (1), backed by a TAP device on the host.
+//
+// It offers VERSION_1 and MAC and no offloads, so every frame is a plain
+// Ethernet frame behind the 12-byte virtio-net header, which the device
+// strips on transmit and writes, all zero but num_buffers, on receive.
+//
+// Transmit is served when the guest notifies queue 1, while its vCPU waits
+// on that exit: each frame goes to the TAP in one write. Frames from the
+// TAP come in on a thread of their own (rx.egg) and over a channel; the
+// vCPU thread puts them into the guest's receive buffers whenever the guest
+// touches the device, the interrupt handler's read of InterruptStatus
+// included. The interrupt is an edge, as in Firecracker.
+// io: the TAP device's file, written as kvm.egg declares write.
+uses io, fs, alloc, thread
+const kvm = @import("kvm.egg")
+const virtq = @import("virtq.egg")
+
+const MMIO_BASE: u64 = 0xc0001000
+const MMIO_SIZE: u64 = 0x1000
+const IRQ: u64 = 6
+
+const DEVICE_NET: u64 = 1
+const F_MAC: u64 = 1 << 5
+const FEATURES: u64 = F_MAC | virtq.F_VERSION_1
+
+const RXQ = 0
+const TXQ = 1
+
+// struct virtio_net_hdr, with num_buffers as VERSION_1 always has it:
+// flags, gso_type, hdr_len, gso_size, csum_start, csum_offset (u16s after
+// the two bytes), num_buffers.
+const HDR_LEN: u64 = 12
+const HDR_NUM_BUFFERS: u64 = 10
+// The largest frame passed on: the TAP device's MTU is far below it, and
+// without offloads no frame is bigger than 1514 bytes.
+const FRAME_MAX: u64 = 65536
+
+// Firecracker's guests take their address from the MAC: 06:00:AC:10:00:02
+// is 172.16.0.2.
+const DEFAULT_MAC: u64 = 0x020010ac0006
+
+const NetDevice = struct {
+    // The TAP device's file, written by transmit; -1 for no device.
+    tap: i32
+    // The MAC, its first byte lowest.
+    mac: u64
+    t: virtq.Transport
+    // An edge to send on IRQ, taken by the VMM after the access.
+    raise: bool
+    // Frames transmitted and received, dropped for want of room or form.
+    tx_frames: u64
+    rx_frames: u64
+    rx_dropped: u64
+
+    fn init(tap: i32, mac: u64) NetDevice {
+        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .raise = false, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0 }
+    }
+
+    fn none() NetDevice {
+        return NetDevice.init(-1, DEFAULT_MAC)
+    }
+
+    fn owns(self: NetDevice, addr: u64) bool {
+        return self.tap >= 0 and addr >= MMIO_BASE and addr < MMIO_BASE + MMIO_SIZE
+    }
+
+    fn take_irq(inout self: NetDevice) bool {
+        const r = self.raise
+        self.raise = false
+        return r
+    }
+
+    // Whether frames can go to the guest now: the driver is up and has
+    // receive buffers out. Until then a frame waits, and nothing need
+    // wake the guest for it.
+    fn wants_rx(self: NetDevice, mem: kvm.GuestMemory) bool {
+        return self.t.driver_ok() and self.t.qs[RXQ].has_avail(mem)
+    }
+
+    // A read of size bytes at addr in the region. Registers are read 4
+    // bytes at a time; the configuration space (struct virtio_net_config:
+    // the MAC, 6 bytes) at any width.
+    fn read(self: NetDevice, addr: u64, size: i64) u64 {
+        const off = addr - MMIO_BASE
+        if (off >= virtq.CONFIG) {
+            var v: u64 = 0
+            var i: u64 = 0
+            while (i < @as(u64, size) and i < 8) {
+                const at = off - virtq.CONFIG + i
+                if (at < 6) {
+                    v = v | (((self.mac >> (at * 8)) & 0xff) << (i * 8))
+                }
+                i = i + 1
+            }
+            return v
+        }
+        if (size != 4) {
+            return 0
+        }
+        return self.t.read(off)
+    }
+
+    // A write of size bytes at addr in the region: a notify of the transmit
+    // queue sends what is there; one of the receive queue means buffers to
+    // fill with frames waiting.
+    fn write(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, rx: Receiver(Buf(u8)), addr: u64, size: i64, v: u64) void {
+        const off = addr - MMIO_BASE
+        if (size != 4 or off >= virtq.CONFIG) {
+            return
+        }
+        const q = self.t.write(mem, off, v)
+        if (q == TXQ) {
+            self.transmit(mem, a)
+        } else if (q == RXQ) {
+            self.receive(mem, a, rx)
+        }
+    }
+
+    // Every frame the guest has made available on the transmit queue, to
+    // the TAP device, each chain given back with nothing written.
+    fn transmit(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator) void {
+        var done = false
+        while (true) {
+            const head = self.t.qs[TXQ].pop(mem)
+            if (head < 0) {
+                break
+            }
+            if (self.send(mem, a, @as(u64, head))) {
+                self.tx_frames = self.tx_frames + 1
+            }
+            if (!self.t.qs[TXQ].push_used(mem, @as(u64, head), 0)) {
+                return
+            }
+            done = true
+        }
+        if (done) {
+            self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+            self.raise = true
+        }
+    }
+
+    // The frame in the chain at head: its readable bytes after the header,
+    // gathered across its descriptors.
+    fn send(self: NetDevice, mem: kvm.GuestMemory, a: Allocator, head: u64) bool {
+        const q = self.t.qs[TXQ]
+        const c = q.chain(mem, head)
+        if (!c.ok or !c.ordered or c.readable <= HDR_LEN or c.readable - HDR_LEN > FRAME_MAX) {
+            return false
+        }
+        var frame = Buf(u8).empty
+        defer a.free(frame)
+        var start: u64 = 0
+        var d = head
+        var k: u64 = 0
+        while (k < c.count) {
+            const x = q.desc_at(mem, d)
+            if (x.flags & virtq.DESC_F_WRITE == 0) {
+                // This descriptor's share of bytes [HDR_LEN, readable).
+                var lo = start
+                if (lo < HDR_LEN) {
+                    lo = HDR_LEN
+                }
+                const hi = start + x.len
+                if (lo < hi) {
+                    mem.append_to(a, &frame, x.addr + (lo - start), @as(i64, hi - lo)) catch {
+                        return false
+                    }
+                }
+                start = hi
+            }
+            d = x.next
+            k = k + 1
+        }
+        return kvm.write_frame(self.tap, frame)
+    }
+
+    // Frames waiting on the channel into the guest's receive buffers, as
+    // long as there are both: each behind a header saying one buffer, and
+    // dropped when its buffer is too small or malformed.
+    fn receive(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, rx: Receiver(Buf(u8))) void {
+        var done = false
+        while (self.wants_rx(mem)) {
+            if (rx.recv_timeout(0)) |frame| {
+                defer a.free(frame)
+                const head = self.t.qs[RXQ].pop(mem)
+                if (head < 0) {
+                    self.rx_dropped = self.rx_dropped + 1
+                    break
+                }
+                var written: u64 = 0
+                if (self.put(mem, @as(u64, head), frame[0..])) {
+                    written = HDR_LEN + @as(u64, @len(frame))
+                    self.rx_frames = self.rx_frames + 1
+                } else {
+                    self.rx_dropped = self.rx_dropped + 1
+                }
+                if (!self.t.qs[RXQ].push_used(mem, @as(u64, head), written)) {
+                    return
+                }
+                done = true
+            } else {
+                break
+            }
+        }
+        if (done) {
+            self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+            self.raise = true
+        }
+    }
+
+    // The header and frame into the writable stream of the chain at head,
+    // when it holds both.
+    fn put(self: NetDevice, mem: kvm.GuestMemory, head: u64, frame: []u8) bool {
+        const q = self.t.qs[RXQ]
+        const c = q.chain(mem, head)
+        const len = HDR_LEN + @as(u64, @len(frame))
+        if (!c.ok or c.readable != 0 or c.writable < len) {
+            return false
+        }
+        var start: u64 = 0
+        var d = head
+        var k: u64 = 0
+        while (k < c.count) {
+            const x = q.desc_at(mem, d)
+            // This descriptor's share of bytes [0, len) of header and frame.
+            var hi = start + x.len
+            if (hi > len) {
+                hi = len
+            }
+            var p = start
+            while (p < hi) {
+                var b: u64 = 0
+                if (p >= HDR_LEN) {
+                    b = @as(u64, frame[@as(i64, p - HDR_LEN)])
+                } else if (p == HDR_NUM_BUFFERS) {
+                    b = 1
+                }
+                mem.write_le(x.addr + (p - start), 1, b) catch {
+                    return false
+                }
+                p = p + 1
+            }
+            start = start + x.len
+            d = x.next
+            k = k + 1
+        }
+        return true
+    }
+}
+
+// The receive side's thread: frames from the TAP device, one per read,
+// each sent over the channel to the vCPU thread. A guest idle in KVM_RUN
+// learns of them by an edge on IRQ, sent only when kick says the guest has
+// buffers for them and no edge is out already: the vCPU thread sets it,
+// this thread takes it. A frame that waits is picked up the next time the
+// guest touches the device.
+fn rx_loop(sink tx: Sender(Buf(u8)), sink kick: Atomic, a: Allocator, vm: kvm.Vm, tap: i32) void {
+    defer tx.close()
+    defer kick.close()
+    const b = a.alloc(@as(i64, FRAME_MAX), @as(u8, 0))
+    defer a.free(b)
+    while (true) {
+        const n = kvm.read_fd(tap, b)
+        if (n <= 0) {
+            return
+        }
+        var frame = a.alloc(n, @as(u8, 0))
+        var i = 0
+        while (i < n) {
+            frame[i] = b[i]
+            i = i + 1
+        }
+        tx.send(frame)
+        if (kick.swap(0) == 1) {
+            vm.irq_pulse(a, IRQ) catch {
+                return
+            }
+        }
+    }
+}

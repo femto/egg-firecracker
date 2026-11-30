@@ -1,5 +1,5 @@
 // ACPI tables, as Firecracker writes them for x86_64: the kernel learns of
-// the virtio-mmio device from them (Firecracker's CI kernels have no
+// the virtio-mmio devices from them (Firecracker's CI kernels have no
 // virtio_mmio.device= on the command line), and of the interrupt
 // controllers, the serial port and the i8042.
 //
@@ -10,6 +10,7 @@
 uses alloc
 const kvm = @import("kvm.egg")
 const virtio = @import("virtio.egg")
+const vnet = @import("net.egg")
 
 const TABLES_START: u64 = 0x9fc00
 const RSDP_ADDR: u64 = 0xe0000
@@ -40,13 +41,13 @@ const IAPC_VGA_NOT_PRESENT: u64 = 1 << 2
 
 // Writes the tables, the DSDT describing the block device when there is
 // one; gives the RSDP's address.
-fn write_tables(mem: kvm.GuestMemory, a: Allocator, with_blk: bool) !u64 {
+fn write_tables(mem: kvm.GuestMemory, a: Allocator, with_blk: bool, with_net: bool) !u64 {
     var addr = TABLES_START
 
     var dsdt = Buf(u8).empty
     defer a.free(dsdt)
     header(a, &dsdt, "DSDT", 2, "EGGVDSDT")
-    dsdt_body(a, &dsdt, with_blk)
+    dsdt_body(a, &dsdt, with_blk, with_net)
     finish(&dsdt)
     const dsdt_addr = addr
     try mem.write(addr, dsdt[0..])
@@ -126,8 +127,8 @@ fn write_tables(mem: kvm.GuestMemory, a: Allocator, with_blk: bool) !u64 {
     return RSDP_ADDR
 }
 
-// The DSDT's AML: COM1, the i8042, and the block device.
-fn dsdt_body(a: Allocator, inout out: Buf(u8), with_blk: bool) void {
+// The DSDT's AML: COM1, the i8042, and the block and network devices.
+fn dsdt_body(a: Allocator, inout out: Buf(u8), with_blk: bool, with_net: bool) void {
     // Device (\_SB.COM1): an 8250 at 0x3f8 on IRQ 4.
     var com1 = Buf(u8).empty
     defer a.free(com1)
@@ -165,26 +166,34 @@ fn dsdt_body(a: Allocator, inout out: Buf(u8), with_blk: bool) void {
     name_crs(a, &ps2, ps2_res)
     device(a, &out, ps2)
 
+    // The block device's line is level-triggered (it follows its interrupt
+    // status); the network device's is an edge, as in Firecracker.
     if (with_blk) {
-        // Device (V000): virtio-mmio, its registers and its IRQ, level-
-        // triggered.
-        var v = Buf(u8).empty
-        defer a.free(v)
-        a.append_str(&v, "V000")
-        name_str(a, &v, "_HID", "LNRO0005")
-        name_int(a, &v, "_UID", 0)
-        a.append_str(&v, "\x08_CCA\x01")      // Name (_CCA, One)
-        var res = Buf(u8).empty
-        defer a.free(res)
-        put(a, &res, 0x86, 1)                 // Memory32Fixed, read/write
-        put(a, &res, 9, 2)
-        put(a, &res, 1, 1)
-        put(a, &res, virtio.MMIO_BASE, 4)
-        put(a, &res, virtio.MMIO_SIZE, 4)
-        interrupt(a, &res, virtio.IRQ, false)
-        name_crs(a, &v, res)
-        device(a, &out, v)
+        virtio_device(a, &out, "V000", 0, virtio.MMIO_BASE, virtio.MMIO_SIZE, virtio.IRQ, false)
     }
+    if (with_net) {
+        virtio_device(a, &out, "V001", 1, vnet.MMIO_BASE, vnet.MMIO_SIZE, vnet.IRQ, true)
+    }
+}
+
+// Device (name): virtio-mmio, its registers and its IRQ.
+fn virtio_device(a: Allocator, inout out: Buf(u8), name: str, uid: u64, base: u64, size: u64, irq: u64, edge: bool) void {
+    var v = Buf(u8).empty
+    defer a.free(v)
+    a.append_str(&v, name)
+    name_str(a, &v, "_HID", "LNRO0005")
+    name_int(a, &v, "_UID", uid)
+    a.append_str(&v, "\x08_CCA\x01")      // Name (_CCA, One)
+    var res = Buf(u8).empty
+    defer a.free(res)
+    put(a, &res, 0x86, 1)                 // Memory32Fixed, read/write
+    put(a, &res, 9, 2)
+    put(a, &res, 1, 1)
+    put(a, &res, base, 4)
+    put(a, &res, size, 4)
+    interrupt(a, &res, irq, edge)
+    name_crs(a, &v, res)
+    device(a, &out, v)
 }
 
 // The 36-byte header, its length and checksum left for finish.
