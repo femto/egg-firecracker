@@ -1,0 +1,364 @@
+// The virtio-mmio transport (version 2) and its split virtqueues, shared by
+// the block and network devices: the registers, feature negotiation, the
+// queues' setup, and reading descriptor chains out of guest memory.
+//
+// The queues' descriptor tables and rings are in guest memory, written by
+// the guest: every address, length, index and chain is checked, and a
+// request that fails a check fails alone, never the VMM.
+const kvm = @import("kvm.egg")
+
+// Registers, as offsets in a device's region.
+const MAGIC_VALUE: u64 = 0x000
+const VERSION: u64 = 0x004
+const DEVICE_ID: u64 = 0x008
+const VENDOR_ID: u64 = 0x00c
+const DEVICE_FEATURES: u64 = 0x010
+const DEVICE_FEATURES_SEL: u64 = 0x014
+const DRIVER_FEATURES: u64 = 0x020
+const DRIVER_FEATURES_SEL: u64 = 0x024
+const QUEUE_SEL: u64 = 0x030
+const QUEUE_NUM_MAX: u64 = 0x034
+const QUEUE_NUM: u64 = 0x038
+const QUEUE_READY: u64 = 0x044
+const QUEUE_NOTIFY: u64 = 0x050
+const INTERRUPT_STATUS: u64 = 0x060
+const INTERRUPT_ACK: u64 = 0x064
+const STATUS: u64 = 0x070
+const QUEUE_DESC_LOW: u64 = 0x080
+const QUEUE_DESC_HIGH: u64 = 0x084
+const QUEUE_DRIVER_LOW: u64 = 0x090
+const QUEUE_DRIVER_HIGH: u64 = 0x094
+const QUEUE_DEVICE_LOW: u64 = 0x0a0
+const QUEUE_DEVICE_HIGH: u64 = 0x0a4
+const CONFIG_GENERATION: u64 = 0x0fc
+const CONFIG: u64 = 0x100
+
+const MAGIC: u64 = 0x74726976          // "virt"
+const VENDOR: u64 = 0x45474721         // "!GGE"
+
+const F_VERSION_1: u64 = 1 << 32
+
+const S_FEATURES_OK: u64 = 8
+const S_DRIVER_OK: u64 = 4
+
+const INT_USED_BUFFER: u64 = 1
+
+const QUEUE_MAX: u64 = 256
+// The most queues a device here has: virtio-net's receive and transmit.
+const QUEUES_MAX: u64 = 2
+
+// struct virtq_desc: addr (u64), len (u32), flags (u16), next (u16)
+const DESC_SIZE: u64 = 16
+const DESC_F_NEXT: u64 = 1
+const DESC_F_WRITE: u64 = 2
+
+const U64_MAX: u64 = 0xffffffffffffffff
+
+// struct virtq_desc, read from the guest's table.
+const Desc = struct {
+    addr: u64
+    len: u64
+    flags: u64
+    next: u64
+}
+
+// A descriptor chain, walked and checked: its length, and its two byte
+// streams, device-readable then device-writable. ok is false for a chain
+// the device cannot use at all (one that loops, leaves the queue, or has a
+// buffer past the top of the address space).
+const Chain = struct {
+    ok: bool
+    count: u64
+    readable: u64
+    writable: u64
+    // Every readable descriptor comes before every writable one.
+    ordered: bool
+}
+
+const Queue = struct {
+    num: u64
+    ready: bool
+    desc: u64
+    avail: u64
+    used: u64
+    // The next avail ring entry to take, and the used ring's index.
+    last_avail: u64
+    used_idx: u64
+
+    fn init() Queue {
+        return Queue{ .num = 0, .ready = false, .desc = 0, .avail = 0, .used = 0, .last_avail = 0, .used_idx = 0 }
+    }
+
+    // A split virtqueue's size is a power of 2, at most QUEUE_MAX, and its
+    // descriptor table and rings lie in guest memory: once the queue is
+    // ready they stay put, so writing a completion cannot fail after the
+    // work is done.
+    fn ok(self: Queue, mem: kvm.GuestMemory) bool {
+        if (self.num == 0 or self.num > QUEUE_MAX or self.num & (self.num - 1) != 0) {
+            return false
+        }
+        const n = @as(i64, self.num)
+        // virtq_avail and virtq_used: flags, idx, the ring, then an event
+        // index.
+        return mem.offset(self.desc, n * 16) >= 0 and mem.offset(self.avail, 6 + n * 2) >= 0 and mem.offset(self.used, 6 + n * 8) >= 0
+    }
+
+    // The head of the next chain the driver has made available, taken
+    // from the ring; -1 when there is none. The avail index runs at most a
+    // queue ahead of the device; more is a broken driver, and nothing is
+    // taken. Both are 16-bit and wrap, so the distance is modulo 2^16.
+    fn pop(inout self: Queue, mem: kvm.GuestMemory) i64 {
+        if (!self.ready) {
+            return -1
+        }
+        const avail_idx = mem.read_le(self.avail + 2, 2) catch {
+            return -1
+        }
+        const ahead = (avail_idx + 0x10000 - self.last_avail) & 0xffff
+        if (ahead == 0 or ahead > self.num) {
+            return -1
+        }
+        const head = mem.read_le(self.avail + 4 + 2 * (self.last_avail % self.num), 2) catch {
+            return -1
+        }
+        self.last_avail = (self.last_avail + 1) & 0xffff
+        return @as(i64, head)
+    }
+
+    // Whether the driver has a chain available, without taking it.
+    fn has_avail(self: Queue, mem: kvm.GuestMemory) bool {
+        if (!self.ready) {
+            return false
+        }
+        const avail_idx = mem.read_le(self.avail + 2, 2) catch {
+            return false
+        }
+        const ahead = (avail_idx + 0x10000 - self.last_avail) & 0xffff
+        return ahead != 0 and ahead <= self.num
+    }
+
+    // Gives the chain at head back to the driver, len bytes written into
+    // it.
+    fn push_used(inout self: Queue, mem: kvm.GuestMemory, head: u64, len: u64) bool {
+        const entry = self.used + 4 + 8 * (self.used_idx % self.num)
+        mem.write_le(entry, 4, head) catch {
+            return false
+        }
+        mem.write_le(entry + 4, 4, len) catch {
+            return false
+        }
+        self.used_idx = (self.used_idx + 1) & 0xffff
+        mem.write_le(self.used + 2, 2, self.used_idx) catch {
+            return false
+        }
+        return true
+    }
+
+    fn desc_at(self: Queue, mem: kvm.GuestMemory, i: u64) Desc {
+        const at = self.desc + i * DESC_SIZE
+        const addr = mem.read_le(at, 8) catch 0
+        const len = mem.read_le(at + 8, 4) catch 0
+        const flags = mem.read_le(at + 12, 2) catch 0
+        const next = mem.read_le(at + 14, 2) catch 0
+        return Desc{ .addr = addr, .len = len, .flags = flags, .next = next }
+    }
+
+    // The chain at head, walked once: a chain longer than the queue loops.
+    fn chain(self: Queue, mem: kvm.GuestMemory, head: u64) Chain {
+        var c = Chain{ .ok = false, .count = 0, .readable = 0, .writable = 0, .ordered = true }
+        if (head >= self.num) {
+            return c
+        }
+        var d = head
+        while (true) {
+            const x = self.desc_at(mem, d)
+            c.count = c.count + 1
+            // A buffer that would run past the top of the address space:
+            // every offset added to an address below stays within its
+            // buffer, so none of them can overflow.
+            if (x.len > U64_MAX - x.addr) {
+                return c
+            }
+            if (x.flags & DESC_F_WRITE != 0) {
+                c.writable = c.writable + x.len
+            } else {
+                c.readable = c.readable + x.len
+                c.ordered = c.ordered and c.writable == 0
+            }
+            if (x.flags & DESC_F_NEXT == 0) {
+                break
+            }
+            if (x.next >= self.num or c.count == self.num) {
+                return c
+            }
+            d = x.next
+        }
+        c.ok = true
+        return c
+    }
+
+    // The guest address of byte pos of one of the chain's streams.
+    fn stream_addr(self: Queue, mem: kvm.GuestMemory, head: u64, count: u64, writable: bool, pos: u64) u64 {
+        var start: u64 = 0
+        var d = head
+        var k: u64 = 0
+        while (k < count) {
+            const x = self.desc_at(mem, d)
+            if ((x.flags & DESC_F_WRITE != 0) == writable) {
+                if (pos < start + x.len) {
+                    return x.addr + (pos - start)
+                }
+                start = start + x.len
+            }
+            d = x.next
+            k = k + 1
+        }
+        return 0
+    }
+}
+
+// The registers every virtio-mmio device has, its status and feature
+// negotiation, and its queues. The device adds its configuration space and
+// what it does when the driver notifies a queue.
+const Transport = struct {
+    device_id: u64
+    // What the device offers; the driver's choice must be among them, with
+    // VERSION_1.
+    features: u64
+    nq: u64
+    status: u64
+    device_features_sel: u64
+    driver_features: u64
+    driver_features_sel: u64
+    queue_sel: u64
+    qs: [2]Queue
+    interrupt_status: u64
+
+    fn init(device_id: u64, features: u64, nq: u64) Transport {
+        return Transport{ .device_id = device_id, .features = features, .nq = nq, .status = 0, .device_features_sel = 0, .driver_features = 0, .driver_features_sel = 0, .queue_sel = 0, .qs = [2]Queue{ Queue.init(), Queue.init() }, .interrupt_status = 0 }
+    }
+
+    // Back to the state before the driver found it.
+    fn reset(inout self: Transport) void {
+        self = Transport.init(self.device_id, self.features, self.nq)
+    }
+
+    fn negotiated(self: Transport, f: u64) bool {
+        return self.driver_features & f != 0
+    }
+
+    fn driver_ok(self: Transport) bool {
+        return self.status & S_DRIVER_OK != 0
+    }
+
+    // The selected queue, when it is one of the device's.
+    fn selected(self: Transport) i64 {
+        if (self.queue_sel < self.nq) {
+            return @as(i64, self.queue_sel)
+        }
+        return -1
+    }
+
+    // A 4-byte read of a register below the configuration space.
+    fn read(self: Transport, off: u64) u64 {
+        const q = self.selected()
+        if (off == MAGIC_VALUE) {
+            return MAGIC
+        } else if (off == VERSION) {
+            return 2
+        } else if (off == DEVICE_ID) {
+            return self.device_id
+        } else if (off == VENDOR_ID) {
+            return VENDOR
+        } else if (off == DEVICE_FEATURES) {
+            if (self.device_features_sel == 0) {
+                return self.features & 0xffffffff
+            } else if (self.device_features_sel == 1) {
+                return self.features >> 32
+            }
+            return 0
+        } else if (off == QUEUE_NUM_MAX) {
+            if (q >= 0) {
+                return QUEUE_MAX
+            }
+            return 0
+        } else if (off == QUEUE_READY) {
+            if (q >= 0 and self.qs[q].ready) {
+                return 1
+            }
+            return 0
+        } else if (off == INTERRUPT_STATUS) {
+            return self.interrupt_status
+        } else if (off == STATUS) {
+            return self.status
+        } else if (off == CONFIG_GENERATION) {
+            return 0
+        }
+        return 0
+    }
+
+    // A 4-byte write of a register below the configuration space; the
+    // queue the driver notified, or -1.
+    fn write(inout self: Transport, mem: kvm.GuestMemory, off: u64, v: u64) i64 {
+        const q = self.selected()
+        if (off == DEVICE_FEATURES_SEL) {
+            self.device_features_sel = v
+        } else if (off == DRIVER_FEATURES) {
+            if (self.driver_features_sel == 0) {
+                self.driver_features = (self.driver_features & 0xffffffff00000000) | v
+            } else if (self.driver_features_sel == 1) {
+                self.driver_features = (self.driver_features & 0xffffffff) | (v << 32)
+            }
+        } else if (off == DRIVER_FEATURES_SEL) {
+            self.driver_features_sel = v
+        } else if (off == QUEUE_SEL) {
+            self.queue_sel = v
+        } else if (off == STATUS) {
+            self.set_status(v)
+        } else if (off == INTERRUPT_ACK) {
+            self.interrupt_status = self.interrupt_status & ~v
+        } else if (off == QUEUE_NOTIFY) {
+            if (v < self.nq and self.driver_ok() and self.qs[@as(i64, v)].ready) {
+                return @as(i64, v)
+            }
+        } else if (q >= 0 and !self.qs[q].ready) {
+            // The queue's setup, while it is not in use.
+            if (off == QUEUE_NUM) {
+                self.qs[q].num = v
+            } else if (off == QUEUE_READY) {
+                self.qs[q].ready = v == 1 and self.qs[q].ok(mem)
+            } else if (off == QUEUE_DESC_LOW) {
+                self.qs[q].desc = (self.qs[q].desc & 0xffffffff00000000) | v
+            } else if (off == QUEUE_DESC_HIGH) {
+                self.qs[q].desc = (self.qs[q].desc & 0xffffffff) | (v << 32)
+            } else if (off == QUEUE_DRIVER_LOW) {
+                self.qs[q].avail = (self.qs[q].avail & 0xffffffff00000000) | v
+            } else if (off == QUEUE_DRIVER_HIGH) {
+                self.qs[q].avail = (self.qs[q].avail & 0xffffffff) | (v << 32)
+            } else if (off == QUEUE_DEVICE_LOW) {
+                self.qs[q].used = (self.qs[q].used & 0xffffffff00000000) | v
+            } else if (off == QUEUE_DEVICE_HIGH) {
+                self.qs[q].used = (self.qs[q].used & 0xffffffff) | (v << 32)
+            }
+        } else if (off == QUEUE_READY and q >= 0 and v == 0) {
+            self.qs[q].ready = false
+        }
+        return -1
+    }
+
+    // 0 resets; FEATURES_OK sticks only for features offered, VERSION_1
+    // among them, so the driver reading it back sees a refusal.
+    fn set_status(inout self: Transport, v: u64) void {
+        if (v == 0) {
+            self.reset()
+            return
+        }
+        var s = v
+        if (s & S_FEATURES_OK != 0 and self.status & S_FEATURES_OK == 0) {
+            if (self.driver_features & ~self.features != 0 or self.driver_features & F_VERSION_1 == 0) {
+                s = s & ~S_FEATURES_OK
+            }
+        }
+        self.status = s
+    }
+}
