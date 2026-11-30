@@ -1,0 +1,22 @@
+name: kvm-probe
+on:
+  push:
+    branches: [kvm-probe]
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04-arm, ubuntu-22.04-arm, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: host
+        run: |
+          uname -a
+          lscpu | head -20 || true
+          ls -l /dev/kvm || echo "no /dev/kvm"
+          ls /sys/module | grep -i kvm || true
+          sudo dmesg | grep -iE 'kvm|gic|hyp' | head -30 || true
+      - name: probe
+        run: sudo python3 tools/kvm_probe.py
