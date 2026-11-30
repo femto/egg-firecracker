@@ -39,8 +39,8 @@ fn table(io: Io, a: Allocator, mem: kvm.GuestMemory, addr: u64) !u64 {
     return len
 }
 
-fn dump(io: Io, a: Allocator, mem: kvm.GuestMemory, what: str, with_blk: bool) !void {
-    const rsdp = try acpi.write_tables(mem, a, with_blk)
+fn dump(io: Io, a: Allocator, mem: kvm.GuestMemory, what: str, with_blk: bool, with_net: bool) !void {
+    const rsdp = try acpi.write_tables(mem, a, with_blk, with_net)
     const sig = try signature(a, mem, rsdp, 8)
     defer a.free(sig)
     io.print(what, ": ", sig, " at ", rsdp, ", revision ", try mem.read_le(rsdp + 15, 1), ", sum of 20 ", try sum(mem, rsdp, 20), ", of 36 ", try sum(mem, rsdp, 36))
@@ -78,6 +78,7 @@ fn main(io: Io, a: Allocator) !void {
     const buf = a.alloc(MEM, @as(u8, 0))
     defer a.free(buf)
     const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
-    try dump(io, a, mem, "no drive", false)
-    try dump(io, a, mem, "with a drive", true)
+    try dump(io, a, mem, "no drive", false, false)
+    try dump(io, a, mem, "with a drive", true, false)
+    try dump(io, a, mem, "with a drive and a tap", true, true)
 }

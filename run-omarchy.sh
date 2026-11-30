@@ -8,7 +8,10 @@
 #     ./run-omarchy.sh --ubuntu        # Ubuntu from ~/fc/ubuntu-24.04.ext4 on virtio-blk
 #
 # --ubuntu boots a copy of the image, ~/fc/ubuntu-24.04.egg.ext4, made once
-# (sparse) and kept, so the guest's writes never reach the original.
+# (sparse) and kept, so the guest's writes never reach the original. When
+# tap0 exists on the VM (~/fc/setup-root.sh makes it), it is the guest's
+# eth0: 172.16.0.2, reachable from the VM as root@172.16.0.2 with
+# ~/fc/ubuntu-24.04.id_rsa.
 #
 # Overrides: OMARCHY_HOST (default femto@192.168.109.129), EGG_DIR (the Egg
 # compiler checkout, default ../egg), KERNEL (path on Omarchy).
@@ -65,6 +68,11 @@ if [ "$UBUNTU" = 1 ]; then
     # together copy once (the second finds the image when it gets the lock).
     ssh -n "$HOST" 'cd ~/fc && flock ubuntu-24.04.egg.ext4.lock sh -c "test -f ubuntu-24.04.egg.ext4 || { cp --sparse=always ubuntu-24.04.ext4 ubuntu-24.04.egg.ext4.part && mv ubuntu-24.04.egg.ext4.part ubuntu-24.04.egg.ext4; }"'
     remote="$remote --drive ~/fc/ubuntu-24.04.egg.ext4"
+    if ssh -n "$HOST" 'ip link show tap0' >/dev/null 2>&1; then
+        remote="$remote --tap tap0"
+    else
+        echo "==> no tap0 on $HOST (sudo ~/fc/setup-root.sh makes it): no network"
+    fi
 fi
 
 echo "==> booting ~/$KERNEL"

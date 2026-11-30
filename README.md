@@ -5,10 +5,10 @@ A microVM monitor in [Egg](https://github.com/femto/egg), after
 Linux KVM through `/dev/kvm` to run guests.
 
 It boots Ubuntu 24.04 from a disk image on virtio-blk to a root shell on
-the serial console.
+the serial console, with a network through a TAP device on virtio-net.
 
 `src/kvm.egg` is the only `allow unsafe` file. It wraps `open`, `ioctl`,
-`mmap`, file I/O and the terminal, and gives the rest of the VMM guest memory
+`mmap`, file I/O, TAP devices and the terminal, and gives the rest of the VMM guest memory
 and the vCPU's `kvm_run` page through bounds-checked methods, so device code
 reading guest-controlled offsets and lengths panics or fails instead of
 corrupting memory.
@@ -85,9 +85,37 @@ root@ubuntu-fc-uvm:~# reboot
 As with Firecracker, `reboot` stops the VMM; there is no guest power
 management, so `poweroff` leaves the vCPU halted.
 
+With `--tap NAME`, a TAP device on the host becomes the guest's `eth0`: a
+virtio network device at 0xc0001000 on IRQ 6, MAC 06:00:AC:10:00:02, the
+second `LNRO0005` in the DSDT. Both devices share the virtio-mmio
+transport and virtqueue code (`src/virtq.egg`). It offers `VERSION_1` and
+`MAC`, no offloads: each frame is a plain Ethernet frame behind the
+12-byte virtio-net header. Transmit is served when the guest notifies the
+queue, one `write` to the TAP per frame. Frames from the TAP come in on a
+thread of their own and over a channel, and the vCPU thread puts them into
+the guest's receive buffers whenever the guest touches the device. That
+thread wakes an idle guest with an edge on IRQ 6 only when the guest has
+buffers out and no wake is outstanding, so the guest never gets an
+interrupt it cannot account for. Firecracker's Ubuntu image sets its
+address from the MAC (`fcnet.service`): 172.16.0.2/30, with the host's
+`tap0` at 172.16.0.1.
+
+```
+$ firecracker vmlinux-6.18.62 --drive ubuntu-24.04.ext4 --tap tap0
+[vmm] tap tap0: eth0, MAC 06:00:ac:10:00:02
+...
+root@ubuntu-fc-uvm:~# ping -c 3 172.16.0.1
+3 packets transmitted, 3 received, 0% packet loss, time 2036ms
+root@ubuntu-fc-uvm:~# ip route add default via 172.16.0.1; apt-get update
+...
+Fetched 34.3 MB in 12s (2953 kB/s)
+```
+
+From the host, `ssh -i ubuntu-24.04.id_rsa root@172.16.0.2` logs in.
+
 `test/real_mode.egg` is stage 0: a vCPU running 12 bytes of real-mode code.
 
-Next: virtio-net on a TAP device.
+Next: the API, HTTP on a Unix socket, after Firecracker's.
 
 ## Running
 
@@ -97,15 +125,16 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 
 ```bash
 eggc build --release src/main.egg -o build/firecracker
-./build/firecracker vmlinux [--initrd FILE] [--drive FILE] [CMDLINE]
+./build/firecracker vmlinux [--initrd FILE] [--drive FILE] [--tap NAME] [CMDLINE]
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src
 ```
 
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
-`test/virtio_blk.egg` and `test/acpi.egg` need no KVM: the last two drive
-the block device as Linux's drivers do, on a buffer as guest memory and a
-temporary file as the disk, and follow the ACPI tables from the RSDP.
+`test/virtio_blk.egg`, `test/virtio_net.egg` and `test/acpi.egg` need no
+KVM: the virtio tests drive the devices as Linux's drivers do, on a buffer
+as guest memory, with a temporary file as the disk and a pipe as the TAP
+device, and the ACPI test follows the tables from the RSDP.
 `run-omarchy.sh [--initramfs | --ubuntu]` syncs this and the Egg compiler
 to a Linux VM over ssh, builds there and boots; `--ubuntu` boots a copy of
 Firecracker's `ubuntu-24.04.ext4`, so the guest's writes never reach the

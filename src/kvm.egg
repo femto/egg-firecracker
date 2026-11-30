@@ -41,6 +41,8 @@ extern fn uname(buf: *u8) i32 uses fs
 extern fn fcntl(fd: i32, cmd: i32, arg: i32) i32 uses fs
 extern fn unlink(path: *u8) i32 uses fs
 extern fn ftruncate(fd: i32, len: i64) i32 uses fs
+// A pipe stands in for a TAP device in tests.
+extern fn pipe(fds: *u8) i32 uses fs
 
 const O_RDWR: i32 = 2
 const O_CREAT_LINUX: i32 = 0x40
@@ -96,6 +98,13 @@ const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020AE46
 const KVM_SET_TSS_ADDR: u64 = 0xAE47
 const KVM_CREATE_IRQCHIP: u64 = 0xAE60
 const KVM_IRQ_LINE: u64 = 0x4008AE61
+// _IOW('T', 202, int): attach this file to a TUN/TAP device.
+const TUNSETIFF: u64 = 0x400454CA
+// struct ifreq: the name (16 bytes), then ifr_flags; 40 bytes in all.
+const IFREQ_SIZE = 40
+const IFNAMSIZ = 16
+const IFF_TAP: u64 = 0x0002
+const IFF_NO_PI: u64 = 0x1000
 const KVM_CREATE_PIT2: u64 = 0x4040AE77
 const KVM_RUN: u64 = 0xAE80
 const KVM_GET_REGS: u64 = 0x8090AE81
@@ -233,6 +242,55 @@ fn restore_stdin(saved: Buf(u8)) void {
 
 // Up to @len(b) bytes of standard input into b; 0 at its end, negative on
 // an error.
+// A TAP device's file: Ethernet frames, one per read or write, with no
+// packet information in front (IFF_NO_PI) and no virtio-net header.
+fn open_tap(a: Allocator, name: str) !i32 {
+    if (@len(name) == 0 or @len(name) >= IFNAMSIZ) {
+        return error.BadTapName
+    }
+    const fd = try sys(open(a.cstr("/dev/net/tun"), O_RDWR | O_CLOEXEC, 0))
+    errdefer close_fd(fd)
+    var ifr = a.alloc(IFREQ_SIZE, @as(u8, 0))
+    defer a.free(ifr)
+    var i = 0
+    while (i < @len(name)) {
+        ifr[i] = name[i]
+        i = i + 1
+    }
+    put_le(&ifr[0..], IFNAMSIZ, 2, IFF_TAP | IFF_NO_PI)
+    _ = try ioctl_buf(fd, TUNSETIFF, ifr)
+    return fd
+}
+
+// A pipe's two ends, read and write.
+const Pipe = struct {
+    r: i32
+    w: i32
+}
+
+fn make_pipe(a: Allocator) !Pipe {
+    const fds = a.alloc(8, @as(u8, 0))
+    defer a.free(fds)
+    _ = try sys(pipe(@bufPtr(fds)))
+    return Pipe{ .r = @as(i32, le(fds, 0, 4)), .w = @as(i32, le(fds, 4, 4)) }
+}
+
+// Up to @len(b) bytes from fd into b; 0 at its end, negative on an error.
+fn read_fd(fd: i32, b: Buf(u8)) i64 {
+    return read(fd, @bufPtr(b), @as(usize, @len(b)))
+}
+
+// b to fd in one write, as a TAP device takes one frame per write.
+fn write_frame(fd: i32, b: Buf(u8)) bool {
+    return write(fd, @bufPtr(b), @as(usize, @len(b))) == @len(b)
+}
+
+fn close_file(fd: i32) void {
+    if (fd >= 0) {
+        close_fd(fd)
+    }
+}
+
 fn read_stdin(b: Buf(u8)) i64 {
     return read(0, @bufPtr(b), @as(usize, @len(b)))
 }
@@ -518,6 +576,19 @@ const GuestMemory = struct {
         while (i < n) {
             @ptrAdd(self.base, off + i).* = @as(u8, x & 0xff)
             x = x >> 8
+            i = i + 1
+        }
+    }
+
+    // n bytes of guest memory at addr, added to the end of b.
+    fn append_to(self: GuestMemory, a: Allocator, inout b: Buf(u8), addr: u64, n: i64) !void {
+        const off = self.offset(addr, n)
+        if (off < 0) {
+            return error.OutOfGuestMemory
+        }
+        var i = 0
+        while (i < n) {
+            a.push(&b, @ptrAdd(self.base, off + i).*)
             i = i + 1
         }
     }
