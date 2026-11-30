@@ -220,18 +220,10 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
                     try vm.irq_line(a, virtio.IRQ, level)
                 }
             } else if (netdev.owns(exit.addr)) {
-                // Frames waiting go in first: the interrupt handler's read
-                // of InterruptStatus finds them there. kick is set before,
-                // so a frame that comes after the draining wakes the guest,
-                // and again after, as the access may give or take buffers.
-                set_kick(kick, netdev.wants_rx(mem))
-                netdev.receive(mem, a, frames)
-                if (exit.write) {
-                    netdev.write(mem, a, frames, exit.addr, exit.size, exit.data)
-                } else {
-                    try vcpu.complete_read(exit, netdev.read(exit.addr, exit.size))
+                const v = netdev.mmio(mem, a, frames, kick, exit.addr, exit.size, exit.write, exit.data)
+                if (!exit.write) {
+                    try vcpu.complete_read(exit, v)
                 }
-                set_kick(kick, netdev.wants_rx(mem))
                 if (netdev.take_irq()) {
                     try vm.irq_pulse(a, vnet.IRQ)
                 }
@@ -252,14 +244,6 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
             io.eprint("[vmm] exit reason ", exit.reason, ", detail ", exit.detail)
             return error.UnexpectedExit
         }
-    }
-}
-
-fn set_kick(kick: Atomic, on: bool) void {
-    if (on) {
-        kick.store(1)
-    } else {
-        kick.store(0)
     }
 }
 

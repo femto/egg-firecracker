@@ -102,6 +102,28 @@ const NetDevice = struct {
         return self.t.read(off)
     }
 
+    // An access the guest made, the VMM's way in: the value of a read (0
+    // for a write). Frames waiting go in before the access, so the
+    // interrupt handler's read of InterruptStatus finds them, and again
+    // after it, as the access may have turned receiving on (DRIVER_OK, or
+    // buffers notified) with frames that came before waiting. kick is set
+    // before each draining, so a frame that comes after one wakes the
+    // guest (rx_loop), and once more at the end, as buffers may be gone.
+    fn mmio(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, frames: Receiver(Buf(u8)), kick: Atomic, addr: u64, size: i64, write: bool, data: u64) u64 {
+        set_kick(kick, self.wants_rx(mem))
+        self.receive(mem, a, frames)
+        var v: u64 = 0
+        if (write) {
+            self.write(mem, a, frames, addr, size, data)
+        } else {
+            v = self.read(addr, size)
+        }
+        set_kick(kick, self.wants_rx(mem))
+        self.receive(mem, a, frames)
+        set_kick(kick, self.wants_rx(mem))
+        return v
+    }
+
     // A write of size bytes at addr in the region: a notify of the transmit
     // queue sends what is there; one of the receive queue means buffers to
     // fill with frames waiting.
@@ -247,6 +269,14 @@ const NetDevice = struct {
             k = k + 1
         }
         return true
+    }
+}
+
+fn set_kick(kick: Atomic, on: bool) void {
+    if (on) {
+        kick.store(1)
+    } else {
+        kick.store(0)
     }
 }
 

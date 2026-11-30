@@ -24,5 +24,10 @@ receive 98 into 64: used 3 id 3 len 0
   rx frames 2, dropped 1
 receive into a readable buffer: used 4 id 4 len 0
   dropped 2, rx wanted with none left: false
+before DRIVER_OK: rx used 0, kick 0
+DRIVER_OK brings the waiting frame in: used 1 id 0 len 72
+  rx frames 1, irq true, kick with the buffer used 0
+buffer posted: kick 1
+isr read with a frame waiting: 1, rx frames 2
 after reset: status 0, rx wanted false
   queue 0 ready 0
