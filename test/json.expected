@@ -1,0 +1,33 @@
+check {}: true
+check  { "a" : [1, 2.5e-3, {"b": null}], "c": true } : true
+check {"a": 1,}: false
+check {"a" 1}: false
+check {"a": 01x}: false
+check {"a": 01}: false
+check {"a": 0, "b": -0.5}: true
+check {"a": "tab	here"}: false
+check {"a": 1} {}: false
+check [1, 2]: false
+check {"a": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}: false
+check {"a": "unterminated}: false
+check {"unterminated key: false
+check {"a": {"unterminated key: false
+check {"drive_id": "rootfs", "rate_limiter": {"bandwidth": {"size": 5, "refill_time": 100}}, "path_on_host": "/srv/a\"b\\c\u00e9\n", "is_root_device": true, "is_read_only": false, "mem": -42}: true
+drive_id: [rootfs] 6 bytes
+path_on_host: [/srv/a"b\cé
+] 13 bytes
+missing: absent
+is_root_device: NotAString
+is_root_device: true
+is_read_only: false
+drive_id: NotABoolean
+mem: -42
+n: 9223372036854775807
+n: NotAnInteger
+n: -9223372036854775808
+n: NotAnInteger
+n: NotAnInteger
+n: NotAnInteger
+size: absent
+a: BadJson
+quoted "say \"hi\"\\\u000a"

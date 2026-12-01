@@ -1,0 +1,87 @@
+// The JSON reader the API uses: well-formed objects and not, members found
+// past nested values, strings with escapes, integers at their limits, and
+// lookups of the wrong type. Needs no KVM.
+uses io, alloc
+const json = @import("firecracker/json")
+
+fn show_check(io: Io, s: str) void {
+    io.print("check ", s, ": ", json.check(s))
+}
+
+fn show_str(io: Io, a: Allocator, s: str, key: str) void {
+    const v = (json.string(a, s, key) catch |e| {
+        io.print(key, ": ", @errorName(e))
+        return
+    }) orelse {
+        io.print(key, ": absent")
+        return
+    }
+    defer a.free(v)
+    io.print(key, ": [", v, "] ", @len(v), " bytes")
+}
+
+fn show_int(io: Io, s: str, key: str) void {
+    const got = json.int(s, key) catch |e| {
+        io.print(key, ": ", @errorName(e))
+        return
+    }
+    if (got) |v| {
+        io.print(key, ": ", v)
+    } else {
+        io.print(key, ": absent")
+    }
+}
+
+fn show_bool(io: Io, s: str, key: str) void {
+    const got = json.boolean(s, key) catch |e| {
+        io.print(key, ": ", @errorName(e))
+        return
+    }
+    if (got) |v| {
+        io.print(key, ": ", v)
+    } else {
+        io.print(key, ": absent")
+    }
+}
+
+fn main(io: Io, a: Allocator) void {
+    show_check(io, "{}")
+    show_check(io, " { \"a\" : [1, 2.5e-3, {\"b\": null}], \"c\": true } ")
+    show_check(io, "{\"a\": 1,}")
+    show_check(io, "{\"a\" 1}")
+    show_check(io, "{\"a\": 01x}")
+    show_check(io, "{\"a\": 01}")
+    show_check(io, "{\"a\": 0, \"b\": -0.5}")
+    show_check(io, "{\"a\": \"tab\there\"}")
+    show_check(io, "{\"a\": 1} {}")
+    show_check(io, "[1, 2]")
+    show_check(io, "{\"a\": [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}")
+    show_check(io, "{\"a\": \"unterminated}")
+    show_check(io, "{\"unterminated key")
+    show_check(io, "{\"a\": {\"unterminated key")
+
+    const body = "{\"drive_id\": \"rootfs\", \"rate_limiter\": {\"bandwidth\": {\"size\": 5, \"refill_time\": 100}}, \"path_on_host\": \"/srv/a\\\"b\\\\c\\u00e9\\n\", \"is_root_device\": true, \"is_read_only\": false, \"mem\": -42}"
+    show_check(io, body)
+    show_str(io, a, body, "drive_id")
+    show_str(io, a, body, "path_on_host")
+    show_str(io, a, body, "missing")
+    show_str(io, a, body, "is_root_device")
+    show_bool(io, body, "is_root_device")
+    show_bool(io, body, "is_read_only")
+    show_bool(io, body, "drive_id")
+    show_int(io, body, "mem")
+    show_int(io, "{\"n\": 9223372036854775807}", "n")
+    show_int(io, "{\"n\": 9223372036854775808}", "n")
+    show_int(io, "{\"n\": -9223372036854775808}", "n")
+    show_int(io, "{\"n\": -9223372036854775809}", "n")
+    show_int(io, "{\"n\": 1.5}", "n")
+    show_int(io, "{\"n\": 1e3}", "n")
+    // A key inside a nested object is not a top-level member.
+    show_int(io, body, "size")
+    show_str(io, a, "{\"a\": 1", "a")
+
+    var out = Buf(u8).empty
+    defer a.free(out)
+    json.quote(a, &out, "say \"hi\"\\\n")
+    io.print("quoted ", out)
+}

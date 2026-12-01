@@ -1,7 +1,11 @@
 // Boots a Linux vmlinux on one vCPU with its console on ttyS0:
 //
 //     firecracker VMLINUX [--initrd FILE] [--drive FILE] [--tap NAME] [CMDLINE]
+//     firecracker --api-sock PATH
 //
+// With --api-sock, the guest is configured and started through
+// Firecracker's API on a Unix socket at PATH (api.egg), which answers
+// while it runs.
 // --drive attaches a disk image as a virtio block device, /dev/vda; with
 // no CMDLINE, it is the root file system. --tap attaches a TAP device on
 // the host as a virtio network device, MAC 06:00:AC:10:00:02.
@@ -19,11 +23,12 @@ const input = @import("input.egg")
 const virtio = @import("virtio.egg")
 const acpi = @import("acpi.egg")
 const vnet = @import("net.egg")
+const api = @import("api.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
 const DEFAULT_CMDLINE = "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd"
 const ROOT_CMDLINE = " root=/dev/vda rw"
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE] [--tap NAME] [CMDLINE]"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE] [--tap NAME] [CMDLINE]\n       firecracker --api-sock PATH"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
 
@@ -34,6 +39,16 @@ const CMOS_DATA = 0x71
 fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     if (args.len() < 2) {
         io.eprint(USAGE)
+        return
+    }
+    if (args.get(1) == "--api-sock") {
+        if (args.len() != 3) {
+            io.eprint(USAGE)
+            return
+        }
+        from_api(io, files, a, threads, args.get(2)) catch |e| {
+            io.eprint("firecracker: ", @errorName(e))
+        }
         return
     }
     var initrd = ""
@@ -76,17 +91,39 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    run(io, files, a, threads, args.get(1), initrd, drive, tap, full) catch |e| {
+    run(io, files, a, threads, args.get(1), initrd, drive, tap, vnet.DEFAULT_MAC, MEM_SIZE, full) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
 
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drive: str, tap: str, cmdline: str) !void {
+// The guest as the API configures it: requests until InstanceStart, then
+// the run, with the API answering on a thread of its own.
+fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void {
+    const sock = try kvm.listen_unix(a, path)
+    defer kvm.remove_path(a, path)
+    io.eprint("[vmm] API on ", path)
+    var cfg = api.Config.init()
+    api.serve_until_start(a, sock, &cfg)
+    // Kept for the whole run, as the arguments are.
+    const line = cfg.cmdline(a)
+    const cmdline = a.leak(line)
+    a.free(line)
+    const kernel = a.leak(cfg.kernel)
+    const initrd = a.leak(cfg.initrd)
+    const drive = a.leak(cfg.drive)
+    const tap = a.leak(cfg.tap)
+    const mac = cfg.mac
+    const mem_size = cfg.mem_mib * api.MIB
+    threads.spawn(api.serve_running, cfg, a, sock).detach()
+    try run(io, files, a, threads, kernel, initrd, drive, tap, mac, mem_size, cmdline)
+}
+
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drive: str, tap: str, mac: u64, mem_size: i64, cmdline: str) !void {
     const start = time.monotonic()
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
     try vm.create_irqchip(a)
-    const mem = try vm.add_memory(a, 0, 0, MEM_SIZE)
+    const mem = try vm.add_memory(a, 0, 0, mem_size)
 
     const image = try kvm.read_file(a, kernel)
     defer a.free(image)
@@ -117,8 +154,8 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
     // kick: whether the receive thread may wake the guest (vnet.rx_loop).
     var netdev = vnet.NetDevice.none()
     if (@len(tap) > 0) {
-        netdev = vnet.NetDevice.init(try kvm.open_tap(a, tap), vnet.DEFAULT_MAC)
-        io.eprint("[vmm] tap ", tap, ": eth0, MAC 06:00:ac:10:00:02")
+        netdev = vnet.NetDevice.init(try kvm.open_tap(a, tap), mac)
+        io.eprint("[vmm] tap ", tap, ": eth0")
     }
     defer kvm.close_file(netdev.tap)
     const frames = threads.channel(Buf(u8), RX_FRAMES)
@@ -144,7 +181,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
     try vcpu.set_regs(regs)
     try vcpu.init_fpu(a)
     try vcpu.init_lapic(a)
-    io.eprint("[vmm] kernel ", kernel, ": ", @len(image), " bytes, entry ", loaded.entry, ", ", MEM_SIZE / 1024 / 1024, " MiB")
+    io.eprint("[vmm] kernel ", kernel, ": ", @len(image), " bytes, entry ", loaded.entry, ", ", mem_size / 1024 / 1024, " MiB")
     io.eprint("[vmm] cmdline: ", cmdline)
 
     // The input thread keeps its own copy of the terminal's settings, to

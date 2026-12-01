@@ -43,6 +43,18 @@ extern fn unlink(path: *u8) i32 uses fs
 extern fn ftruncate(fd: i32, len: i64) i32 uses fs
 // A pipe stands in for a TAP device in tests.
 extern fn pipe(fds: *u8) i32 uses fs
+// The API's Unix socket. struct sockaddr is bytes, as the KVM structs are.
+extern fn socket(domain: i32, kind: i32, proto: i32) i32 uses fs
+extern fn bind(fd: i32, addr: *u8, len: u32) i32 uses fs
+extern fn listen(fd: i32, backlog: i32) i32 uses fs
+extern fn accept(fd: i32, addr: *u8, len: *u8) i32 uses fs
+extern fn connect(fd: i32, addr: *u8, len: u32) i32 uses fs
+extern fn setsockopt(fd: i32, level: i32, name: i32, value: *u8, len: u32) i32 uses fs
+// A write to a socket its client closed fails (EPIPE) rather than raising
+// SIGPIPE, which would end the VMM: send with MSG_NOSIGNAL, whose value
+// differs on Linux and macOS. (Ignoring SIGPIPE would need signal(), in
+// <signal.h>, which Egg's C has on macOS, where it would clash.)
+extern fn send(fd: i32, buf: *u8, n: usize, flags: i32) i64 uses fs
 
 const O_RDWR: i32 = 2
 const O_CREAT_LINUX: i32 = 0x40
@@ -51,7 +63,21 @@ const O_CREAT_BSD: i32 = 0x200
 const O_EXCL_BSD: i32 = 0x800
 const O_CLOEXEC_BSD: i32 = 0x1000000
 const F_GETFD: i32 = 1
+const F_SETFD: i32 = 2
 const FD_CLOEXEC: i32 = 1
+const AF_UNIX: i32 = 1
+const SOCK_STREAM: i32 = 1
+// struct sockaddr_un: Linux has a 2-byte family then 108 bytes of path;
+// macOS a length byte, a family byte, then 104.
+const SUN_PATH_LINUX = 108
+const SUN_PATH_BSD = 104
+const MSG_NOSIGNAL_LINUX: i32 = 0x4000
+const MSG_NOSIGNAL_BSD: i32 = 0x80000
+// SOL_SOCKET and SO_RCVTIMEO: Linux's, then macOS's.
+const SOL_SOCKET_LINUX: i32 = 1
+const SO_RCVTIMEO_LINUX: i32 = 20
+const SOL_SOCKET_BSD: i32 = 0xffff
+const SO_RCVTIMEO_BSD: i32 = 0x1006
 const LOCK_EX: i32 = 2
 const LOCK_NB: i32 = 4
 const O_CLOEXEC: i32 = 0x80000
@@ -301,6 +327,98 @@ fn make_pipe(a: Allocator) !Pipe {
 // Up to @len(b) bytes from fd into b; 0 at its end, negative on an error.
 fn read_fd(fd: i32, b: Buf(u8)) i64 {
     return read(fd, @bufPtr(b), @as(usize, @len(b)))
+}
+
+// A Unix socket listening at path, close-on-exec. The path must not be
+// there already: as Firecracker's, a stale socket is the caller's to
+// remove.
+fn listen_unix(a: Allocator, path: str) !i32 {
+    const fd = try sys(socket(AF_UNIX, SOCK_STREAM, 0))
+    errdefer close_fd(fd)
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    const addr = try sockaddr_un(a, path)
+    defer a.free(addr)
+    _ = try sys(bind(fd, @bufPtr(addr), @as(u32, @len(addr))))
+    _ = try sys(listen(fd, 8))
+    return fd
+}
+
+// Reads on fd give up (as an error) after secs seconds with nothing.
+// struct timeval: tv_sec, then tv_usec, 16 bytes on both systems.
+fn recv_timeout(a: Allocator, fd: i32, secs: i64) void {
+    var tv = a.alloc(16, @as(u8, 0))
+    defer a.free(tv)
+    put_le(&tv[0..], 0, 8, @as(u64, secs))
+    if (on_linux(a)) {
+        _ = setsockopt(fd, SOL_SOCKET_LINUX, SO_RCVTIMEO_LINUX, @bufPtr(tv), 16)
+    } else {
+        _ = setsockopt(fd, SOL_SOCKET_BSD, SO_RCVTIMEO_BSD, @bufPtr(tv), 16)
+    }
+}
+
+// The next connection to a listening socket, close-on-exec; negative on
+// an error.
+fn accept_conn(fd: i32) i32 {
+    const c = accept(fd, null, null)
+    if (c >= 0) {
+        _ = fcntl(c, F_SETFD, FD_CLOEXEC)
+    }
+    return c
+}
+
+// A connection to the Unix socket at path: for tests, the client's side.
+fn connect_unix(a: Allocator, path: str) !i32 {
+    const fd = try sys(socket(AF_UNIX, SOCK_STREAM, 0))
+    errdefer close_fd(fd)
+    const addr = try sockaddr_un(a, path)
+    defer a.free(addr)
+    _ = try sys(connect(fd, @bufPtr(addr), @as(u32, @len(addr))))
+    return fd
+}
+
+fn sockaddr_un(a: Allocator, path: str) !Buf(u8) {
+    var room = SUN_PATH_LINUX
+    if (!on_linux(a)) {
+        room = SUN_PATH_BSD
+    }
+    if (@len(path) == 0 or @len(path) >= room) {
+        return error.BadSocketPath
+    }
+    var addr = a.alloc(2 + room, @as(u8, 0))
+    if (on_linux(a)) {
+        put_le(&addr[0..], 0, 2, @as(u64, AF_UNIX))
+    } else {
+        addr[0] = @as(u8, 2 + @len(path) + 1)
+        addr[1] = @as(u8, AF_UNIX)
+    }
+    var i = 0
+    while (i < @len(path)) {
+        addr[2 + i] = path[i]
+        i = i + 1
+    }
+    return addr
+}
+
+fn remove_path(a: Allocator, path: str) void {
+    _ = unlink(a.cstr(path))
+}
+
+// All of b to the socket fd, as it may take it in pieces; false on an
+// error, a client gone included (no SIGPIPE).
+fn send_all(a: Allocator, fd: i32, b: []u8) bool {
+    var flags = MSG_NOSIGNAL_BSD
+    if (on_linux(a)) {
+        flags = MSG_NOSIGNAL_LINUX
+    }
+    var done = 0
+    while (done < @len(b)) {
+        const n = send(fd, @ptrAdd(@strPtr(b), done), @as(usize, @len(b) - done), flags)
+        if (n <= 0) {
+            return false
+        }
+        done = done + n
+    }
+    return true
 }
 
 // b to fd in one write, as a TAP device takes one frame per write.
