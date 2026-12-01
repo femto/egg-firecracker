@@ -14,9 +14,13 @@
 uses alloc, io, fs
 const kvm = @import("kvm.egg")
 const json = @import("json.egg")
+const boot = @import("boot.egg")
 
 // A request, head and body, is no longer than this.
 const MAX_REQUEST = 65536
+// A client that has sent part of a request and then nothing for this long
+// is let go, so it cannot hold the API from the others.
+const IDLE_SECS = 5
 const MIB = 1024 * 1024
 const MEM_MIB_MIN = 128
 // Guest memory ends below the devices, from 0xc0000000.
@@ -299,6 +303,9 @@ fn boot_source(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "kernel_image_path is required.")
     }
     defer a.free(kernel)
+    if (@len(kernel) == 0) {
+        return fault(a, "kernel_image_path must not be empty.")
+    }
     // Absent or "": no initrd. boot_args given, even as "", is the
     // command line.
     const args = (json.string(a, body, "boot_args") catch {
@@ -309,6 +316,11 @@ fn boot_source(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "initrd_path must be a string.")
     }) orelse Buf(u8).empty
     defer a.free(initrd)
+    // The whole line, with the root drive's part, is checked at
+    // InstanceStart.
+    if (@len(args) >= boot.CMDLINE_MAX_SIZE) {
+        return fault(a, "boot_args is too long: it must be shorter than 2048 bytes.")
+    }
     set(a, &cfg.kernel, kernel)
     set(a, &cfg.boot_args, args)
     cfg.has_args = json.has(body, "boot_args")
@@ -353,6 +365,9 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         return fault(a, "path_on_host is required.")
     }
     defer a.free(path)
+    if (@len(path) == 0) {
+        return fault(a, "path_on_host must not be empty.")
+    }
     const root = (json.boolean(body, "is_root_device") catch {
         return fault(a, "is_root_device must be a boolean.")
     }) orelse {
@@ -389,6 +404,9 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         return fault(a, "host_dev_name is required.")
     }
     defer a.free(tap)
+    if (@len(tap) == 0) {
+        return fault(a, "host_dev_name must not be empty.")
+    }
     const mac_text = (json.string(a, body, "guest_mac") catch {
         return fault(a, "guest_mac must be a string.")
     }) orelse Buf(u8).empty
@@ -422,6 +440,13 @@ fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
         }
         if (@len(cfg.kernel) == 0) {
             return fault(a, "Cannot start the microVM without a kernel: PUT /boot-source first.")
+        }
+        // The line the kernel gets, root drive and all, within what the
+        // boot protocol takes; refused here rather than after a 204.
+        const line = cfg.cmdline(a)
+        defer a.free(line)
+        if (@len(line) >= boot.CMDLINE_MAX_SIZE) {
+            return fault(a, "The kernel command line is too long.")
         }
         cfg.started = true
         return done()
@@ -481,7 +506,7 @@ fn encode(a: Allocator, r: Reply) Buf(u8) {
     } else {
         a.append_str(&out, "400 Bad Request\r\n")
     }
-    a.append_str(&out, "Server: egg-firecracker\r\nConnection: keep-alive\r\n")
+    a.append_str(&out, "Server: egg-firecracker\r\nConnection: close\r\n")
     if (r.status != 204) {
         a.append_str(&out, "Content-Type: application/json\r\n")
     }
@@ -492,14 +517,19 @@ fn encode(a: Allocator, r: Reply) Buf(u8) {
     return out
 }
 
-// The requests on one connection, each answered, until the client closes
-// it or a request starts the guest; whether one did.
+// The requests on one connection, each answered; then it is closed, as
+// the replies say (Connection: close), so that connections are served one
+// at a time and none waits on another left open. The requests the client
+// sent together are all answered; one sent in part is waited for, but not
+// past IDLE_SECS with nothing. Whether a request started the guest.
 fn serve_conn(a: Allocator, conn: i32, inout cfg: Config) bool {
+    kvm.recv_timeout(a, conn, IDLE_SECS)
     var inbox = Buf(u8).empty
     defer a.free(inbox)
     const chunk = a.alloc(4096, @as(u8, 0))
     defer a.free(chunk)
-    while (true) {
+    var answered = false
+    while (!answered or @len(inbox) > 0) {
         const n = kvm.read_fd(conn, chunk)
         if (n <= 0) {
             return false
@@ -511,7 +541,7 @@ fn serve_conn(a: Allocator, conn: i32, inout cfg: Config) bool {
                 defer r.deinit(a)
                 const bytes = encode(a, r)
                 defer a.free(bytes)
-                _ = kvm.write_all(conn, bytes)
+                _ = kvm.send_all(a, conn, bytes)
                 return false
             }) orelse {
                 break
@@ -522,9 +552,10 @@ fn serve_conn(a: Allocator, conn: i32, inout cfg: Config) bool {
             defer r.deinit(a)
             const bytes = encode(a, r)
             defer a.free(bytes)
-            if (!kvm.write_all(conn, bytes)) {
+            if (!kvm.send_all(a, conn, bytes)) {
                 return false
             }
+            answered = true
             if (cfg.started and !was) {
                 return true
             }

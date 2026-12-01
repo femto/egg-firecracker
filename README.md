@@ -138,9 +138,9 @@ headers that clash with the externs here:
 ```
 $ firecracker --api-sock /tmp/fc.sock &
 $ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/boot-source \
-      -d '{"kernel_image_path": "vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 pci=off"}'
+      -d '{"kernel_image_path": "vmlinux-6.18.62", "boot_args": "console=ttyS0 reboot=k panic=1 pci=off"}'
 $ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/drives/rootfs \
-      -d '{"drive_id": "rootfs", "path_on_host": "ubuntu.ext4", "is_root_device": true}'
+      -d '{"drive_id": "rootfs", "path_on_host": "ubuntu-24.04.ext4", "is_root_device": true}'
 $ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/network-interfaces/eth0 \
       -d '{"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": "06:00:AC:10:00:02"}'
 $ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/machine-config \

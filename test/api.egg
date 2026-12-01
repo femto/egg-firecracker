@@ -1,12 +1,13 @@
 // Firecracker's API as the VMM serves it: requests taken out of the bytes
 // a connection sent (pipelined, partial, too large), each route and its
-// errors, the configuration they build, and a round trip over a real Unix
-// socket that ends with InstanceStart. Needs no KVM.
+// errors, the configuration they build, and round trips over a real Unix
+// socket: one that ends with InstanceStart, a client gone before its
+// reply, and one that stalls. Needs no KVM.
 uses io, alloc, fs
 const kvm = @import("firecracker/kvm")
 const api = @import("firecracker/api")
 
-fn request(a: Allocator, inout inbox: Buf(u8), method: str, path: str, body: str) void {
+fn request(a: Allocator, inout inbox: Buf(u8), method: str, path: str, body: []u8) void {
     a.append_str(&inbox, method)
     a.append_str(&inbox, " ")
     a.append_str(&inbox, path)
@@ -37,7 +38,7 @@ fn answer_all(io: Io, a: Allocator, inout inbox: Buf(u8), inout cfg: api.Config)
     }
 }
 
-fn one(io: Io, a: Allocator, inout cfg: api.Config, method: str, path: str, body: str) void {
+fn one(io: Io, a: Allocator, inout cfg: api.Config, method: str, path: str, body: []u8) void {
     var inbox = Buf(u8).empty
     defer a.free(inbox)
     request(a, &inbox, method, path, body)
@@ -57,13 +58,16 @@ fn main(io: Io, a: Allocator) !void {
     answer_all(io, a, &inbox, &cfg)
 
     one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": 7}")
+    one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": \"\"}")
     one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": \"/fc/vmlinux\",}")
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"other\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true}")
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true, \"is_read_only\": true}")
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\"}")
+    one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"\", \"is_root_device\": true}")
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true, \"is_read_only\": false, \"rate_limiter\": {\"bandwidth\": {\"size\": 1}}}")
     one(io, a, &cfg, "PUT", "/drives/data", "{\"drive_id\": \"data\", \"path_on_host\": \"/fc/d.ext4\", \"is_root_device\": false}")
     one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\", \"guest_mac\": \"06:00:AC:10:00\"}")
+    one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"\"}")
     one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\", \"guest_mac\": \"06:00:ac:10:00:03\"}")
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 1024}")
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 64}")
@@ -96,6 +100,35 @@ fn main(io: Io, a: Allocator) !void {
     defer a.free(dflt)
     io.print("no boot_args: cmdline [", dflt, "]")
 
+    // boot_args too long; and long enough that the root drive's
+    // root=/dev/vda rw takes the line past the boot protocol's 2048:
+    // refused at InstanceStart, not after it.
+    var long = api.Config.init()
+    defer long.deinit(a)
+    var body = Buf(u8).empty
+    defer a.free(body)
+    a.append_str(&body, "{\"kernel_image_path\": \"/k\", \"boot_args\": \"")
+    var k = 0
+    while (k < 2048) {
+        a.push(&body, 'x')
+        k = k + 1
+    }
+    a.append_str(&body, "\"}")
+    one(io, a, &long, "PUT", "/boot-source", body)
+    a.resize(&body, 0, 0)
+    a.append_str(&body, "{\"kernel_image_path\": \"/k\", \"boot_args\": \"")
+    k = 0
+    while (k < 2040) {
+        a.push(&body, 'x')
+        k = k + 1
+    }
+    a.append_str(&body, "\"}")
+    one(io, a, &long, "PUT", "/boot-source", body)
+    one(io, a, &long, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/r\", \"is_root_device\": true}")
+    one(io, a, &long, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &long, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/r\", \"is_root_device\": false}")
+    one(io, a, &long, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+
     // Partial requests wait; a body past the limit is refused.
     var part = Buf(u8).empty
     defer a.free(part)
@@ -115,7 +148,7 @@ fn main(io: Io, a: Allocator) !void {
     answer_all(io, a, &junk, &bare)
 
     // A real Unix socket: a client sends two requests, and the server
-    // answers both and returns on InstanceStart.
+    // answers both, closes the connection, and returns on InstanceStart.
     const path = "/tmp/egg-firecracker-api-test.sock"
     kvm.remove_path(a, path)
     const sock = try kvm.listen_unix(a, path)
@@ -127,24 +160,54 @@ fn main(io: Io, a: Allocator) !void {
     defer a.free(out)
     request(a, &out, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
     request(a, &out, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
-    _ = kvm.write_all(client, out)
+    _ = kvm.send_all(a, client, out)
     var served = api.Config.init()
     defer served.deinit(a)
     api.serve_until_start(a, sock, &served)
-    const reply = a.alloc(4096, @as(u8, 0))
-    defer a.free(reply)
-    const n = kvm.read_fd(client, reply)
-    io.print("socket: started ", served.started, ", kernel ", served.kernel, ", reply ", n, " bytes:")
-    // The replies, their CRs left out, so this file's expected output is
-    // plain lines.
+    // Read until the server closes: the replies may come in pieces.
     var shown = Buf(u8).empty
     defer a.free(shown)
-    var i = 0
-    while (i < n) {
-        if (reply[i] != '\r') {
-            a.push(&shown, reply[i])
+    const reply = a.alloc(64, @as(u8, 0))
+    defer a.free(reply)
+    var total = 0
+    while (true) {
+        const n = kvm.read_fd(client, reply)
+        if (n <= 0) {
+            break
         }
-        i = i + 1
+        total = total + n
+        // CRs left out, so this file's expected output is plain lines.
+        var i = 0
+        while (i < n) {
+            if (reply[i] != '\r') {
+                a.push(&shown, reply[i])
+            }
+            i = i + 1
+        }
     }
+    io.print("socket: started ", served.started, ", kernel ", served.kernel, ", reply ", total, " bytes:")
     io.print(shown)
+
+    // A client gone before its reply: the write fails (EPIPE), raising no
+    // SIGPIPE, and this process goes on.
+    const gone = try kvm.connect_unix(a, path)
+    var get = Buf(u8).empty
+    defer a.free(get)
+    request(a, &get, "GET", "/", "")
+    _ = kvm.send_all(a, gone, get)
+    kvm.close_file(gone)
+    const c1 = kvm.accept_conn(sock)
+    var cfg2 = api.Config.init()
+    defer cfg2.deinit(a)
+    io.print("client gone: started ", api.serve_conn(a, c1, &cfg2), ", and this process is still here")
+    kvm.close_file(c1)
+
+    // A client that sends part of a request and stalls is let go after
+    // the idle time, so the next one is served.
+    const slow = try kvm.connect_unix(a, path)
+    defer kvm.close_file(slow)
+    _ = kvm.send_all(a, slow, "GET / HT")
+    const c2 = kvm.accept_conn(sock)
+    io.print("stalled client: let go, started ", api.serve_conn(a, c2, &cfg2))
+    kvm.close_file(c2)
 }
