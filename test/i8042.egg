@@ -1,0 +1,72 @@
+// The i8042 as the kernel's driver drives it: the control register read
+// and written, its self-test, the output port, keyboard commands
+// acknowledged, the CPU reset, and Ctrl-Alt-Del with its interrupts, which
+// wait until the driver has written the control register with the
+// keyboard interrupt on. Needs no KVM.
+uses io
+const i8042 = @import("firecracker/i8042")
+
+const DATA = 0x60
+const STATUS = 0x64
+
+fn show(io: Io, inout k: i8042.I8042, what: str) void {
+    io.print(what, ": status ", k.read(STATUS), ", irq ", k.take_irq())
+}
+
+fn main(io: Io) void {
+    var k = i8042.I8042.init()
+    io.print("owns 0x60 ", i8042.I8042.owns(DATA), ", 0x64 ", i8042.I8042.owns(STATUS), ", 0x61 ", i8042.I8042.owns(0x61))
+    show(io, &k, "at reset")
+    // Ctrl-Alt-Del before the driver: queued, no interrupt.
+    io.print("ctrl-alt-del early: ", k.ctrl_alt_del(), ", irq on ", k.irq_on())
+    show(io, &k, "  then")
+    // The driver reads the control register (which drops what waited),
+    // and writes it with the keyboard interrupt off, then on.
+    _ = k.write(STATUS, 0x20)
+    io.print("read CTR: status ", k.read(STATUS), ", CTR ", k.read(DATA), ", status ", k.read(STATUS))
+    _ = k.write(STATUS, 0x60)
+    io.print("write CTR: status ", k.read(STATUS))
+    _ = k.write(DATA, 0x44)
+    io.print("  CTR 0x44: status ", k.read(STATUS), ", irq on ", k.irq_on())
+    _ = k.write(STATUS, 0x20)
+    io.print("  read back ", k.read(DATA))
+    _ = k.write(STATUS, 0x60)
+    _ = k.write(DATA, 0x45)
+    io.print("  CTR 0x45: irq on ", k.irq_on())
+    // The controller's self-test.
+    _ = k.write(STATUS, 0xaa)
+    io.print("self-test ", k.read(DATA))
+    // The output port.
+    _ = k.write(STATUS, 0xd1)
+    _ = k.write(DATA, 0xdf)
+    _ = k.write(STATUS, 0xd0)
+    io.print("output port ", k.read(DATA))
+    // A keyboard command: ACK, with an interrupt.
+    _ = k.write(DATA, 0xf4)
+    io.print("keyboard command: irq ", k.take_irq(), ", reply ", k.read(DATA))
+    // Ctrl-Alt-Del: the four bytes, an edge, and another after each read
+    // while some wait.
+    io.print("ctrl-alt-del: ", k.ctrl_alt_del(), ", irq ", k.take_irq())
+    var n = 0
+    while (n < 4) {
+        const st = k.read(STATUS)
+        const b = k.read(DATA)
+        io.print("  status ", st, ", byte ", b, ", irq ", k.take_irq())
+        n = n + 1
+    }
+    show(io, &k, "  emptied")
+    io.print("  read with nothing: ", k.read(DATA))
+    // The buffer holds four of them, not five.
+    var got = 0
+    while (k.ctrl_alt_del()) {
+        got = got + 1
+    }
+    io.print("buffer: ", got, " ctrl-alt-dels fit, irq ", k.take_irq())
+    // The keyboard interrupt off again: no edge.
+    _ = k.write(STATUS, 0x60)
+    _ = k.write(DATA, 0x44)
+    _ = k.write(DATA, 0xff)
+    io.print("interrupt off: irq ", k.take_irq())
+    // The reset.
+    io.print("0xfe at 0x64: ", k.write(STATUS, 0xfe), ", at 0x60 (a byte for the keyboard): ", k.write(DATA, 0xfe))
+}

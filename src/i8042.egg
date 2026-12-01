@@ -1,0 +1,186 @@
+// The i8042 keyboard controller, as Firecracker has it: enough for the
+// kernel's driver to find it (its control register read and written), an
+// AT keyboard behind it that acknowledges commands, keystrokes for
+// SendCtrlAltDel, and the CPU reset (0xfe at 0x64) that `reboot=k` uses.
+//
+// Bytes for the guest wait in a 16-byte buffer, read at 0x60, the status
+// at 0x64 saying when there are any. The keyboard's interrupt is IRQ 1, an
+// edge, sent only once the guest's driver has written the control register
+// with the keyboard interrupt on: before that, early in boot, an interrupt
+// can reach a CPU not ready for it (as IRQ 4 once did, as vector 4).
+
+const DATA = 0x60
+const STATUS = 0x64      // and commands, written
+const IRQ: u64 = 1
+
+// Commands, at 0x64.
+const CMD_READ_CTR: u8 = 0x20
+const CMD_WRITE_CTR: u8 = 0x60
+const CMD_READ_OUTP: u8 = 0xd0
+const CMD_WRITE_OUTP: u8 = 0xd1
+const CMD_SELF_TEST: u8 = 0xaa
+const CMD_RESET_CPU: u8 = 0xfe
+
+const SELF_TEST_OK: u8 = 0x55
+
+// Status bits.
+const SB_OUT_DATA_AVAIL: u8 = 0x01
+const SB_I8042_CMD_DATA: u8 = 0x08   // a command's parameter is due at 0x60
+const SB_KBD_ENABLED: u8 = 0x10
+
+// Control register bits.
+const CB_KBD_INT: u8 = 0x01
+const CB_POST_OK: u8 = 0x04
+
+const KBD_ACK: u8 = 0xfa
+
+// Scancode set 2, make codes: Ctrl, Alt, Del (0xe0 0x71).
+const KEY_CTRL: u8 = 0x14
+const KEY_ALT: u8 = 0x11
+const KEY_EXTENDED: u8 = 0xe0
+const KEY_DEL: u8 = 0x71
+
+const BUF_SIZE = 16
+
+// What a write did beyond the controller: reset the machine.
+const WRITE_NONE = 0
+const WRITE_RESET = 1
+
+const I8042 = struct {
+    status: u8
+    control: u8
+    outp: u8
+    // The command whose parameter is due at 0x60.
+    cmd: u8
+    buf: [16]u8
+    head: i64
+    len: i64
+    // The guest's driver has written the control register: interrupts
+    // may go to it.
+    ctr_written: bool
+    // An edge to send on IRQ, taken by the VMM after the access.
+    raise: bool
+
+    fn init() I8042 {
+        return I8042{ .status = SB_KBD_ENABLED, .control = CB_POST_OK | CB_KBD_INT, .outp = 0, .cmd = 0, .buf = @splat(0), .head = 0, .len = 0, .ctr_written = false, .raise = false }
+    }
+
+    fn owns(port: i64) bool {
+        return port == DATA or port == STATUS
+    }
+
+    // Whether the keyboard interrupt can reach the guest.
+    fn irq_on(self: I8042) bool {
+        return self.ctr_written and self.control & CB_KBD_INT != 0
+    }
+
+    fn take_irq(inout self: I8042) bool {
+        const r = self.raise
+        self.raise = false
+        return r
+    }
+
+    fn read(inout self: I8042, port: i64) u8 {
+        if (port == STATUS) {
+            return self.status
+        }
+        const v = self.pop()
+        // More waiting: another edge, for the handler to come back.
+        if (self.len > 0) {
+            self.interrupt()
+        }
+        return v
+    }
+
+    fn write(inout self: I8042, port: i64, v: u8) i64 {
+        if (port == STATUS) {
+            if (v == CMD_RESET_CPU) {
+                return WRITE_RESET
+            } else if (v == CMD_READ_CTR) {
+                self.flush()
+                _ = self.push(self.control)
+            } else if (v == CMD_WRITE_CTR or v == CMD_WRITE_OUTP) {
+                if (v == CMD_WRITE_CTR) {
+                    self.flush()
+                }
+                self.status = self.status | SB_I8042_CMD_DATA
+                self.cmd = v
+            } else if (v == CMD_READ_OUTP) {
+                self.flush()
+                _ = self.push(self.outp)
+            } else if (v == CMD_SELF_TEST) {
+                // Not in Firecracker's, but a driver that asks waits for
+                // the answer.
+                self.flush()
+                _ = self.push(SELF_TEST_OK)
+            }
+            return WRITE_NONE
+        }
+        if (self.status & SB_I8042_CMD_DATA != 0) {
+            // A command's parameter.
+            if (self.cmd == CMD_WRITE_CTR) {
+                self.control = v
+                self.ctr_written = true
+            } else if (self.cmd == CMD_WRITE_OUTP) {
+                self.outp = v
+            }
+            self.status = self.status & ~SB_I8042_CMD_DATA
+            return WRITE_NONE
+        }
+        // A byte for the keyboard: it acknowledges every command.
+        self.flush()
+        _ = self.push(KBD_ACK)
+        self.interrupt()
+        return WRITE_NONE
+    }
+
+    // Ctrl, Alt and Del pressed, for the guest to take as a request to
+    // restart; false when the buffer has no room for the four bytes.
+    fn ctrl_alt_del(inout self: I8042) bool {
+        if (BUF_SIZE - self.len < 4) {
+            return false
+        }
+        _ = self.push(KEY_CTRL)
+        _ = self.push(KEY_ALT)
+        _ = self.push(KEY_EXTENDED)
+        _ = self.push(KEY_DEL)
+        self.interrupt()
+        return true
+    }
+
+    fn interrupt(inout self: I8042) void {
+        if (self.irq_on()) {
+            self.raise = true
+        }
+    }
+
+    fn push(inout self: I8042, v: u8) bool {
+        if (self.len == BUF_SIZE) {
+            return false
+        }
+        self.buf[(self.head + self.len) % BUF_SIZE] = v
+        self.len = self.len + 1
+        self.status = self.status | SB_OUT_DATA_AVAIL
+        return true
+    }
+
+    // The next byte, 0 when there is none.
+    fn pop(inout self: I8042) u8 {
+        if (self.len == 0) {
+            return 0
+        }
+        const v = self.buf[self.head]
+        self.head = (self.head + 1) % BUF_SIZE
+        self.len = self.len - 1
+        if (self.len == 0) {
+            self.status = self.status & ~SB_OUT_DATA_AVAIL
+        }
+        return v
+    }
+
+    fn flush(inout self: I8042) void {
+        self.head = 0
+        self.len = 0
+        self.status = self.status & ~SB_OUT_DATA_AVAIL
+    }
+}

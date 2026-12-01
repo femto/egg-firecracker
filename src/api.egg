@@ -11,7 +11,7 @@
 //
 // One drive and one network interface; one vCPU. Once the guest runs, the
 // API still answers, and a change to the configuration is refused.
-uses alloc, io, fs
+uses alloc, io, fs, thread
 const kvm = @import("kvm.egg")
 const json = @import("json.egg")
 const boot = @import("boot.egg")
@@ -21,6 +21,8 @@ const MAX_REQUEST = 65536
 // A client that has sent part of a request and then nothing for this long
 // is let go, so it cannot hold the API from the others.
 const IDLE_SECS = 5
+// The i8042's keyboard interrupt (i8042.egg).
+const KBD_IRQ: u64 = 1
 const MIB = 1024 * 1024
 const MEM_MIB_MIN = 128
 // Guest memory ends below the devices, from 0xc0000000.
@@ -58,9 +60,11 @@ const Config = owned struct {
     mac: u64
     mem_mib: i64
     started: bool
+    // A SendCtrlAltDel to pass on (serve_running).
+    ctrl_alt_del: bool
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drive_id = Buf(u8).empty, .drive = Buf(u8).empty, .root = false, .iface_id = Buf(u8).empty, .tap = Buf(u8).empty, .mac = DEFAULT_MAC, .mem_mib = DEFAULT_MEM_MIB, .started = false }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drive_id = Buf(u8).empty, .drive = Buf(u8).empty, .root = false, .iface_id = Buf(u8).empty, .tap = Buf(u8).empty, .mac = DEFAULT_MAC, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -452,9 +456,13 @@ fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return done()
     }
     if (kind == "SendCtrlAltDel") {
-        return fault(a, "SendCtrlAltDel is not supported yet: run reboot in the guest.")
+        if (!cfg.started) {
+            return fault(a, "SendCtrlAltDel needs the microVM running.")
+        }
+        cfg.ctrl_alt_del = true
+        return done()
     }
-    return fault(a, "action_type must be InstanceStart.")
+    return fault(a, "action_type must be InstanceStart or SendCtrlAltDel.")
 }
 
 fn set(a: Allocator, inout b: Buf(u8), v: []u8) void {
@@ -577,10 +585,16 @@ fn serve_until_start(a: Allocator, sock: i32, inout cfg: Config) void {
 }
 
 // The API while the guest runs, on a thread of its own: it answers, and
-// refuses changes.
-fn serve_running(sink cfg: Config, a: Allocator, sock: i32) void {
+// refuses changes. SendCtrlAltDel sets keys, for the vCPU thread to put
+// the keystrokes in the i8042 at the guest's next access to it, and
+// raises the keyboard's IRQ to make that access come, waking a guest idle
+// inside KVM_RUN; but only while kbd_on says the guest's driver has the
+// keyboard interrupt on (i8042.egg).
+fn serve_running(sink cfg: Config, a: Allocator, sock: i32, vm: kvm.Vm, sink keys: Atomic, sink kbd_on: Atomic) void {
     var c = cfg
     defer c.deinit(a)
+    defer keys.close()
+    defer kbd_on.close()
     while (true) {
         const conn = kvm.accept_conn(sock)
         if (conn < 0) {
@@ -588,5 +602,14 @@ fn serve_running(sink cfg: Config, a: Allocator, sock: i32) void {
         }
         _ = serve_conn(a, conn, &c)
         kvm.close_file(conn)
+        if (c.ctrl_alt_del) {
+            c.ctrl_alt_del = false
+            keys.store(1)
+            if (kbd_on.load() != 0) {
+                vm.irq_pulse(a, KBD_IRQ) catch {
+                    return
+                }
+            }
+        }
     }
 }

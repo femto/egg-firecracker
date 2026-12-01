@@ -1,0 +1,22 @@
+owns 0x60 true, 0x64 true, 0x61 false
+at reset: status 16, irq false
+ctrl-alt-del early: true, irq on false
+  then: status 17, irq false
+read CTR: status 17, CTR 5, status 16
+write CTR: status 24
+  CTR 0x44: status 16, irq on false
+  read back 68
+  CTR 0x45: irq on true
+self-test 85
+output port 223
+keyboard command: irq true, reply 250
+ctrl-alt-del: true, irq true
+  status 17, byte 20, irq true
+  status 17, byte 17, irq true
+  status 17, byte 224, irq true
+  status 17, byte 113, irq false
+  emptied: status 16, irq false
+  read with nothing: 0
+buffer: 4 ctrl-alt-dels fit, irq true
+interrupt off: irq false
+0xfe at 0x64: 1, at 0x60 (a byte for the keyboard): 0
