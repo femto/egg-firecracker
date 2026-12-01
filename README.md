@@ -124,7 +124,34 @@ From the host, `ssh -i ubuntu-24.04.id_rsa root@172.16.0.2` logs in.
 
 `test/real_mode.egg` is stage 0: a vCPU running 12 bytes of real-mode code.
 
-Next: the API, HTTP on a Unix socket, after Firecracker's.
+With `--api-sock PATH`, the guest is configured and started through
+Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
+`PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
+`/machine-config` and `/actions` with `InstanceStart`, and `GET /` and
+`/machine-config`, answered 204, 200 or 400 with a `fault_message`. One
+drive, one network interface and one vCPU; memory from 128 to 3072 MiB.
+While the guest runs the API still answers, and refuses changes. The
+requests are read by a small HTTP/1.1 reader and their bodies by a small
+JSON one (`src/json.egg`), as Egg's `std/http` would bring in socket
+headers that clash with the externs here:
+
+```
+$ firecracker --api-sock /tmp/fc.sock &
+$ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/boot-source \
+      -d '{"kernel_image_path": "vmlinux", "boot_args": "console=ttyS0 reboot=k panic=1 pci=off"}'
+$ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/drives/rootfs \
+      -d '{"drive_id": "rootfs", "path_on_host": "ubuntu.ext4", "is_root_device": true}'
+$ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/network-interfaces/eth0 \
+      -d '{"iface_id": "eth0", "host_dev_name": "tap0", "guest_mac": "06:00:AC:10:00:02"}'
+$ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/machine-config \
+      -d '{"vcpu_count": 1, "mem_size_mib": 1024}'
+$ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/actions \
+      -d '{"action_type": "InstanceStart"}'
+$ curl --unix-socket /tmp/fc.sock http://localhost/
+{"id": "anonymous-instance", "state": "Running", "vmm_version": "0.1.0", "app_name": "egg-firecracker"}
+```
+
+Next: `SendCtrlAltDel`, which needs the i8042 to take keystrokes.
 
 ## Running
 
@@ -135,13 +162,15 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 ```bash
 eggc build --release src/main.egg -o build/firecracker
 ./build/firecracker vmlinux [--initrd FILE] [--drive FILE] [--tap NAME] [CMDLINE]
+./build/firecracker --api-sock PATH
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src
 ```
 
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
-`test/virtio_blk.egg`, `test/virtio_net.egg` and `test/acpi.egg` need no
-KVM: the virtio tests drive the devices as Linux's drivers do, on a buffer
+`test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
+`test/json.egg` and `test/api.egg` need no KVM (the API test makes a round
+trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
 device, and the ACPI test follows the tables from the RSDP.
 `run-omarchy.sh [--initramfs | --ubuntu]` syncs this and the Egg compiler

@@ -1,0 +1,150 @@
+// Firecracker's API as the VMM serves it: requests taken out of the bytes
+// a connection sent (pipelined, partial, too large), each route and its
+// errors, the configuration they build, and a round trip over a real Unix
+// socket that ends with InstanceStart. Needs no KVM.
+uses io, alloc, fs
+const kvm = @import("firecracker/kvm")
+const api = @import("firecracker/api")
+
+fn request(a: Allocator, inout inbox: Buf(u8), method: str, path: str, body: str) void {
+    a.append_str(&inbox, method)
+    a.append_str(&inbox, " ")
+    a.append_str(&inbox, path)
+    a.append_str(&inbox, " HTTP/1.1\r\nHost: localhost\r\nAccept: */*\r\n")
+    if (@len(body) > 0) {
+        a.append_str(&inbox, "Content-Type: application/json\r\ncontent-length: ")
+        a.append_int(&inbox, @len(body))
+        a.append_str(&inbox, "\r\n")
+    }
+    a.append_str(&inbox, "\r\n")
+    a.append_str(&inbox, body)
+}
+
+// Each request in inbox, answered: the status and the body.
+fn answer_all(io: Io, a: Allocator, inout inbox: Buf(u8), inout cfg: api.Config) void {
+    while (true) {
+        const req = (api.take(a, &inbox) catch |e| {
+            io.print("  take: ", @errorName(e))
+            return
+        }) orelse {
+            io.print("  (", @len(inbox), " bytes wait for more)")
+            return
+        }
+        defer req.deinit(a)
+        const r = api.handle(a, &cfg, req)
+        defer r.deinit(a)
+        io.print(req.method, " ", req.path, " -> ", r.status, " ", r.body)
+    }
+}
+
+fn one(io: Io, a: Allocator, inout cfg: api.Config, method: str, path: str, body: str) void {
+    var inbox = Buf(u8).empty
+    defer a.free(inbox)
+    request(a, &inbox, method, path, body)
+    answer_all(io, a, &inbox, &cfg)
+}
+
+fn main(io: Io, a: Allocator) !void {
+    var cfg = api.Config.init()
+    defer cfg.deinit(a)
+
+    // Pipelined: three requests in one read.
+    var inbox = Buf(u8).empty
+    defer a.free(inbox)
+    request(a, &inbox, "GET", "/", "")
+    request(a, &inbox, "PUT", "/boot-source", "{\"boot_args\": \"console=ttyS0\"}")
+    request(a, &inbox, "PUT", "/boot-source", "{\"kernel_image_path\": \"/fc/vmlinux\", \"boot_args\": \"console=ttyS0 reboot=k\"}")
+    answer_all(io, a, &inbox, &cfg)
+
+    one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": 7}")
+    one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": \"/fc/vmlinux\",}")
+    one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"other\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true}")
+    one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true, \"is_read_only\": true}")
+    one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\"}")
+    one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true, \"is_read_only\": false, \"rate_limiter\": {\"bandwidth\": {\"size\": 1}}}")
+    one(io, a, &cfg, "PUT", "/drives/data", "{\"drive_id\": \"data\", \"path_on_host\": \"/fc/d.ext4\", \"is_root_device\": false}")
+    one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\", \"guest_mac\": \"06:00:AC:10:00\"}")
+    one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\", \"guest_mac\": \"06:00:ac:10:00:03\"}")
+    one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 1024}")
+    one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 64}")
+    one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 1024}")
+    one(io, a, &cfg, "GET", "/machine-config", "")
+    one(io, a, &cfg, "DELETE", "/drives/rootfs", "")
+    one(io, a, &cfg, "PUT", "/snapshot/create", "{}")
+    one(io, a, &cfg, "PUT", "/drives/", "{}")
+    one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"SendCtrlAltDel\"}")
+    one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"Explode\"}")
+    io.print("before start: kernel ", cfg.kernel, ", drive ", cfg.drive, " root ", cfg.root, ", tap ", cfg.tap, " mac ", cfg.mac, ", ", cfg.mem_mib, " MiB")
+    const line = cfg.cmdline(a)
+    defer a.free(line)
+    io.print("cmdline: ", line)
+    one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": \"/other\"}")
+    one(io, a, &cfg, "GET", "/", "")
+
+    // No kernel: InstanceStart is refused. No boot_args: the default line.
+    var bare = api.Config.init()
+    defer bare.deinit(a)
+    one(io, a, &bare, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &bare, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\", \"boot_args\": \"\"}")
+    const empty = bare.cmdline(a)
+    defer a.free(empty)
+    io.print("boot_args \"\": cmdline [", empty, "]")
+    one(io, a, &bare, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    const dflt = bare.cmdline(a)
+    defer a.free(dflt)
+    io.print("no boot_args: cmdline [", dflt, "]")
+
+    // Partial requests wait; a body past the limit is refused.
+    var part = Buf(u8).empty
+    defer a.free(part)
+    a.append_str(&part, "PUT /machine-config HTTP/1.1\r\nContent-Len")
+    answer_all(io, a, &part, &bare)
+    a.append_str(&part, "gth: 38\r\n\r\n{\"vcpu_count\": 1, ")
+    answer_all(io, a, &part, &bare)
+    a.append_str(&part, "\"mem_size_mib\": 256}")
+    answer_all(io, a, &part, &bare)
+    var big = Buf(u8).empty
+    defer a.free(big)
+    a.append_str(&big, "PUT /boot-source HTTP/1.1\r\nContent-Length: 70000\r\n\r\n")
+    answer_all(io, a, &big, &bare)
+    var junk = Buf(u8).empty
+    defer a.free(junk)
+    a.append_str(&junk, "NONSENSE\r\n\r\n")
+    answer_all(io, a, &junk, &bare)
+
+    // A real Unix socket: a client sends two requests, and the server
+    // answers both and returns on InstanceStart.
+    const path = "/tmp/egg-firecracker-api-test.sock"
+    kvm.remove_path(a, path)
+    const sock = try kvm.listen_unix(a, path)
+    defer kvm.remove_path(a, path)
+    defer kvm.close_file(sock)
+    const client = try kvm.connect_unix(a, path)
+    defer kvm.close_file(client)
+    var out = Buf(u8).empty
+    defer a.free(out)
+    request(a, &out, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    request(a, &out, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    _ = kvm.write_all(client, out)
+    var served = api.Config.init()
+    defer served.deinit(a)
+    api.serve_until_start(a, sock, &served)
+    const reply = a.alloc(4096, @as(u8, 0))
+    defer a.free(reply)
+    const n = kvm.read_fd(client, reply)
+    io.print("socket: started ", served.started, ", kernel ", served.kernel, ", reply ", n, " bytes:")
+    // The replies, their CRs left out, so this file's expected output is
+    // plain lines.
+    var shown = Buf(u8).empty
+    defer a.free(shown)
+    var i = 0
+    while (i < n) {
+        if (reply[i] != '\r') {
+            a.push(&shown, reply[i])
+        }
+        i = i + 1
+    }
+    io.print(shown)
+}

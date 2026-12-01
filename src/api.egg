@@ -1,0 +1,561 @@
+// Firecracker's API on a Unix socket, the part that configures a guest and
+// starts it: HTTP/1.1 requests with JSON bodies, as Firecracker takes
+// them, answered 204 (done), 200 (with JSON) or 400 with a fault_message.
+//
+//     PUT /boot-source                 kernel_image_path, boot_args, initrd_path
+//     PUT /drives/{drive_id}           drive_id, path_on_host, is_root_device
+//     PUT /network-interfaces/{id}     iface_id, host_dev_name, guest_mac
+//     PUT /machine-config              vcpu_count (1), mem_size_mib
+//     PUT /actions                     action_type: InstanceStart
+//     GET /, GET /machine-config
+//
+// One drive and one network interface; one vCPU. Once the guest runs, the
+// API still answers, and a change to the configuration is refused.
+uses alloc, io, fs
+const kvm = @import("kvm.egg")
+const json = @import("json.egg")
+
+// A request, head and body, is no longer than this.
+const MAX_REQUEST = 65536
+const MIB = 1024 * 1024
+const MEM_MIB_MIN = 128
+// Guest memory ends below the devices, from 0xc0000000.
+const MEM_MIB_MAX = 3072
+const DEFAULT_MEM_MIB = 512
+const DEFAULT_CMDLINE = "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd"
+const ROOT_CMDLINE = " root=/dev/vda rw"
+const DEFAULT_MAC: u64 = 0x020010ac0006
+
+const Request = owned struct {
+    method: Buf(u8)
+    path: Buf(u8)
+    body: Buf(u8)
+
+    fn deinit(sink self: Request, a: Allocator) void {
+        a.free(self.method)
+        a.free(self.path)
+        a.free(self.body)
+        @forget(self)
+    }
+}
+
+// What a guest is to be: built by the requests, read when it starts.
+const Config = owned struct {
+    kernel: Buf(u8)
+    initrd: Buf(u8)
+    // Given, even as "": the default only for none at all.
+    boot_args: Buf(u8)
+    has_args: bool
+    drive_id: Buf(u8)
+    drive: Buf(u8)
+    root: bool
+    iface_id: Buf(u8)
+    tap: Buf(u8)
+    mac: u64
+    mem_mib: i64
+    started: bool
+
+    fn init() Config {
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drive_id = Buf(u8).empty, .drive = Buf(u8).empty, .root = false, .iface_id = Buf(u8).empty, .tap = Buf(u8).empty, .mac = DEFAULT_MAC, .mem_mib = DEFAULT_MEM_MIB, .started = false }
+    }
+
+    fn deinit(sink self: Config, a: Allocator) void {
+        a.free(self.kernel)
+        a.free(self.initrd)
+        a.free(self.boot_args)
+        a.free(self.drive_id)
+        a.free(self.drive)
+        a.free(self.iface_id)
+        a.free(self.tap)
+        @forget(self)
+    }
+
+    // The kernel's command line: the boot arguments, or the default, and
+    // the root drive's, as Firecracker adds it.
+    fn cmdline(self: Config, a: Allocator) Buf(u8) {
+        var line = Buf(u8).empty
+        if (self.has_args) {
+            a.append_str(&line, self.boot_args)
+        } else {
+            a.append_str(&line, DEFAULT_CMDLINE)
+        }
+        if (@len(self.drive) > 0 and self.root) {
+            a.append_str(&line, ROOT_CMDLINE)
+        }
+        return line
+    }
+}
+
+// A response: a status code and, unless it is 204, a JSON body.
+const Reply = owned struct {
+    status: i64
+    body: Buf(u8)
+
+    fn deinit(sink self: Reply, a: Allocator) void {
+        a.free(self.body)
+        @forget(self)
+    }
+}
+
+fn done() Reply {
+    return Reply{ .status = 204, .body = Buf(u8).empty }
+}
+
+fn fault(a: Allocator, message: []u8) Reply {
+    var body = Buf(u8).empty
+    a.append_str(&body, "{\"fault_message\": ")
+    json.quote(a, &body, message)
+    a.append_str(&body, "}")
+    return Reply{ .status = 400, .body = body }
+}
+
+// The first whole request in inbox, taken out of it; null while it is
+// not all there.
+fn take(a: Allocator, inout inbox: Buf(u8)) !?Request {
+    const head_end = find(inbox, "\r\n\r\n")
+    if (head_end < 0) {
+        if (@len(inbox) > MAX_REQUEST) {
+            return error.RequestTooLarge
+        }
+        return null
+    }
+    const line_end = find(inbox, "\r\n")
+    // The request line: METHOD SP TARGET SP VERSION.
+    const sp1 = find_from(inbox, " ", 0, line_end)
+    const sp2 = if_found(find_from(inbox, " ", sp1 + 1, line_end))
+    if (sp1 <= 0 or sp2 <= sp1 + 1) {
+        return error.BadRequest
+    }
+    var length: i64 = 0
+    var at = line_end + 2
+    while (at < head_end) {
+        const eol = find_from(inbox, "\r\n", at, head_end + 2)
+        const colon = find_from(inbox, ":", at, eol)
+        if (colon > at and same_name(inbox, at, colon, "content-length")) {
+            length = digits(inbox, colon + 1, eol)
+            if (length < 0) {
+                return error.BadRequest
+            }
+        }
+        at = eol + 2
+    }
+    const body_from = head_end + 4
+    if (length > MAX_REQUEST - body_from) {
+        return error.RequestTooLarge
+    }
+    if (@len(inbox) - body_from < length) {
+        return null
+    }
+    var method = Buf(u8).empty
+    a.append_str(&method, inbox[0..sp1])
+    var path = Buf(u8).empty
+    a.append_str(&path, inbox[sp1 + 1..sp2])
+    var body = Buf(u8).empty
+    a.append_str(&body, inbox[body_from..body_from + length])
+    // What follows waits for the next take.
+    var rest = Buf(u8).empty
+    a.append_str(&rest, inbox[body_from + length..])
+    a.free(inbox)
+    inbox = rest
+    return Request{ .method = method, .path = path, .body = body }
+}
+
+fn if_found(i: i64) i64 {
+    return i
+}
+
+fn find(s: []u8, w: str) i64 {
+    return find_from(s, w, 0, @len(s))
+}
+
+// Where w first is in s[from..to], or -1.
+fn find_from(s: []u8, w: str, from: i64, to: i64) i64 {
+    var i = from
+    while (i + @len(w) <= to) {
+        var j = 0
+        while (j < @len(w) and s[i + j] == w[j]) {
+            j = j + 1
+        }
+        if (j == @len(w)) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Whether s[lo..hi] is name, letters in either case.
+fn same_name(s: []u8, lo: i64, hi: i64, name: str) bool {
+    if (hi - lo != @len(name)) {
+        return false
+    }
+    var i = 0
+    while (i < @len(name)) {
+        var c = s[lo + i]
+        if (c >= 'A' and c <= 'Z') {
+            c = c + 32
+        }
+        if (c != name[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The decimal number in s[lo..hi], blanks around it; -1 for none.
+fn digits(s: []u8, lo: i64, hi: i64) i64 {
+    var i = lo
+    while (i < hi and (s[i] == ' ' or s[i] == '\t')) {
+        i = i + 1
+    }
+    var n: i64 = 0
+    var any = false
+    while (i < hi and s[i] >= '0' and s[i] <= '9') {
+        if (n > MAX_REQUEST) {
+            return MAX_REQUEST + 1
+        }
+        n = n * 10 + @as(i64, s[i] - '0')
+        any = true
+        i = i + 1
+    }
+    while (i < hi and (s[i] == ' ' or s[i] == '\t')) {
+        i = i + 1
+    }
+    if (!any or i != hi) {
+        return -1
+    }
+    return n
+}
+
+// The answer to one request, the configuration changed as it says.
+fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
+    const m = req.method[0..]
+    const p = req.path[0..]
+    if (m == "GET" and p == "/") {
+        var body = Buf(u8).empty
+        a.append_str(&body, "{\"id\": \"anonymous-instance\", \"state\": ")
+        if (cfg.started) {
+            a.append_str(&body, "\"Running\"")
+        } else {
+            a.append_str(&body, "\"Not started\"")
+        }
+        a.append_str(&body, ", \"vmm_version\": \"0.1.0\", \"app_name\": \"egg-firecracker\"}")
+        return Reply{ .status = 200, .body = body }
+    }
+    if (m == "GET" and p == "/machine-config") {
+        var body = Buf(u8).empty
+        a.append_str(&body, "{\"vcpu_count\": 1, \"mem_size_mib\": ")
+        a.append_int(&body, cfg.mem_mib)
+        a.append_str(&body, ", \"smt\": false}")
+        return Reply{ .status = 200, .body = body }
+    }
+    if (m != "PUT") {
+        return unknown(a, req)
+    }
+    const known = p == "/boot-source" or p == "/machine-config" or p == "/actions" or under(p, "/drives/") or under(p, "/network-interfaces/")
+    if (!known) {
+        return unknown(a, req)
+    }
+    if (!json.check(req.body)) {
+        return fault(a, "The request body is not one JSON object.")
+    }
+    if (p == "/actions") {
+        return action(a, &cfg, req.body)
+    }
+    if (cfg.started) {
+        return fault(a, "The requested operation is not supported after starting the microVM.")
+    }
+    if (p == "/boot-source") {
+        return boot_source(a, &cfg, req.body)
+    }
+    if (p == "/machine-config") {
+        return machine_config(a, &cfg, req.body)
+    }
+    if (under(p, "/drives/")) {
+        return drive(a, &cfg, p[@len("/drives/")..], req.body)
+    }
+    return interface(a, &cfg, p[@len("/network-interfaces/")..], req.body)
+}
+
+fn unknown(a: Allocator, req: Request) Reply {
+    var msg = Buf(u8).empty
+    defer a.free(msg)
+    a.append_str(&msg, "Invalid request method and/or path: ")
+    a.append_str(&msg, req.method)
+    a.append_str(&msg, " ")
+    a.append_str(&msg, req.path)
+    return fault(a, msg[0..])
+}
+
+fn under(p: []u8, prefix: str) bool {
+    return @len(p) > @len(prefix) and find_from(p, prefix, 0, @len(prefix)) == 0
+}
+
+fn boot_source(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    const kernel = (json.string(a, body, "kernel_image_path") catch {
+        return fault(a, "kernel_image_path must be a string.")
+    }) orelse {
+        return fault(a, "kernel_image_path is required.")
+    }
+    defer a.free(kernel)
+    // Absent or "": no initrd. boot_args given, even as "", is the
+    // command line.
+    const args = (json.string(a, body, "boot_args") catch {
+        return fault(a, "boot_args must be a string.")
+    }) orelse Buf(u8).empty
+    defer a.free(args)
+    const initrd = (json.string(a, body, "initrd_path") catch {
+        return fault(a, "initrd_path must be a string.")
+    }) orelse Buf(u8).empty
+    defer a.free(initrd)
+    set(a, &cfg.kernel, kernel)
+    set(a, &cfg.boot_args, args)
+    cfg.has_args = json.has(body, "boot_args")
+    set(a, &cfg.initrd, initrd)
+    return done()
+}
+
+fn machine_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    const vcpus = (json.int(body, "vcpu_count") catch {
+        return fault(a, "vcpu_count must be an integer.")
+    }) orelse {
+        return fault(a, "vcpu_count is required.")
+    }
+    const mem = (json.int(body, "mem_size_mib") catch {
+        return fault(a, "mem_size_mib must be an integer.")
+    }) orelse {
+        return fault(a, "mem_size_mib is required.")
+    }
+    if (vcpus != 1) {
+        return fault(a, "Only one vCPU is supported: vcpu_count must be 1.")
+    }
+    if (mem < MEM_MIB_MIN or mem > MEM_MIB_MAX) {
+        return fault(a, "mem_size_mib must be from 128 to 3072.")
+    }
+    cfg.mem_mib = mem
+    return done()
+}
+
+fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
+    const drive_id = (json.string(a, body, "drive_id") catch {
+        return fault(a, "drive_id must be a string.")
+    }) orelse {
+        return fault(a, "drive_id is required.")
+    }
+    defer a.free(drive_id)
+    if (drive_id != id) {
+        return fault(a, "The drive_id in the body must be the one in the path.")
+    }
+    const path = (json.string(a, body, "path_on_host") catch {
+        return fault(a, "path_on_host must be a string.")
+    }) orelse {
+        return fault(a, "path_on_host is required.")
+    }
+    defer a.free(path)
+    const root = (json.boolean(body, "is_root_device") catch {
+        return fault(a, "is_root_device must be a boolean.")
+    }) orelse {
+        return fault(a, "is_root_device is required.")
+    }
+    const ro = json.boolean(body, "is_read_only") catch {
+        return fault(a, "is_read_only must be a boolean.")
+    }
+    if (ro orelse false) {
+        return fault(a, "Read-only drives are not supported yet.")
+    }
+    if (@len(cfg.drive_id) > 0 and cfg.drive_id != drive_id) {
+        return fault(a, "Only one drive is supported.")
+    }
+    set(a, &cfg.drive_id, drive_id)
+    set(a, &cfg.drive, path)
+    cfg.root = root
+    return done()
+}
+
+fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
+    const iface_id = (json.string(a, body, "iface_id") catch {
+        return fault(a, "iface_id must be a string.")
+    }) orelse {
+        return fault(a, "iface_id is required.")
+    }
+    defer a.free(iface_id)
+    if (iface_id != id) {
+        return fault(a, "The iface_id in the body must be the one in the path.")
+    }
+    const tap = (json.string(a, body, "host_dev_name") catch {
+        return fault(a, "host_dev_name must be a string.")
+    }) orelse {
+        return fault(a, "host_dev_name is required.")
+    }
+    defer a.free(tap)
+    const mac_text = (json.string(a, body, "guest_mac") catch {
+        return fault(a, "guest_mac must be a string.")
+    }) orelse Buf(u8).empty
+    defer a.free(mac_text)
+    var mac = DEFAULT_MAC
+    if (json.has(body, "guest_mac")) {
+        mac = parse_mac(mac_text)
+        if (mac == 0) {
+            return fault(a, "guest_mac must be six hex bytes, as 06:00:AC:10:00:02.")
+        }
+    }
+    if (@len(cfg.iface_id) > 0 and cfg.iface_id != iface_id) {
+        return fault(a, "Only one network interface is supported.")
+    }
+    set(a, &cfg.iface_id, iface_id)
+    set(a, &cfg.tap, tap)
+    cfg.mac = mac
+    return done()
+}
+
+fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    const kind = (json.string(a, body, "action_type") catch {
+        return fault(a, "action_type must be a string.")
+    }) orelse {
+        return fault(a, "action_type is required.")
+    }
+    defer a.free(kind)
+    if (kind == "InstanceStart") {
+        if (cfg.started) {
+            return fault(a, "The microVM is already running.")
+        }
+        if (@len(cfg.kernel) == 0) {
+            return fault(a, "Cannot start the microVM without a kernel: PUT /boot-source first.")
+        }
+        cfg.started = true
+        return done()
+    }
+    if (kind == "SendCtrlAltDel") {
+        return fault(a, "SendCtrlAltDel is not supported yet: run reboot in the guest.")
+    }
+    return fault(a, "action_type must be InstanceStart.")
+}
+
+fn set(a: Allocator, inout b: Buf(u8), v: []u8) void {
+    a.resize(&b, 0, 0)
+    a.append_str(&b, v)
+}
+
+// A MAC written as six two-digit hex bytes with colons, its first byte
+// lowest; 0 when it is not one.
+fn parse_mac(t: []u8) u64 {
+    if (@len(t) != 17) {
+        return 0
+    }
+    var mac: u64 = 0
+    var i = 0
+    while (i < 6) {
+        const hi = nibble(t[i * 3])
+        const lo = nibble(t[i * 3 + 1])
+        if (hi < 0 or lo < 0 or (i < 5 and t[i * 3 + 2] != ':')) {
+            return 0
+        }
+        mac = mac | (@as(u64, hi * 16 + lo) << @as(u64, i * 8))
+        i = i + 1
+    }
+    return mac
+}
+
+fn nibble(c: u8) i64 {
+    if (c >= '0' and c <= '9') {
+        return @as(i64, c - '0')
+    }
+    if (c >= 'a' and c <= 'f') {
+        return @as(i64, c - 'a') + 10
+    }
+    if (c >= 'A' and c <= 'F') {
+        return @as(i64, c - 'A') + 10
+    }
+    return -1
+}
+
+// The reply as HTTP/1.1 bytes.
+fn encode(a: Allocator, r: Reply) Buf(u8) {
+    var out = Buf(u8).empty
+    a.append_str(&out, "HTTP/1.1 ")
+    if (r.status == 204) {
+        a.append_str(&out, "204 No Content\r\n")
+    } else if (r.status == 200) {
+        a.append_str(&out, "200 OK\r\n")
+    } else {
+        a.append_str(&out, "400 Bad Request\r\n")
+    }
+    a.append_str(&out, "Server: egg-firecracker\r\nConnection: keep-alive\r\n")
+    if (r.status != 204) {
+        a.append_str(&out, "Content-Type: application/json\r\n")
+    }
+    a.append_str(&out, "Content-Length: ")
+    a.append_int(&out, @len(r.body))
+    a.append_str(&out, "\r\n\r\n")
+    a.append_str(&out, r.body)
+    return out
+}
+
+// The requests on one connection, each answered, until the client closes
+// it or a request starts the guest; whether one did.
+fn serve_conn(a: Allocator, conn: i32, inout cfg: Config) bool {
+    var inbox = Buf(u8).empty
+    defer a.free(inbox)
+    const chunk = a.alloc(4096, @as(u8, 0))
+    defer a.free(chunk)
+    while (true) {
+        const n = kvm.read_fd(conn, chunk)
+        if (n <= 0) {
+            return false
+        }
+        a.append_str(&inbox, chunk[0..n])
+        while (true) {
+            const req = (take(a, &inbox) catch {
+                const r = fault(a, "The request is malformed or too large.")
+                defer r.deinit(a)
+                const bytes = encode(a, r)
+                defer a.free(bytes)
+                _ = kvm.write_all(conn, bytes)
+                return false
+            }) orelse {
+                break
+            }
+            defer req.deinit(a)
+            const was = cfg.started
+            const r = handle(a, &cfg, req)
+            defer r.deinit(a)
+            const bytes = encode(a, r)
+            defer a.free(bytes)
+            if (!kvm.write_all(conn, bytes)) {
+                return false
+            }
+            if (cfg.started and !was) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Connections, one at a time, until a request starts the guest.
+fn serve_until_start(a: Allocator, sock: i32, inout cfg: Config) void {
+    while (!cfg.started) {
+        const conn = kvm.accept_conn(sock)
+        if (conn < 0) {
+            continue
+        }
+        _ = serve_conn(a, conn, &cfg)
+        kvm.close_file(conn)
+    }
+}
+
+// The API while the guest runs, on a thread of its own: it answers, and
+// refuses changes.
+fn serve_running(sink cfg: Config, a: Allocator, sock: i32) void {
+    var c = cfg
+    defer c.deinit(a)
+    while (true) {
+        const conn = kvm.accept_conn(sock)
+        if (conn < 0) {
+            return
+        }
+        _ = serve_conn(a, conn, &c)
+        kvm.close_file(conn)
+    }
+}
