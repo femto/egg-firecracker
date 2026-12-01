@@ -88,17 +88,26 @@ management, so `poweroff` leaves the vCPU halted.
 With `--tap NAME`, a TAP device on the host becomes the guest's `eth0`: a
 virtio network device at 0xc0001000 on IRQ 6, MAC 06:00:AC:10:00:02, the
 second `LNRO0005` in the DSDT. Both devices share the virtio-mmio
-transport and virtqueue code (`src/virtq.egg`). It offers `VERSION_1` and
-`MAC`, no offloads: each frame is a plain Ethernet frame behind the
-12-byte virtio-net header. Transmit is served when the guest notifies the
-queue, one `write` to the TAP per frame. Frames from the TAP come in on a
-thread of their own and over a channel, and the vCPU thread puts them into
-the guest's receive buffers whenever the guest touches the device. That
-thread wakes an idle guest with an edge on IRQ 6 only when the guest has
-buffers out and no wake is outstanding, so the guest never gets an
-interrupt it cannot account for. Firecracker's Ubuntu image sets its
-address from the MAC (`fcnet.service`): 172.16.0.2/30, with the host's
-`tap0` at 172.16.0.1.
+transport and virtqueue code (`src/virtq.egg`). It offers checksum and TCP
+segmentation offloads both ways, as Firecracker does: the guest sends
+partial checksums and segments of up to 64 KiB (`CSUM`, `HOST_TSO4/6`),
+and the host may send it the same (`GUEST_CSUM`, `GUEST_TSO4/6`). The TAP
+device reads and writes the virtio-net header the guest's driver uses
+(`IFF_VNET_HDR`), so headers pass through as they are and the host's
+kernel segments and checksums what needs it; when the driver is up, the
+TAP device is told which offloads the guest took (`TUNSETOFFLOAD`).
+Without mergeable receive buffers, a guest taking big segments posts
+receive chains that hold one (Linux's big packets). Transmit is served
+when the guest notifies the queue, one `write` to the TAP per packet.
+Packets from the TAP come in on a thread of their own and over a channel,
+and the vCPU thread puts them into the guest's receive buffers whenever
+the guest touches the device. That thread wakes an idle guest with an
+edge on IRQ 6 only when the guest has buffers out and no wake is
+outstanding, so the guest never gets an interrupt it cannot account for.
+Firecracker's Ubuntu image sets its address from the MAC
+(`fcnet.service`): 172.16.0.2/30, with the host's `tap0` at 172.16.0.1.
+Plain TCP on Omarchy, nested: into the guest 217 to 377 MB/s (80 to 96
+without the offloads), out of it 74 to 88 MB/s (69 to 72).
 
 ```
 $ firecracker vmlinux-6.18.62 --drive ubuntu-24.04.ext4 --tap tap0

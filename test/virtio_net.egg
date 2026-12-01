@@ -1,6 +1,7 @@
 // The virtio network device, driven as Linux's virtio_net driver drives
-// it, on 1 MiB of guest memory in a buffer: frames transmitted go to a pipe
-// standing in for the TAP device, and frames to receive come over the
+// it, on 1 MiB of guest memory in a buffer: packets transmitted (header and
+// frame, as a TAP device with IFF_VNET_HDR takes them) go to a pipe
+// standing in for the TAP device, and packets to receive come over the
 // channel the receive thread would send them on. Needs no KVM.
 uses io, alloc, fs, thread
 allow unsafe
@@ -78,7 +79,19 @@ fn sent(io: Io, a: Allocator, pipe: kvm.Pipe, what: str) void {
     const b = a.alloc(65536, @as(u8, 0))
     defer a.free(b)
     const n = kvm.read_fd(pipe.r, b)
-    io.print(what, ": ", n, " bytes to the TAP, first ", b[0], ", last ", b[n - 1])
+    io.print(what, ": ", n, " bytes to the TAP; header flags ", b[0], ", gso ", b[1], ", gso_size ", @as(i64, b[4]) + 256 * @as(i64, b[5]), "; frame first ", b[12], ", last ", b[n - 1])
+}
+
+// A packet as the TAP device gives it: a header (all zero: no offload),
+// then a frame of len bytes.
+fn packet(a: Allocator, len: i64, first: u8) Buf(u8) {
+    var p = a.alloc(12 + len, @as(u8, 0))
+    var i = 0
+    while (i < len) {
+        p[12 + i] = first + @as(u8, i & 0x3f)
+        i = i + 1
+    }
+    return p
 }
 
 fn main(io: Io, a: Allocator, threads: Threads) !void {
@@ -125,8 +138,10 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     set(&n, mem, a, frames, 0x0a0, TX_USED)
     set(&n, mem, a, frames, 0x044, 1)
     io.print("rx wanted before DRIVER_OK: ", n.wants_rx(mem))
+    io.print("offload before DRIVER_OK: wanted ", n.offload_wanted(), ", taken ", n.offload)
     set(&n, mem, a, frames, 0x070, 15)
-    io.print("status ", reg(n, 0x070), ", rx wanted with no buffers: ", n.wants_rx(mem))
+    // A pipe refuses TUNSETOFFLOAD: what the TAP took stays as it was.
+    io.print("status ", reg(n, 0x070), ", rx wanted with no buffers: ", n.wants_rx(mem), ", offload wanted ", n.offload_wanted(), ", taken by a pipe ", n.offload)
 
     // Transmit: the header in one descriptor, a 60-byte frame in another.
     try fill(mem, TX_BUF, 12, 0)
@@ -150,6 +165,24 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     set(&n, mem, a, frames, 0x050, 1)
     try used(io, mem, TX_USED, "transmit 1526 in one")
     sent(io, a, pipe, "  frame")
+    // A TCP segment of 3000 bytes for the host to cut (HOST_TSO4): its
+    // header goes to the TAP as it is: NEEDS_CSUM, TCPV4, gso_size 1448.
+    try fill(mem, TX_BUF, 12, 0)
+    try mem.write_le(TX_BUF, 1, 1)
+    try mem.write_le(TX_BUF + 1, 1, 1)
+    try mem.write_le(TX_BUF + 2, 2, 54)
+    try mem.write_le(TX_BUF + 4, 2, 1448)
+    try mem.write_le(TX_BUF + 6, 2, 34)
+    try mem.write_le(TX_BUF + 8, 2, 16)
+    const f3000 = frame(a, 3000, 3)
+    defer a.free(f3000)
+    try mem.write(TX_BUF + 12, f3000[0..])
+    try desc(mem, TX_DESC, 6, TX_BUF, 12, F_NEXT, 7)
+    try desc(mem, TX_DESC, 7, TX_BUF + 12, 3000, 0, 0)
+    try offer(mem, TX_AVAIL, 6)
+    set(&n, mem, a, frames, 0x050, 1)
+    try used(io, mem, TX_USED, "transmit a 3000-byte segment")
+    sent(io, a, pipe, "  packet")
     // A header alone, and a frame after a writable buffer: not sent, but
     // given back.
     try desc(mem, TX_DESC, 3, TX_BUF, 12, 0, 0)
@@ -164,7 +197,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     set(&n, mem, a, frames, 0x064, 1)
 
     // Receive: a frame waits while there is no buffer for it.
-    tx.send(frame(a, 98, 33))
+    tx.send(packet(a, 98, 33))
     n.receive(mem, a, frames)
     io.print("frame, no buffer: rx used ", try mem.read_le(RX_USED + 2, 2), ", irq ", n.take_irq())
     // A buffer of 1526 bytes: the driver notifies queue 0, which brings the
@@ -183,7 +216,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try desc(mem, RX_DESC, 1, RX_BUF, 10, F_NEXT | F_WRITE, 2)
     try desc(mem, RX_DESC, 2, RX_BUF + 0x1000, 1516, F_WRITE, 0)
     try offer(mem, RX_AVAIL, 1)
-    tx.send(frame(a, 1514, 5))
+    tx.send(packet(a, 1514, 5))
     n.receive(mem, a, frames)
     try used(io, mem, RX_USED, "receive 1514 into 10 + 1516")
     io.print("  num_buffers ", try mem.read_le(RX_BUF + 0x1000, 2), ", frame first ", try mem.read_le(RX_BUF + 0x1000 + 2, 1), ", last ", try mem.read_le(RX_BUF + 0x1000 + 2 + 1513, 1))
@@ -191,17 +224,28 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     // empty.
     try desc(mem, RX_DESC, 3, RX_BUF, 64, F_WRITE, 0)
     try offer(mem, RX_AVAIL, 3)
-    tx.send(frame(a, 98, 33))
+    tx.send(packet(a, 98, 33))
     n.receive(mem, a, frames)
     try used(io, mem, RX_USED, "receive 98 into 64")
     io.print("  rx frames ", n.rx_frames, ", dropped ", n.rx_dropped)
     // A readable buffer on the receive queue: dropped too.
     try desc(mem, RX_DESC, 4, RX_BUF, 1526, 0, 0)
     try offer(mem, RX_AVAIL, 4)
-    tx.send(frame(a, 98, 33))
+    tx.send(packet(a, 98, 33))
     n.receive(mem, a, frames)
     try used(io, mem, RX_USED, "receive into a readable buffer")
     io.print("  dropped ", n.rx_dropped, ", rx wanted with none left: ", n.wants_rx(mem))
+    // A 30000-byte segment from the host (GUEST_TSO4) into a big-packet
+    // chain: four writable descriptors of 8192.
+    try desc(mem, RX_DESC, 4, 0x40000, 8192, F_NEXT | F_WRITE, 5)
+    try desc(mem, RX_DESC, 5, 0x42000, 8192, F_NEXT | F_WRITE, 6)
+    try desc(mem, RX_DESC, 6, 0x44000, 8192, F_NEXT | F_WRITE, 7)
+    try desc(mem, RX_DESC, 7, 0x46000, 8192, F_WRITE, 0)
+    try offer(mem, RX_AVAIL, 4)
+    tx.send(packet(a, 30000, 17))
+    n.receive(mem, a, frames)
+    try used(io, mem, RX_USED, "receive a 30000-byte segment into 4 x 8192")
+    io.print("  num_buffers ", try mem.read_le(0x40000 + 10, 2), ", frame first ", try mem.read_le(0x40000 + 12, 1), ", last ", try mem.read_le(0x40000 + 12 + 29999, 1), ", rx frames ", n.rx_frames)
 
     // Through the VMM's way in (mmio): buffers posted and a frame come
     // before DRIVER_OK; the write of DRIVER_OK itself brings the frame in.
@@ -223,9 +267,10 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try desc(mem, RX_DESC, 0, RX_BUF, 1526, F_WRITE, 0)
     try offer(mem, RX_AVAIL, 0)
     _ = m.mmio(mem, a, frames, kick, BASE + 0x050, 4, true, 0)
-    tx.send(frame(a, 60, 9))
+    tx.send(packet(a, 60, 9))
     io.print("before DRIVER_OK: rx used ", try mem.read_le(RX_USED + 2, 2), ", kick ", kick.load())
     _ = m.mmio(mem, a, frames, kick, BASE + 0x070, 4, true, 15)
+    io.print("a driver taking VERSION_1 alone: offload wanted ", m.offload_wanted())
     try used(io, mem, RX_USED, "DRIVER_OK brings the waiting frame in")
     io.print("  rx frames ", m.rx_frames, ", irq ", m.take_irq(), ", kick with the buffer used ", kick.load())
     // A buffer posted: kick is up, and an InterruptStatus read drains first.
@@ -234,12 +279,12 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     _ = m.mmio(mem, a, frames, kick, BASE + 0x050, 4, true, 0)
     io.print("buffer posted: kick ", kick.load())
     _ = m.mmio(mem, a, frames, kick, BASE + 0x064, 4, true, 1)
-    tx.send(frame(a, 70, 9))
+    tx.send(packet(a, 70, 9))
     io.print("isr read with a frame waiting: ", m.mmio(mem, a, frames, kick, BASE + 0x060, 4, false, 0), ", rx frames ", m.rx_frames)
 
     // A reset: nothing ready, nothing wanted.
     set(&n, mem, a, frames, 0x070, 0)
-    io.print("after reset: status ", reg(n, 0x070), ", rx wanted ", n.wants_rx(mem))
+    io.print("after reset: status ", reg(n, 0x070), ", rx wanted ", n.wants_rx(mem), ", offload wanted ", n.offload_wanted())
     set(&n, mem, a, frames, 0x030, 0)
     io.print("  queue 0 ready ", reg(n, 0x044))
 }
