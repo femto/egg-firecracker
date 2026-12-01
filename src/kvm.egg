@@ -105,6 +105,17 @@ const IFREQ_SIZE = 40
 const IFNAMSIZ = 16
 const IFF_TAP: u64 = 0x0002
 const IFF_NO_PI: u64 = 0x1000
+// Each frame read or written carries a virtio-net header in front, the one
+// the guest's driver uses, so offloads pass through as they are.
+const IFF_VNET_HDR: u64 = 0x4000
+// _IOW('T', 216, int), by pointer: the header's size.
+const TUNSETVNETHDRSZ: u64 = 0x400454D8
+// _IOW('T', 208, unsigned int), by value: what a reader of the TAP takes.
+const TUNSETOFFLOAD: u64 = 0x400454D0
+const VNET_HDR_SIZE = 12
+const TUN_F_CSUM: u64 = 0x01
+const TUN_F_TSO4: u64 = 0x02
+const TUN_F_TSO6: u64 = 0x04
 const KVM_CREATE_PIT2: u64 = 0x4040AE77
 const KVM_RUN: u64 = 0xAE80
 const KVM_GET_REGS: u64 = 0x8090AE81
@@ -242,8 +253,9 @@ fn restore_stdin(saved: Buf(u8)) void {
 
 // Up to @len(b) bytes of standard input into b; 0 at its end, negative on
 // an error.
-// A TAP device's file: Ethernet frames, one per read or write, with no
-// packet information in front (IFF_NO_PI) and no virtio-net header.
+// A TAP device's file: Ethernet frames, one per read or write, behind a
+// 12-byte virtio-net header (IFF_VNET_HDR) and no packet information
+// (IFF_NO_PI).
 fn open_tap(a: Allocator, name: str) !i32 {
     if (@len(name) == 0 or @len(name) >= IFNAMSIZ) {
         return error.BadTapName
@@ -257,9 +269,20 @@ fn open_tap(a: Allocator, name: str) !i32 {
         ifr[i] = name[i]
         i = i + 1
     }
-    put_le(&ifr[0..], IFNAMSIZ, 2, IFF_TAP | IFF_NO_PI)
+    put_le(&ifr[0..], IFNAMSIZ, 2, IFF_TAP | IFF_NO_PI | IFF_VNET_HDR)
     _ = try ioctl_buf(fd, TUNSETIFF, ifr)
+    var size = a.alloc(4, @as(u8, 0))
+    defer a.free(size)
+    put_le(&size[0..], 0, 4, @as(u64, VNET_HDR_SIZE))
+    _ = try ioctl_buf(fd, TUNSETVNETHDRSZ, size)
     return fd
+}
+
+// Which offloads the TAP device may hand its reader, as TUN_F_ flags:
+// partial checksums, TCP segments of up to 64 KiB. false when it refuses,
+// or the file is no TAP device (a pipe, in tests).
+fn tap_offload(fd: i32, flags: u64) bool {
+    return ioctl(fd, TUNSETOFFLOAD, flags) == 0
 }
 
 // A pipe's two ends, read and write.
@@ -586,11 +609,7 @@ const GuestMemory = struct {
         if (off < 0) {
             return error.OutOfGuestMemory
         }
-        var i = 0
-        while (i < n) {
-            a.push(&b, @ptrAdd(self.base, off + i).*)
-            i = i + 1
-        }
+        a.append_str(&b, @sliceFromPtr(@ptrAdd(self.base, off), n))
     }
 
     fn read_u8(self: GuestMemory, addr: u64) !u8 {

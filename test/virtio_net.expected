@@ -1,17 +1,20 @@
 magic 1953655158, version 2, device 1
 mac 279707654 512, byte 5 2, past it 0
 owns true true false; no device false
-features 1:32, status 11
+features 1:6563, status 11
 queue 2: max 0
 rx wanted before DRIVER_OK: false
-status 15, rx wanted with no buffers: false
+offload before DRIVER_OK 0
+status 15, rx wanted with no buffers: false, offload 7
 transmit 12 + 60: used 1 id 0 len 0
-  frame: 60 bytes to the TAP, first 1, last 60
+  frame: 72 bytes to the TAP; header flags 0, gso 0, gso_size 0; frame first 1, last 60
   irq true, isr 1, tx frames 1
 transmit 1526 in one: used 2 id 2 len 0
-  frame: 1514 bytes to the TAP, first 7, last 48
-header alone, then readable after writable: used 4 id 4 len 0
-  tx frames 2
+  frame: 1526 bytes to the TAP; header flags 0, gso 0, gso_size 0; frame first 7, last 48
+transmit a 3000-byte segment: used 3 id 6 len 0
+  packet: 3012 bytes to the TAP; header flags 1, gso 1, gso_size 1448; frame first 3, last 58
+header alone, then readable after writable: used 5 id 4 len 0
+  tx frames 3
 frame, no buffer: rx used 0, irq false
 rx wanted with a buffer: true
 receive 98: used 1 id 0 len 110
@@ -24,10 +27,13 @@ receive 98 into 64: used 3 id 3 len 0
   rx frames 2, dropped 1
 receive into a readable buffer: used 4 id 4 len 0
   dropped 2, rx wanted with none left: false
+receive a 30000-byte segment into 4 x 8192: used 5 id 4 len 30012
+  num_buffers 1, frame first 17, last 64, rx frames 3
 before DRIVER_OK: rx used 0, kick 0
+a driver taking VERSION_1 alone: offload 0
 DRIVER_OK brings the waiting frame in: used 1 id 0 len 72
   rx frames 1, irq true, kick with the buffer used 0
 buffer posted: kick 1
 isr read with a frame waiting: 1, rx frames 2
-after reset: status 0, rx wanted false
+after reset: status 0, rx wanted false, offload 0
   queue 0 ready 0

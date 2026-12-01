@@ -2,9 +2,16 @@
 // Firecracker: one region of registers, one interrupt line, a receive
 // queue (0) and a transmit queue (1), backed by a TAP device on the host.
 //
-// It offers VERSION_1 and MAC and no offloads, so every frame is a plain
-// Ethernet frame behind the 12-byte virtio-net header, which the device
-// strips on transmit and writes, all zero but num_buffers, on receive.
+// It offers checksum and TCP segmentation offloads both ways (CSUM,
+// HOST_TSO4/6: the guest sends partial checksums and segments of up to 64
+// KiB; GUEST_CSUM, GUEST_TSO4/6: the host may send it the same), and no
+// mergeable buffers: a guest taking big segments posts receive chains
+// that hold one (Linux's big packets). The TAP device reads and writes the
+// same 12-byte virtio-net header the guest's driver does (IFF_VNET_HDR),
+// so the header passes through as it is, and the host's kernel segments
+// and checksums what needs it; the device only sets num_buffers, which the
+// kernel leaves out, on receive. When the driver is up, the TAP device is
+// told which offloads the guest took (TUNSETOFFLOAD).
 //
 // Transmit is served when the guest notifies queue 1, while its vCPU waits
 // on that exit: each frame goes to the TAP in one write. Frames from the
@@ -22,8 +29,14 @@ const MMIO_SIZE: u64 = 0x1000
 const IRQ: u64 = 6
 
 const DEVICE_NET: u64 = 1
+const F_CSUM: u64 = 1 << 0
+const F_GUEST_CSUM: u64 = 1 << 1
 const F_MAC: u64 = 1 << 5
-const FEATURES: u64 = F_MAC | virtq.F_VERSION_1
+const F_GUEST_TSO4: u64 = 1 << 7
+const F_GUEST_TSO6: u64 = 1 << 8
+const F_HOST_TSO4: u64 = 1 << 11
+const F_HOST_TSO6: u64 = 1 << 12
+const FEATURES: u64 = F_CSUM | F_GUEST_CSUM | F_MAC | F_GUEST_TSO4 | F_GUEST_TSO6 | F_HOST_TSO4 | F_HOST_TSO6 | virtq.F_VERSION_1
 
 const RXQ = 0
 const TXQ = 1
@@ -33,9 +46,9 @@ const TXQ = 1
 // the two bytes), num_buffers.
 const HDR_LEN: u64 = 12
 const HDR_NUM_BUFFERS: u64 = 10
-// The largest frame passed on: the TAP device's MTU is far below it, and
-// without offloads no frame is bigger than 1514 bytes.
-const FRAME_MAX: u64 = 65536
+// The largest packet, header and frame, passed on either way: a TCP
+// segment of 64 KiB and its headers.
+const PACKET_MAX: u64 = 65536 + 256
 
 // Firecracker's guests take their address from the MAC: 06:00:AC:10:00:02
 // is 172.16.0.2.
@@ -49,13 +62,15 @@ const NetDevice = struct {
     t: virtq.Transport
     // An edge to send on IRQ, taken by the VMM after the access.
     raise: bool
+    // The TUN_F_ offloads the TAP device was last told the guest takes.
+    offload: u64
     // Frames transmitted and received, dropped for want of room or form.
     tx_frames: u64
     rx_frames: u64
     rx_dropped: u64
 
     fn init(tap: i32, mac: u64) NetDevice {
-        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .raise = false, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0 }
+        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0 }
     }
 
     fn none() NetDevice {
@@ -133,10 +148,30 @@ const NetDevice = struct {
             return
         }
         const q = self.t.write(mem, off, v)
+        self.set_offload()
         if (q == TXQ) {
             self.transmit(mem, a)
         } else if (q == RXQ) {
             self.receive(mem, a, rx)
+        }
+    }
+
+    // What the guest took, for the TAP device to send it: none until the
+    // driver is up, and none after a reset.
+    fn set_offload(inout self: NetDevice) void {
+        var f: u64 = 0
+        if (self.t.driver_ok() and self.t.negotiated(F_GUEST_CSUM)) {
+            f = kvm.TUN_F_CSUM
+            if (self.t.negotiated(F_GUEST_TSO4)) {
+                f = f | kvm.TUN_F_TSO4
+            }
+            if (self.t.negotiated(F_GUEST_TSO6)) {
+                f = f | kvm.TUN_F_TSO6
+            }
+        }
+        if (f != self.offload) {
+            _ = kvm.tap_offload(self.tap, f)
+            self.offload = f
         }
     }
 
@@ -168,29 +203,21 @@ const NetDevice = struct {
     fn send(self: NetDevice, mem: kvm.GuestMemory, a: Allocator, head: u64) bool {
         const q = self.t.qs[TXQ]
         const c = q.chain(mem, head)
-        if (!c.ok or !c.ordered or c.readable <= HDR_LEN or c.readable - HDR_LEN > FRAME_MAX) {
+        if (!c.ok or !c.ordered or c.readable <= HDR_LEN or c.readable > PACKET_MAX) {
             return false
         }
         var frame = Buf(u8).empty
         defer a.free(frame)
-        var start: u64 = 0
         var d = head
         var k: u64 = 0
         while (k < c.count) {
             const x = q.desc_at(mem, d)
             if (x.flags & virtq.DESC_F_WRITE == 0) {
-                // This descriptor's share of bytes [HDR_LEN, readable).
-                var lo = start
-                if (lo < HDR_LEN) {
-                    lo = HDR_LEN
-                }
-                const hi = start + x.len
-                if (lo < hi) {
-                    mem.append_to(a, &frame, x.addr + (lo - start), @as(i64, hi - lo)) catch {
+                if (x.len > 0) {
+                    mem.append_to(a, &frame, x.addr, @as(i64, x.len)) catch {
                         return false
                     }
                 }
-                start = hi
             }
             d = x.next
             k = k + 1
@@ -198,9 +225,10 @@ const NetDevice = struct {
         return kvm.write_frame(self.tap, frame)
     }
 
-    // Frames waiting on the channel into the guest's receive buffers, as
-    // long as there are both: each behind a header saying one buffer, and
-    // dropped when its buffer is too small or malformed.
+    // Packets (header and frame, from the TAP device) waiting on the
+    // channel into the guest's receive buffers, as long as there are both:
+    // each saying one buffer, and dropped when its buffer is too small or
+    // malformed.
     fn receive(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, rx: Receiver(Buf(u8))) void {
         var done = false
         while (self.wants_rx(mem)) {
@@ -213,7 +241,7 @@ const NetDevice = struct {
                 }
                 var written: u64 = 0
                 if (self.put(mem, @as(u64, head), frame[0..])) {
-                    written = HDR_LEN + @as(u64, @len(frame))
+                    written = @as(u64, @len(frame))
                     self.rx_frames = self.rx_frames + 1
                 } else {
                     self.rx_dropped = self.rx_dropped + 1
@@ -232,41 +260,42 @@ const NetDevice = struct {
         }
     }
 
-    // The header and frame into the writable stream of the chain at head,
-    // when it holds both.
-    fn put(self: NetDevice, mem: kvm.GuestMemory, head: u64, frame: []u8) bool {
+    // A packet, header and frame, into the writable stream of the chain at
+    // head, when it holds it: as the TAP device gave it, a copy per
+    // descriptor, but num_buffers (one buffer), which the kernel leaves
+    // unwritten.
+    fn put(self: NetDevice, mem: kvm.GuestMemory, head: u64, packet: []u8) bool {
         const q = self.t.qs[RXQ]
         const c = q.chain(mem, head)
-        const len = HDR_LEN + @as(u64, @len(frame))
-        if (!c.ok or c.readable != 0 or c.writable < len) {
+        const len = @as(u64, @len(packet))
+        if (!c.ok or c.readable != 0 or len <= HDR_LEN or c.writable < len) {
             return false
         }
         var start: u64 = 0
         var d = head
         var k: u64 = 0
-        while (k < c.count) {
+        while (k < c.count and start < len) {
             const x = q.desc_at(mem, d)
-            // This descriptor's share of bytes [0, len) of header and frame.
+            // This descriptor's share of bytes [0, len), in one copy.
             var hi = start + x.len
             if (hi > len) {
                 hi = len
             }
-            var p = start
-            while (p < hi) {
-                var b: u64 = 0
-                if (p >= HDR_LEN) {
-                    b = @as(u64, frame[@as(i64, p - HDR_LEN)])
-                } else if (p == HDR_NUM_BUFFERS) {
-                    b = 1
-                }
-                mem.write_le(x.addr + (p - start), 1, b) catch {
+            if (start < hi) {
+                mem.write(x.addr, packet[@as(i64, start)..@as(i64, hi)]) catch {
                     return false
                 }
-                p = p + 1
             }
             start = start + x.len
             d = x.next
             k = k + 1
+        }
+        // num_buffers: one buffer.
+        mem.write_le(q.stream_addr(mem, head, c.count, true, HDR_NUM_BUFFERS), 1, 1) catch {
+            return false
+        }
+        mem.write_le(q.stream_addr(mem, head, c.count, true, HDR_NUM_BUFFERS + 1), 1, 0) catch {
+            return false
         }
         return true
     }
@@ -289,19 +318,16 @@ fn set_kick(kick: Atomic, on: bool) void {
 fn rx_loop(sink tx: Sender(Buf(u8)), sink kick: Atomic, a: Allocator, vm: kvm.Vm, tap: i32) void {
     defer tx.close()
     defer kick.close()
-    const b = a.alloc(@as(i64, FRAME_MAX), @as(u8, 0))
-    defer a.free(b)
     while (true) {
-        const n = kvm.read_fd(tap, b)
+        // Read into a buffer of its own, the packet's size once read: sent
+        // on as it is, no copy.
+        var frame = a.alloc(@as(i64, PACKET_MAX), @as(u8, 0))
+        const n = kvm.read_fd(tap, frame)
         if (n <= 0) {
+            a.free(frame)
             return
         }
-        var frame = a.alloc(n, @as(u8, 0))
-        var i = 0
-        while (i < n) {
-            frame[i] = b[i]
-            i = i + 1
-        }
+        a.resize(&frame, n, 0)
         tx.send(frame)
         if (kick.swap(0) == 1) {
             vm.irq_pulse(a, IRQ) catch {
