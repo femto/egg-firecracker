@@ -62,7 +62,7 @@ const NetDevice = struct {
     t: virtq.Transport
     // An edge to send on IRQ, taken by the VMM after the access.
     raise: bool
-    // The TUN_F_ offloads the TAP device was last told the guest takes.
+    // The TUN_F_ offloads the TAP device took, last it was told.
     offload: u64
     // Frames transmitted and received, dropped for want of room or form.
     tx_frames: u64
@@ -156,9 +156,9 @@ const NetDevice = struct {
         }
     }
 
-    // What the guest took, for the TAP device to send it: none until the
-    // driver is up, and none after a reset.
-    fn set_offload(inout self: NetDevice) void {
+    // What the guest took, for the TAP device to send it, as TUN_F_ flags:
+    // none until the driver is up, and none after a reset.
+    fn offload_wanted(self: NetDevice) u64 {
         var f: u64 = 0
         if (self.t.driver_ok() and self.t.negotiated(F_GUEST_CSUM)) {
             f = kvm.TUN_F_CSUM
@@ -169,8 +169,15 @@ const NetDevice = struct {
                 f = f | kvm.TUN_F_TSO6
             }
         }
-        if (f != self.offload) {
-            _ = kvm.tap_offload(self.tap, f)
+        return f
+    }
+
+    // Tells the TAP device, when that changed. offload is what it took:
+    // left as it was when it refuses, so the next access tries again,
+    // rather than believing segments are off while it still sends them.
+    fn set_offload(inout self: NetDevice) void {
+        const f = self.offload_wanted()
+        if (f != self.offload and kvm.tap_offload(self.tap, f)) {
             self.offload = f
         }
     }

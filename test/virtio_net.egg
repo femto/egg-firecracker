@@ -138,9 +138,10 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     set(&n, mem, a, frames, 0x0a0, TX_USED)
     set(&n, mem, a, frames, 0x044, 1)
     io.print("rx wanted before DRIVER_OK: ", n.wants_rx(mem))
-    io.print("offload before DRIVER_OK ", n.offload)
+    io.print("offload before DRIVER_OK: wanted ", n.offload_wanted(), ", taken ", n.offload)
     set(&n, mem, a, frames, 0x070, 15)
-    io.print("status ", reg(n, 0x070), ", rx wanted with no buffers: ", n.wants_rx(mem), ", offload ", n.offload)
+    // A pipe refuses TUNSETOFFLOAD: what the TAP took stays as it was.
+    io.print("status ", reg(n, 0x070), ", rx wanted with no buffers: ", n.wants_rx(mem), ", offload wanted ", n.offload_wanted(), ", taken by a pipe ", n.offload)
 
     // Transmit: the header in one descriptor, a 60-byte frame in another.
     try fill(mem, TX_BUF, 12, 0)
@@ -269,7 +270,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     tx.send(packet(a, 60, 9))
     io.print("before DRIVER_OK: rx used ", try mem.read_le(RX_USED + 2, 2), ", kick ", kick.load())
     _ = m.mmio(mem, a, frames, kick, BASE + 0x070, 4, true, 15)
-    io.print("a driver taking VERSION_1 alone: offload ", m.offload)
+    io.print("a driver taking VERSION_1 alone: offload wanted ", m.offload_wanted())
     try used(io, mem, RX_USED, "DRIVER_OK brings the waiting frame in")
     io.print("  rx frames ", m.rx_frames, ", irq ", m.take_irq(), ", kick with the buffer used ", kick.load())
     // A buffer posted: kick is up, and an InterruptStatus read drains first.
@@ -283,7 +284,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
 
     // A reset: nothing ready, nothing wanted.
     set(&n, mem, a, frames, 0x070, 0)
-    io.print("after reset: status ", reg(n, 0x070), ", rx wanted ", n.wants_rx(mem), ", offload ", n.offload)
+    io.print("after reset: status ", reg(n, 0x070), ", rx wanted ", n.wants_rx(mem), ", offload wanted ", n.offload_wanted())
     set(&n, mem, a, frames, 0x030, 0)
     io.print("  queue 0 ready ", reg(n, 0x044))
 }
