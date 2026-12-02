@@ -6,9 +6,10 @@
 // Requests are served when the guest writes QueueNotify, while its vCPU
 // waits on that exit; the interrupt status then says so, and the VMM holds
 // the line high while it does.
-uses fs
+uses fs, alloc
 const kvm = @import("kvm.egg")
 const virtq = @import("virtq.egg")
+const state = @import("state.egg")
 
 const DEVICE_BLOCK: u64 = 2
 const F_BLK_RO: u64 = 1 << 5
@@ -46,6 +47,19 @@ const Blk = struct {
             features = features | F_BLK_RO
         }
         return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, features, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false, .read_only = read_only }
+    }
+
+    // Its transport and line, for a snapshot (state.egg): the disk, its
+    // place and whether it is read-only come from the configuration.
+    fn save(self: Blk, a: Allocator, inout out: Buf(u8)) void {
+        self.t.save(a, &out)
+        state.put_bool(a, &out, self.raised)
+    }
+
+    // Onto a drive made as the snapshot's was, its state as save wrote it.
+    fn load(inout self: Blk, b: []u8, inout r: state.Cursor) void {
+        self.t = virtq.Transport.load(b, &r)
+        self.raised = r.boolean(b)
     }
 
     // No device: its region is not there.

@@ -5,7 +5,9 @@
 // The queues' descriptor tables and rings are in guest memory, written by
 // the guest: every address, length, index and chain is checked, and a
 // request that fails a check fails alone, never the VMM.
+uses alloc
 const kvm = @import("kvm.egg")
+const state = @import("state.egg")
 
 // Where the devices sit, as Firecracker lays them out: slot k's registers
 // at MMIO_BASE + k * MMIO_SIZE, below 4 GiB, and its interrupt on IRQ
@@ -105,6 +107,28 @@ const Queue = struct {
 
     fn init() Queue {
         return Queue{ .num = 0, .ready = false, .desc = 0, .avail = 0, .used = 0, .last_avail = 0, .used_idx = 0 }
+    }
+
+    fn save(self: Queue, a: Allocator, inout out: Buf(u8)) void {
+        state.put_u64(a, &out, self.num)
+        state.put_bool(a, &out, self.ready)
+        state.put_u64(a, &out, self.desc)
+        state.put_u64(a, &out, self.avail)
+        state.put_u64(a, &out, self.used)
+        state.put_u64(a, &out, self.last_avail)
+        state.put_u64(a, &out, self.used_idx)
+    }
+
+    fn load(b: []u8, inout r: state.Cursor) Queue {
+        var q = Queue.init()
+        q.num = r.u64(b)
+        q.ready = r.boolean(b)
+        q.desc = r.u64(b)
+        q.avail = r.u64(b)
+        q.used = r.u64(b)
+        q.last_avail = r.u64(b) & 0xffff
+        q.used_idx = r.u64(b) & 0xffff
+        return q
     }
 
     // A split virtqueue's size is a power of 2, at most QUEUE_MAX, and its
@@ -275,6 +299,42 @@ const Transport = struct {
 
     fn init(device_id: u64, features: u64, nq: u64) Transport {
         return Transport{ .device_id = device_id, .features = features, .nq = nq, .status = 0, .device_features_sel = 0, .driver_features = 0, .driver_features_sel = 0, .queue_sel = 0, .qs = [2]Queue{ Queue.init(), Queue.init() }, .interrupt_status = 0 }
+    }
+
+    // Its registers and queues, for a snapshot (state.egg).
+    fn save(self: Transport, a: Allocator, inout out: Buf(u8)) void {
+        state.put_u64(a, &out, self.device_id)
+        state.put_u64(a, &out, self.features)
+        state.put_u64(a, &out, self.nq)
+        state.put_u64(a, &out, self.status)
+        state.put_u64(a, &out, self.device_features_sel)
+        state.put_u64(a, &out, self.driver_features)
+        state.put_u64(a, &out, self.driver_features_sel)
+        state.put_u64(a, &out, self.queue_sel)
+        self.qs[0].save(a, &out)
+        self.qs[1].save(a, &out)
+        state.put_u64(a, &out, self.interrupt_status)
+    }
+
+    // As save wrote it. A ready queue is one the guest set up, its rings
+    // in guest memory: the restore checks them (Queue.ok) against it.
+    fn load(b: []u8, inout r: state.Cursor) Transport {
+        var t = Transport.init(0, 0, 0)
+        t.device_id = r.u64(b)
+        t.features = r.u64(b)
+        t.nq = r.u64(b)
+        t.status = r.u64(b)
+        t.device_features_sel = r.u64(b)
+        t.driver_features = r.u64(b)
+        t.driver_features_sel = r.u64(b)
+        t.queue_sel = r.u64(b)
+        t.qs[0] = Queue.load(b, &r)
+        t.qs[1] = Queue.load(b, &r)
+        t.interrupt_status = r.u64(b)
+        if (t.nq > 2) {
+            r.ok = false
+        }
+        return t
     }
 
     // Back to the state before the driver found it.

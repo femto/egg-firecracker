@@ -131,8 +131,8 @@ With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
 `/machine-config` and `/actions` with `InstanceStart` or `SendCtrlAltDel`,
-`PATCH /vm`, and `GET /` and `/machine-config`, answered 204, 200 or
-400 with a `fault_message`. Drives and network interfaces, at most 19
+`PATCH /vm`, `PUT /snapshot/create`, and `GET /` and `/machine-config`,
+answered 204, 200 or 400 with a `fault_message`. Drives and network interfaces, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
 While the guest runs the API still answers, and refuses configuration
 changes; `PATCH /vm` and `SendCtrlAltDel` act on the running guest. The
@@ -162,7 +162,19 @@ has no signal handlers, so a vCPU is stopped as QEMU stops one: its
 thread blocks SIGURG, KVM unblocks it only inside `KVM_RUN`
 (`KVM_SET_SIGNAL_MASK`), and a SIGURG sent to the thread makes `KVM_RUN`
 return (`KVM_EXIT_INTR`) with no handler to run. Two vCPUs busy in the
-guest pause in about 12 ms. This is the first step towards snapshots.
+guest pause in about 12 ms.
+
+Paused, `PUT /snapshot/create` with `snapshot_path` and `mem_file_path`
+writes a snapshot (`src/snapshot.egg`): guest memory as a sparse file of
+its size, only the pages with anything in them written, and a state file
+of tagged sections (`src/state.egg`). It holds the VM's interrupt
+controllers, PIT and clock; for each vCPU its registers, special registers,
+XSAVE, XCRs, local APIC, MP state, pending events, debug registers, MSRs,
+CPUID and TSC frequency; and each device's state, which the devices write
+field by field, as Egg has no reflection. `tools/snapinfo.egg` lists a
+state file. Ubuntu with 1 GiB snapshots in about 0.4 s, 120 MB of the
+memory file written, and the state file is 39 KB. The format is this
+VMM's own, not Firecracker's; loading a snapshot is next.
 
 `SendCtrlAltDel` presses Ctrl, Alt and Del on the keyboard behind the
 i8042 (`src/i8042.egg`, after Firecracker's): systemd takes it as a request
@@ -211,7 +223,8 @@ eggc run test/real_mode.egg --pkg firecracker=src
 
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
-`test/json.egg`, `test/i8042.egg`, `test/cpuid.egg` and `test/api.egg` need no KVM (the API test makes a round
+`test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg` and
+`test/api.egg` need no KVM (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
 device, and the ACPI test follows the tables from the RSDP.
