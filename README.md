@@ -162,7 +162,11 @@ own, as Firecracker lays them out: slot k's registers at
 IOAPIC's 23, each with its node in the DSDT. The root drive takes slot 0,
 so it is `/dev/vda`; the other drives follow (`/dev/vdb` and on), then the
 network interfaces (`eth0`, `eth1` and on), each with a TAP device and a
-receive thread of its own. An interface given no `guest_mac` gets
+receive thread of its own. A drive with `is_read_only` (or `--ro-drive`)
+offers `VIRTIO_BLK_F_RO` and refuses writes; its image is opened read-only
+and locked shared, so guests can share one image none of them writes,
+while a guest that writes it has it to itself. A read-only root drive is
+mounted with `root=/dev/vda ro` (on the command line, with no CMDLINE). An interface given no `guest_mac` gets
 06:00:AC:10:00:02, then :03 and on. On the command line, `--drive` and
 `--tap` may be given again. With two drives and two TAP devices, Ubuntu
 mounts the second drive, and 200 MB pulled from each interface at once
@@ -187,7 +191,7 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 
 ```bash
 eggc build --release src/main.egg -o build/firecracker
-./build/firecracker vmlinux [--initrd FILE] [--drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]
+./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]
 ./build/firecracker --api-sock PATH
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src

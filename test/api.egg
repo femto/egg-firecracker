@@ -55,9 +55,11 @@ fn devices(io: Io, a: Allocator, cfg: api.Config) void {
     defer a.free(taps)
     const macs = cfg.macs(a)
     defer a.free(macs)
+    const ro = cfg.drives_read_only(a)
+    defer a.free(ro)
     var i = 0
     while (i < @len(drives)) {
-        io.print("  drive ", i, ": ", drives[i])
+        io.print("  drive ", i, ": ", drives[i], ", read-only ", ro[i])
         i = i + 1
     }
     i = 0
@@ -84,13 +86,17 @@ fn main(io: Io, a: Allocator) !void {
     one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": \"/fc/vmlinux\",}")
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"other\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true}")
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true, \"is_read_only\": true}")
+    // A read-only root is mounted so.
+    const ro_line = cfg.cmdline(a)
+    defer a.free(ro_line)
+    io.print("read-only root: ", ro_line)
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\"}")
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"\", \"is_root_device\": true}")
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true, \"is_read_only\": false, \"rate_limiter\": {\"bandwidth\": {\"size\": 1}}}")
     one(io, a, &cfg, "PUT", "/drives/data", "{\"drive_id\": \"data\", \"path_on_host\": \"/fc/d.ext4\", \"is_root_device\": false}")
     one(io, a, &cfg, "PUT", "/drives/again", "{\"drive_id\": \"again\", \"path_on_host\": \"/fc/a.ext4\", \"is_root_device\": true}")
     one(io, a, &cfg, "PUT", "/drives/same", "{\"drive_id\": \"same\", \"path_on_host\": \"/fc/d.ext4\", \"is_root_device\": false}")
-    one(io, a, &cfg, "PUT", "/drives/data", "{\"drive_id\": \"data\", \"path_on_host\": \"/fc/data.ext4\", \"is_root_device\": false}")
+    one(io, a, &cfg, "PUT", "/drives/data", "{\"drive_id\": \"data\", \"path_on_host\": \"/fc/data.ext4\", \"is_root_device\": false, \"is_read_only\": true}")
     one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\", \"guest_mac\": \"06:00:AC:10:00\"}")
     one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"\"}")
     one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\", \"guest_mac\": \"06:00:ac:10:00:03\"}")
@@ -167,6 +173,13 @@ fn main(io: Io, a: Allocator) !void {
     one(io, a, &long, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
     one(io, a, &long, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/r\", \"is_root_device\": false}")
     one(io, a, &long, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+
+    // One image twice: only read-only both times.
+    var shared = api.Config.init()
+    defer shared.deinit(a)
+    one(io, a, &shared, "PUT", "/drives/a", "{\"drive_id\": \"a\", \"path_on_host\": \"/img\", \"is_root_device\": false, \"is_read_only\": true}")
+    one(io, a, &shared, "PUT", "/drives/b", "{\"drive_id\": \"b\", \"path_on_host\": \"/img\", \"is_root_device\": false, \"is_read_only\": true}")
+    one(io, a, &shared, "PUT", "/drives/c", "{\"drive_id\": \"c\", \"path_on_host\": \"/img\", \"is_root_device\": false}")
 
     // 19 devices at most, drives and interfaces together.
     var many = api.Config.init()

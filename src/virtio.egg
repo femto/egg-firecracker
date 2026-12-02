@@ -11,6 +11,7 @@ const kvm = @import("kvm.egg")
 const virtq = @import("virtq.egg")
 
 const DEVICE_BLOCK: u64 = 2
+const F_BLK_RO: u64 = 1 << 5
 const F_BLK_FLUSH: u64 = 1 << 9
 const FEATURES: u64 = F_BLK_FLUSH | virtq.F_VERSION_1
 
@@ -35,15 +36,21 @@ const Blk = struct {
     irq: u64
     // The line as the VMM last set it.
     raised: bool
+    // Offered as read-only (VIRTIO_BLK_F_RO), and writes refused.
+    read_only: bool
 
     // The device at slot (virtq.slot_base, virtq.slot_irq).
-    fn init(disk: kvm.Disk, slot: i64) Blk {
-        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, FEATURES, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false }
+    fn init(disk: kvm.Disk, slot: i64, read_only: bool) Blk {
+        var features = FEATURES
+        if (read_only) {
+            features = features | F_BLK_RO
+        }
+        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, features, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false, .read_only = read_only }
     }
 
     // No device: its region is not there.
     fn none() Blk {
-        return Blk.init(kvm.Disk{ .fd = -1, .size = 0 }, 0)
+        return Blk.init(kvm.Disk{ .fd = -1, .size = 0 }, 0, false)
     }
 
     fn owns(self: Blk, addr: u64) bool {
@@ -165,6 +172,11 @@ const Blk = struct {
         }
         if (kind != T_IN and kind != T_OUT and kind != T_GET_ID) {
             return Outcome.status_only(BLK_S_UNSUPP)
+        }
+        // A read-only drive's file is not open for writing: a write fails
+        // here, before any data moves, as the driver should not send one.
+        if (kind == T_OUT and self.read_only) {
+            return Outcome.status_only(BLK_S_IOERR)
         }
         if (kind != T_GET_ID and sector > self.disk.size / SECTOR_SIZE) {
             return Outcome.status_only(BLK_S_IOERR)
