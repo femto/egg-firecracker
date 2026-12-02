@@ -205,8 +205,12 @@ fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends:
     defer give.close()
     defer ends.close()
     // Until it first runs: a vCPU other than 0 waits in KVM_RUN for an
-    // INIT, which KVM_RUN returns from with EAGAIN; it is run again.
+    // INIT, and KVM_RUN returns EAGAIN once one has come, with the vCPU
+    // past UNINITIALIZED: it is run again. Egg gives no errno, so that is
+    // how the EAGAIN is told from a failure. A wake with no INIT, still
+    // UNINITIALIZED, is retried a while; any other failure ends the machine.
     var started = false
+    var idle_wakes = 0
     while (true) {
         var waiting = false
         if (!started) {
@@ -214,7 +218,13 @@ fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends:
         }
         const exit = run_once(vcpu)
         if (exit.reason == RUN_FAILED and waiting) {
-            continue
+            if (moved_on(a, vcpu)) {
+                continue
+            }
+            idle_wakes = idle_wakes + 1
+            if (idle_wakes < MAX_IDLE_WAKES) {
+                continue
+            }
         }
         started = true
         var d = take.recv() orelse {
@@ -240,6 +250,9 @@ fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends:
 
 // An exit reason KVM has none of: KVM_RUN failed.
 const RUN_FAILED = -1
+// Failed KVM_RUNs a vCPU waiting for its INIT may have before it is one
+// that ends the machine.
+const MAX_IDLE_WAKES = 1000
 
 fn run_once(vcpu: kvm.Vcpu) kvm.Exit {
     return vcpu.run() catch {
@@ -252,6 +265,14 @@ fn uninitialized(a: Allocator, vcpu: kvm.Vcpu) bool {
         return false
     }
     return state == kvm.MP_STATE_UNINITIALIZED
+}
+
+// Whether the vCPU is known to be past UNINITIALIZED: an INIT has come.
+fn moved_on(a: Allocator, vcpu: kvm.Vcpu) bool {
+    const state = vcpu.mp_state(a) catch {
+        return false
+    }
+    return state != kvm.MP_STATE_UNINITIALIZED
 }
 
 fn handle(inout d: Devices, io: Io, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit) i64 {

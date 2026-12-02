@@ -617,7 +617,9 @@ const Kvm = struct {
 // the MADT lists them. KVM leaves these to the VMM, listing at most the
 // host's first subleaf; they are written here whole, a subleaf for the
 // threads, one for the cores and one that ends them, for each of the two
-// leaves the host has.
+// leaves the host has. On AMD (and Hygon), whose topology Linux reads from
+// 0x80000008 and 0x8000001e, those say the same; 0x80000026, AMD's newer
+// topology leaf, is left out, for Linux to use these.
 fn cpuid_for(a: Allocator, cpuid: Buf(u8), id: u64, count: u64) Buf(u8) {
     var b = Buf(u8).empty
     a.append_str(&b, cpuid[0..8])
@@ -626,6 +628,7 @@ fn cpuid_for(a: Allocator, cpuid: Buf(u8), id: u64, count: u64) Buf(u8) {
     while ((@as(u64, 1) << shift) < count) {
         shift = shift + 1
     }
+    const amd = amd_like(cpuid)
     var has_b = false
     var has_1f = false
     var n: u64 = 0
@@ -640,6 +643,8 @@ fn cpuid_for(a: Allocator, cpuid: Buf(u8), id: u64, count: u64) Buf(u8) {
             has_b = true
         } else if (f == 0x1f) {
             has_1f = true
+        } else if (amd and f == 0x80000026) {
+            // left out
         } else {
             const at = @len(b)
             a.append_str(&b, cpuid[e..e + CPUID_ENTRY_SIZE])
@@ -648,11 +653,23 @@ fn cpuid_for(a: Allocator, cpuid: Buf(u8), id: u64, count: u64) Buf(u8) {
                 // 23:16; EDX bit 28 (HTT) says that field counts.
                 const ebx = (le(b[0..], at + 16, 4) & 0xffff) | (id << 24) | ((count & 0xff) << 16)
                 put_le(&b[0..], at + 16, 4, ebx)
-                var edx = le(b[0..], at + 28, 4) & ~(@as(u64, 1) << 28)
+                var edx = le(b[0..], at + 24, 4) & ~(@as(u64, 1) << 28)
                 if (count > 1) {
                     edx = edx | (@as(u64, 1) << 28)
                 }
-                put_le(&b[0..], at + 28, 4, edx)
+                put_le(&b[0..], at + 24, 4, edx)
+            } else if (amd and f == 0x80000008) {
+                // ECX: the APIC ID bits for cores in 15:12, the cores
+                // less one in 7:0.
+                const ecx = (le(b[0..], at + 20, 4) & ~@as(u64, 0xf0ff)) | (shift << 12) | ((count - 1) & 0xff)
+                put_le(&b[0..], at + 20, 4, ecx)
+            } else if (amd and f == 0x8000001e) {
+                // EAX the extended APIC ID; EBX the core's ID, one thread
+                // per core (threads less one in 15:8); ECX node 0, one
+                // node (nodes less one in 10:8).
+                put_le(&b[0..], at + 12, 4, id)
+                put_le(&b[0..], at + 16, 4, id & 0xff)
+                put_le(&b[0..], at + 20, 4, 0)
             }
             n = n + 1
         }
@@ -668,6 +685,22 @@ fn cpuid_for(a: Allocator, cpuid: Buf(u8), id: u64, count: u64) Buf(u8) {
     }
     put_le(&b[0..], 0, 4, n)
     return b
+}
+
+// Whether leaf 0 names AMD ("AuthenticAMD") or Hygon ("HygonGenuine"):
+// EBX, the vendor's first four bytes.
+fn amd_like(cpuid: Buf(u8)) bool {
+    const total = @as(i64, le(cpuid[0..], 0, 4))
+    var i = 0
+    while (i < total and 8 + (i + 1) * CPUID_ENTRY_SIZE <= @len(cpuid)) {
+        const e = 8 + i * CPUID_ENTRY_SIZE
+        if (le(cpuid[0..], e, 4) == 0) {
+            const ebx = le(cpuid[0..], e + 16, 4)
+            return ebx == 0x68747541 or ebx == 0x6f677948
+        }
+        i = i + 1
+    }
+    return false
 }
 
 // Leaf f's subleaves, each with EAX the shift to the next level's ID, EBX

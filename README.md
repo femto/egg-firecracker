@@ -183,7 +183,7 @@ eggc run test/real_mode.egg --pkg firecracker=src
 
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
-`test/json.egg`, `test/i8042.egg` and `test/api.egg` need no KVM (the API test makes a round
+`test/json.egg`, `test/i8042.egg`, `test/cpuid.egg` and `test/api.egg` need no KVM (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
 device, and the ACPI test follows the tables from the RSDP.

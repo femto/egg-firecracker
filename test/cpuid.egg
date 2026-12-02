@@ -1,0 +1,54 @@
+// The CPUID each vCPU gets (kvm.cpuid_for), from a list as KVM gives it:
+// vCPU 2 of 4, from an Intel list and from an AMD one. Its APIC ID in
+// leaf 1, the topology leaves 0xb and 0x1f written whole (one package of
+// four cores), and on AMD 0x80000008 and 0x8000001e saying the same, with
+// 0x80000026 left out. Needs no KVM.
+uses io, alloc
+const kvm = @import("firecracker/kvm")
+
+// An entry: function, index, flags, eax, ebx, ecx, edx.
+fn entry(a: Allocator, inout b: Buf(u8), f: u64, index: u64, eax: u64, ebx: u64, ecx: u64, edx: u64) void {
+    var e = a.alloc(40, @as(u8, 0))
+    defer a.free(e)
+    kvm.put_le(&e[0..], 0, 4, f)
+    kvm.put_le(&e[0..], 4, 4, index)
+    kvm.put_le(&e[0..], 12, 4, eax)
+    kvm.put_le(&e[0..], 16, 4, ebx)
+    kvm.put_le(&e[0..], 20, 4, ecx)
+    kvm.put_le(&e[0..], 24, 4, edx)
+    a.append_str(&b, e)
+}
+
+// A host's list: its vendor in leaf 0, its own APIC ID and topology.
+fn host(a: Allocator, vendor: u64) Buf(u8) {
+    var b = a.alloc(8, @as(u8, 0))
+    entry(a, &b, 0, 0, 0x1f, vendor, 0, 0)
+    entry(a, &b, 1, 0, 0x906ed, 0x07100800, 0x7ffafbff, 0x0f8bfbff)
+    entry(a, &b, 0xb, 0, 1, 2, 0x100, 7)
+    entry(a, &b, 0x1f, 0, 1, 2, 0x100, 7)
+    entry(a, &b, 0x80000008, 0, 0x3030, 0, 0x7007, 0)
+    entry(a, &b, 0x8000001e, 0, 7, 0x103, 0x300, 0)
+    entry(a, &b, 0x80000026, 0, 1, 2, 0x100, 7)
+    kvm.put_le(&b[0..], 0, 4, 7)
+    return b
+}
+
+fn show(io: Io, a: Allocator, what: str, vendor: u64) void {
+    const h = host(a, vendor)
+    defer a.free(h)
+    const b = kvm.cpuid_for(a, h, 2, 4)
+    defer a.free(b)
+    const n = @as(i64, kvm.le(b[0..], 0, 4))
+    io.print(what, ": ", n, " entries")
+    var i = 0
+    while (i < n) {
+        const e = 8 + i * 40
+        io.print("  ", kvm.le(b[0..], e, 4), ".", kvm.le(b[0..], e + 4, 4), " flags ", kvm.le(b[0..], e + 8, 4), ": eax ", kvm.le(b[0..], e + 12, 4), " ebx ", kvm.le(b[0..], e + 16, 4), " ecx ", kvm.le(b[0..], e + 20, 4), " edx ", kvm.le(b[0..], e + 24, 4))
+        i = i + 1
+    }
+}
+
+fn main(io: Io, a: Allocator) void {
+    show(io, a, "Intel", 0x756e6547)
+    show(io, a, "AMD", 0x68747541)
+}
