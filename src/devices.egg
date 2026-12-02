@@ -103,6 +103,8 @@ const Devices = owned struct {
         }
         a.free(self.blks)
         a.free(self.nets)
+        // a.free ends each element: NetPort.deinit closes its channel and
+        // its Atomic.
         a.free(self.ports)
         a.free(self.line)
         self.rx.close()

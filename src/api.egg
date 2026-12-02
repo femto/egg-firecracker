@@ -87,6 +87,8 @@ const Config = owned struct {
         a.free(self.kernel)
         a.free(self.initrd)
         a.free(self.boot_args)
+        // a.free frees what each element holds too: the ids, paths and
+        // TAP names.
         a.free(self.drives)
         a.free(self.ifaces)
         @forget(self)
