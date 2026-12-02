@@ -8,7 +8,7 @@ uses io, alloc, fs
 const kvm = @import("firecracker/kvm")
 const api = @import("firecracker/api")
 
-fn request(a: Allocator, inout inbox: Buf(u8), method: str, path: str, body: []u8) void {
+fn request(a: Allocator, inout inbox: Buf(u8), method: str, path: []u8, body: []u8) void {
     a.append_str(&inbox, method)
     a.append_str(&inbox, " ")
     a.append_str(&inbox, path)
@@ -39,11 +39,32 @@ fn answer_all(io: Io, a: Allocator, inout inbox: Buf(u8), inout cfg: api.Config)
     }
 }
 
-fn one(io: Io, a: Allocator, inout cfg: api.Config, method: str, path: str, body: []u8) void {
+fn one(io: Io, a: Allocator, inout cfg: api.Config, method: str, path: []u8, body: []u8) void {
     var inbox = Buf(u8).empty
     defer a.free(inbox)
     request(a, &inbox, method, path, body)
     answer_all(io, a, &inbox, &cfg)
+}
+
+// The drives as they go to the guest, the root's first, and the network
+// interfaces with their MACs.
+fn devices(io: Io, a: Allocator, cfg: api.Config) void {
+    const drives = cfg.drive_paths(a)
+    defer a.free(drives)
+    const taps = cfg.tap_names(a)
+    defer a.free(taps)
+    const macs = cfg.macs(a)
+    defer a.free(macs)
+    var i = 0
+    while (i < @len(drives)) {
+        io.print("  drive ", i, ": ", drives[i])
+        i = i + 1
+    }
+    i = 0
+    while (i < @len(taps)) {
+        io.print("  interface ", i, ": ", taps[i], ", MAC ", macs[i])
+        i = i + 1
+    }
 }
 
 fn main(io: Io, a: Allocator) !void {
@@ -67,9 +88,15 @@ fn main(io: Io, a: Allocator) !void {
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"\", \"is_root_device\": true}")
     one(io, a, &cfg, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/fc/u.ext4\", \"is_root_device\": true, \"is_read_only\": false, \"rate_limiter\": {\"bandwidth\": {\"size\": 1}}}")
     one(io, a, &cfg, "PUT", "/drives/data", "{\"drive_id\": \"data\", \"path_on_host\": \"/fc/d.ext4\", \"is_root_device\": false}")
+    one(io, a, &cfg, "PUT", "/drives/again", "{\"drive_id\": \"again\", \"path_on_host\": \"/fc/a.ext4\", \"is_root_device\": true}")
+    one(io, a, &cfg, "PUT", "/drives/same", "{\"drive_id\": \"same\", \"path_on_host\": \"/fc/d.ext4\", \"is_root_device\": false}")
+    one(io, a, &cfg, "PUT", "/drives/data", "{\"drive_id\": \"data\", \"path_on_host\": \"/fc/data.ext4\", \"is_root_device\": false}")
     one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\", \"guest_mac\": \"06:00:AC:10:00\"}")
     one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"\"}")
     one(io, a, &cfg, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\", \"guest_mac\": \"06:00:ac:10:00:03\"}")
+    one(io, a, &cfg, "PUT", "/network-interfaces/eth1", "{\"iface_id\": \"eth1\", \"host_dev_name\": \"tap0\"}")
+    one(io, a, &cfg, "PUT", "/network-interfaces/eth1", "{\"iface_id\": \"eth1\", \"host_dev_name\": \"tap1\", \"guest_mac\": \"06:00:AC:10:00:03\"}")
+    one(io, a, &cfg, "PUT", "/network-interfaces/eth1", "{\"iface_id\": \"eth1\", \"host_dev_name\": \"tap1\"}")
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 1024}")
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 64}")
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 0, \"mem_size_mib\": 1024}")
@@ -81,7 +108,13 @@ fn main(io: Io, a: Allocator) !void {
     one(io, a, &cfg, "PUT", "/drives/", "{}")
     one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"SendCtrlAltDel\"}")
     one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"Explode\"}")
-    io.print("before start: ", cfg.vcpus, " vCPUs, kernel ", cfg.kernel, ", drive ", cfg.drive, " root ", cfg.root, ", tap ", cfg.tap, " mac ", cfg.mac, ", ", cfg.mem_mib, " MiB")
+    devices(io, a, cfg)
+    // eth1's default MAC, 06:00:AC:10:00:03, is the one eth0 was given:
+    // refused at InstanceStart, then given its own.
+    one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &cfg, "PUT", "/network-interfaces/eth1", "{\"iface_id\": \"eth1\", \"host_dev_name\": \"tap1\", \"guest_mac\": \"06:00:AC:10:01:02\"}")
+    io.print("before start: ", cfg.vcpus, " vCPUs, kernel ", cfg.kernel, ", ", cfg.mem_mib, " MiB")
+    devices(io, a, cfg)
     const line = cfg.cmdline(a)
     defer a.free(line)
     io.print("cmdline: ", line)
@@ -134,6 +167,45 @@ fn main(io: Io, a: Allocator) !void {
     one(io, a, &long, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
     one(io, a, &long, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/r\", \"is_root_device\": false}")
     one(io, a, &long, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+
+    // 19 devices at most, drives and interfaces together.
+    var many = api.Config.init()
+    defer many.deinit(a)
+    var body2 = Buf(u8).empty
+    defer a.free(body2)
+    var where = Buf(u8).empty
+    defer a.free(where)
+    k = 0
+    while (k < 20) {
+        a.resize(&body2, 0, 0)
+        a.append_str(&body2, "{\"drive_id\": \"d")
+        a.append_int(&body2, k)
+        a.append_str(&body2, "\", \"path_on_host\": \"/d")
+        a.append_int(&body2, k)
+        a.append_str(&body2, "\", \"is_root_device\": false}")
+        a.resize(&where, 0, 0)
+        a.append_str(&where, "/drives/d")
+        a.append_int(&where, k)
+        if (k >= 18) {
+            one(io, a, &many, "PUT", where, body2)
+        } else {
+            var quiet = Buf(u8).empty
+            defer a.free(quiet)
+            request(a, &quiet, "PUT", where, body2)
+            const req = (try api.take(a, &quiet)) orelse {
+                return
+            }
+            defer req.deinit(a)
+            const r = api.handle(a, &many, req)
+            r.deinit(a)
+        }
+        k = k + 1
+    }
+    one(io, a, &many, "PUT", "/drives/d3", "{\"drive_id\": \"d3\", \"path_on_host\": \"/d3b\", \"is_root_device\": true}")
+    one(io, a, &many, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\"}")
+    const first = many.drive_paths(a)
+    defer a.free(first)
+    io.print(@len(first), " drives, the first ", first[0], ", the second ", first[1])
 
     // Partial requests wait; a body past the limit is refused.
     var part = Buf(u8).empty

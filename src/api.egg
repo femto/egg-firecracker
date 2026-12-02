@@ -9,12 +9,15 @@
 //     PUT /actions                     action_type: InstanceStart
 //     GET /, GET /machine-config
 //
-// One drive and one network interface; 1 to 32 vCPUs. Once the guest runs, the
-// API still answers, and a change to the configuration is refused.
+// Drives and network interfaces, at most 19 together (virtq.SLOTS), one
+// drive the root; 1 to 32 vCPUs. Once the guest runs, the API still
+// answers, and a change to the configuration is refused.
 uses alloc, io, fs, thread
 const kvm = @import("kvm.egg")
 const json = @import("json.egg")
 const boot = @import("boot.egg")
+const vnet = @import("net.egg")
+const virtq = @import("virtq.egg")
 
 // A request, head and body, is no longer than this.
 const MAX_REQUEST = 65536
@@ -31,7 +34,6 @@ const MEM_MIB_MAX = 3072
 const DEFAULT_MEM_MIB = 512
 const DEFAULT_CMDLINE = "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd"
 const ROOT_CMDLINE = " root=/dev/vda rw"
-const DEFAULT_MAC: u64 = 0x020010ac0006
 
 const Request = owned struct {
     method: Buf(u8)
@@ -46,6 +48,21 @@ const Request = owned struct {
     }
 }
 
+// A drive as PUT /drives/{id} gave it.
+const Drive = struct {
+    id: Buf(u8)
+    path: Buf(u8)
+    root: bool
+}
+
+// A network interface as PUT /network-interfaces/{id} gave it; its MAC, or
+// 0 for the default by its place (vnet.default_mac).
+const Iface = struct {
+    id: Buf(u8)
+    tap: Buf(u8)
+    mac: u64
+}
+
 // What a guest is to be: built by the requests, read when it starts.
 const Config = owned struct {
     kernel: Buf(u8)
@@ -53,12 +70,9 @@ const Config = owned struct {
     // Given, even as "": the default only for none at all.
     boot_args: Buf(u8)
     has_args: bool
-    drive_id: Buf(u8)
-    drive: Buf(u8)
-    root: bool
-    iface_id: Buf(u8)
-    tap: Buf(u8)
-    mac: u64
+    // In the order they came; a PUT of one already there replaces it.
+    drives: Buf(Drive)
+    ifaces: Buf(Iface)
     vcpus: i64
     mem_mib: i64
     started: bool
@@ -66,17 +80,15 @@ const Config = owned struct {
     ctrl_alt_del: bool
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drive_id = Buf(u8).empty, .drive = Buf(u8).empty, .root = false, .iface_id = Buf(u8).empty, .tap = Buf(u8).empty, .mac = DEFAULT_MAC, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
         a.free(self.kernel)
         a.free(self.initrd)
         a.free(self.boot_args)
-        a.free(self.drive_id)
-        a.free(self.drive)
-        a.free(self.iface_id)
-        a.free(self.tap)
+        a.free(self.drives)
+        a.free(self.ifaces)
         @forget(self)
     }
 
@@ -89,10 +101,73 @@ const Config = owned struct {
         } else {
             a.append_str(&line, DEFAULT_CMDLINE)
         }
-        if (@len(self.drive) > 0 and self.root) {
+        if (self.has_root()) {
             a.append_str(&line, ROOT_CMDLINE)
         }
         return line
+    }
+
+    fn has_root(self: Config) bool {
+        var i = 0
+        while (i < @len(self.drives)) {
+            if (self.drives[i].root) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    // The drives' paths, the root drive's first, so that it is /dev/vda;
+    // kept for the whole run.
+    fn drive_paths(self: Config, a: Allocator) Buf(str) {
+        var out = Buf(str).empty
+        var i = 0
+        while (i < @len(self.drives)) {
+            if (self.drives[i].root) {
+                a.push(&out, a.leak(self.drives[i].path))
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(self.drives)) {
+            if (!self.drives[i].root) {
+                a.push(&out, a.leak(self.drives[i].path))
+            }
+            i = i + 1
+        }
+        return out
+    }
+
+    // The interfaces' TAP devices, in order; kept for the whole run.
+    fn tap_names(self: Config, a: Allocator) Buf(str) {
+        var out = Buf(str).empty
+        var i = 0
+        while (i < @len(self.ifaces)) {
+            a.push(&out, a.leak(self.ifaces[i].tap))
+            i = i + 1
+        }
+        return out
+    }
+
+    // The interfaces' MACs, in order, a default for one given none.
+    fn macs(self: Config, a: Allocator) Buf(u64) {
+        var out = Buf(u64).empty
+        var i = 0
+        while (i < @len(self.ifaces)) {
+            var mac = self.ifaces[i].mac
+            if (mac == 0) {
+                mac = vnet.default_mac(i)
+            }
+            a.push(&out, mac)
+            i = i + 1
+        }
+        return out
+    }
+
+    // Whether another device would take one slot too many.
+    fn full(self: Config) bool {
+        return @len(self.drives) + @len(self.ifaces) >= virtq.SLOTS
     }
 }
 
@@ -388,12 +463,27 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     if (ro orelse false) {
         return fault(a, "Read-only drives are not supported yet.")
     }
-    if (@len(cfg.drive_id) > 0 and cfg.drive_id != drive_id) {
-        return fault(a, "Only one drive is supported.")
+    var at = -1
+    var i = 0
+    while (i < @len(cfg.drives)) {
+        if (cfg.drives[i].id == drive_id) {
+            at = i
+        } else if (root and cfg.drives[i].root) {
+            return fault(a, "Only one drive can be the root device.")
+        } else if (cfg.drives[i].path == path) {
+            return fault(a, "path_on_host is another drive's.")
+        }
+        i = i + 1
     }
-    set(a, &cfg.drive_id, drive_id)
-    set(a, &cfg.drive, path)
-    cfg.root = root
+    if (at < 0 and cfg.full()) {
+        return fault(a, "Drives and network interfaces are at most 19 together.")
+    }
+    const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root }
+    if (at >= 0) {
+        a.free(@replace(&cfg.drives[at], d))
+    } else {
+        a.push(&cfg.drives, d)
+    }
     return done()
 }
 
@@ -420,19 +510,34 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         return fault(a, "guest_mac must be a string.")
     }) orelse Buf(u8).empty
     defer a.free(mac_text)
-    var mac = DEFAULT_MAC
+    var mac: u64 = 0
     if (json.has(body, "guest_mac")) {
         mac = parse_mac(mac_text)
         if (mac == 0) {
             return fault(a, "guest_mac must be six hex bytes, as 06:00:AC:10:00:02.")
         }
     }
-    if (@len(cfg.iface_id) > 0 and cfg.iface_id != iface_id) {
-        return fault(a, "Only one network interface is supported.")
+    var at = -1
+    var i = 0
+    while (i < @len(cfg.ifaces)) {
+        if (cfg.ifaces[i].id == iface_id) {
+            at = i
+        } else if (cfg.ifaces[i].tap == tap) {
+            return fault(a, "host_dev_name is another interface's.")
+        } else if (mac != 0 and cfg.ifaces[i].mac == mac) {
+            return fault(a, "guest_mac is another interface's.")
+        }
+        i = i + 1
     }
-    set(a, &cfg.iface_id, iface_id)
-    set(a, &cfg.tap, tap)
-    cfg.mac = mac
+    if (at < 0 and cfg.full()) {
+        return fault(a, "Drives and network interfaces are at most 19 together.")
+    }
+    const f = Iface{ .id = a.concat(iface_id, ""), .tap = a.concat(tap, ""), .mac = mac }
+    if (at >= 0) {
+        a.free(@replace(&cfg.ifaces[at], f))
+    } else {
+        a.push(&cfg.ifaces, f)
+    }
     return done()
 }
 
@@ -456,6 +561,20 @@ fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
         defer a.free(line)
         if (@len(line) >= boot.CMDLINE_MAX_SIZE) {
             return fault(a, "The kernel command line is too long.")
+        }
+        // A default MAC can be one given to another interface.
+        const macs = cfg.macs(a)
+        defer a.free(macs)
+        var i = 0
+        while (i < @len(macs)) {
+            var j = i + 1
+            while (j < @len(macs)) {
+                if (macs[i] == macs[j]) {
+                    return fault(a, "Two network interfaces have the same MAC: give each its guest_mac.")
+                }
+                j = j + 1
+            }
+            i = i + 1
         }
         cfg.started = true
         return done()

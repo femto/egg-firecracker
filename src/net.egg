@@ -1,6 +1,7 @@
 // A virtio network device on the virtio-mmio transport (virtq.egg), as in
-// Firecracker: one region of registers, one interrupt line, a receive
-// queue (0) and a transmit queue (1), backed by a TAP device on the host.
+// Firecracker: one region of registers, one interrupt line, at its slot
+// (virtq.slot_base), a receive queue (0) and a transmit queue (1), backed
+// by a TAP device on the host.
 //
 // It offers checksum and TCP segmentation offloads both ways (CSUM,
 // HOST_TSO4/6: the guest sends partial checksums and segments of up to 64
@@ -23,10 +24,6 @@
 uses io, fs, alloc, thread
 const kvm = @import("kvm.egg")
 const virtq = @import("virtq.egg")
-
-const MMIO_BASE: u64 = 0xc0001000
-const MMIO_SIZE: u64 = 0x1000
-const IRQ: u64 = 6
 
 const DEVICE_NET: u64 = 1
 const F_CSUM: u64 = 1 << 0
@@ -54,13 +51,22 @@ const PACKET_MAX: u64 = 65536 + 256
 // is 172.16.0.2.
 const DEFAULT_MAC: u64 = 0x020010ac0006
 
+// The MAC network interface k gets when none is given: 06:00:AC:10:00:02,
+// then :03 and on, as its last byte (the highest here) counts up.
+fn default_mac(k: i64) u64 {
+    return DEFAULT_MAC + (@as(u64, k) << 40)
+}
+
 const NetDevice = struct {
     // The TAP device's file, written by transmit; -1 for no device.
     tap: i32
     // The MAC, its first byte lowest.
     mac: u64
     t: virtq.Transport
-    // An edge to send on IRQ, taken by the VMM after the access.
+    // Its region's address and its interrupt line.
+    base: u64
+    irq: u64
+    // An edge to send on irq, taken by the VMM after the access.
     raise: bool
     // The TUN_F_ offloads the TAP device took, last it was told.
     offload: u64
@@ -69,16 +75,17 @@ const NetDevice = struct {
     rx_frames: u64
     rx_dropped: u64
 
-    fn init(tap: i32, mac: u64) NetDevice {
-        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0 }
+    // The device at slot (virtq.slot_base, virtq.slot_irq).
+    fn init(tap: i32, mac: u64, slot: i64) NetDevice {
+        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0 }
     }
 
     fn none() NetDevice {
-        return NetDevice.init(-1, DEFAULT_MAC)
+        return NetDevice.init(-1, DEFAULT_MAC, 0)
     }
 
     fn owns(self: NetDevice, addr: u64) bool {
-        return self.tap >= 0 and addr >= MMIO_BASE and addr < MMIO_BASE + MMIO_SIZE
+        return self.tap >= 0 and addr >= self.base and addr < self.base + virtq.MMIO_SIZE
     }
 
     fn take_irq(inout self: NetDevice) bool {
@@ -98,7 +105,7 @@ const NetDevice = struct {
     // bytes at a time; the configuration space (struct virtio_net_config:
     // the MAC, 6 bytes) at any width.
     fn read(self: NetDevice, addr: u64, size: i64) u64 {
-        const off = addr - MMIO_BASE
+        const off = addr - self.base
         if (off >= virtq.CONFIG) {
             var v: u64 = 0
             var i: u64 = 0
@@ -143,7 +150,7 @@ const NetDevice = struct {
     // queue sends what is there; one of the receive queue means buffers to
     // fill with frames waiting.
     fn write(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, rx: Receiver(Buf(u8)), addr: u64, size: i64, v: u64) void {
-        const off = addr - MMIO_BASE
+        const off = addr - self.base
         if (size != 4 or off >= virtq.CONFIG) {
             return
         }
@@ -318,11 +325,11 @@ fn set_kick(kick: Atomic, on: bool) void {
 
 // The receive side's thread: frames from the TAP device, one per read,
 // each sent over the channel to the vCPU thread. A guest idle in KVM_RUN
-// learns of them by an edge on IRQ, sent only when kick says the guest has
+// learns of them by an edge on irq, sent only when kick says the guest has
 // buffers for them and no edge is out already: the vCPU thread sets it,
 // this thread takes it. A frame that waits is picked up the next time the
 // guest touches the device.
-fn rx_loop(sink tx: Sender(Buf(u8)), sink kick: Atomic, a: Allocator, vm: kvm.Vm, tap: i32) void {
+fn rx_loop(sink tx: Sender(Buf(u8)), sink kick: Atomic, a: Allocator, vm: kvm.Vm, tap: i32, irq: u64) void {
     defer tx.close()
     defer kick.close()
     while (true) {
@@ -337,7 +344,7 @@ fn rx_loop(sink tx: Sender(Buf(u8)), sink kick: Atomic, a: Allocator, vm: kvm.Vm
         a.resize(&frame, n, 0)
         tx.send(frame)
         if (kick.swap(0) == 1) {
-            vm.irq_pulse(a, IRQ) catch {
+            vm.irq_pulse(a, irq) catch {
                 return
             }
         }

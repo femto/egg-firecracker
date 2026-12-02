@@ -9,8 +9,7 @@
 // memory the e820 map leaves out.
 uses alloc
 const kvm = @import("kvm.egg")
-const virtio = @import("virtio.egg")
-const vnet = @import("net.egg")
+const virtq = @import("virtq.egg")
 
 const TABLES_START: u64 = 0x9fc00
 const RSDP_ADDR: u64 = 0xe0000
@@ -41,13 +40,14 @@ const IAPC_VGA_NOT_PRESENT: u64 = 1 << 2
 
 // Writes the tables, the DSDT describing the block device when there is
 // one; gives the RSDP's address.
-fn write_tables(mem: kvm.GuestMemory, a: Allocator, vcpus: i64, with_blk: bool, with_net: bool) !u64 {
+// drives and nets: how many of each, in their slots (virtq.slot_base).
+fn write_tables(mem: kvm.GuestMemory, a: Allocator, vcpus: i64, drives: i64, nets: i64) !u64 {
     var addr = TABLES_START
 
     var dsdt = Buf(u8).empty
     defer a.free(dsdt)
     header(a, &dsdt, "DSDT", 2, "EGGVDSDT")
-    dsdt_body(a, &dsdt, with_blk, with_net)
+    dsdt_body(a, &dsdt, drives, nets)
     finish(&dsdt)
     const dsdt_addr = addr
     try mem.write(addr, dsdt[0..])
@@ -133,7 +133,7 @@ fn write_tables(mem: kvm.GuestMemory, a: Allocator, vcpus: i64, with_blk: bool, 
 }
 
 // The DSDT's AML: COM1, the i8042, and the block and network devices.
-fn dsdt_body(a: Allocator, inout out: Buf(u8), with_blk: bool, with_net: bool) void {
+fn dsdt_body(a: Allocator, inout out: Buf(u8), drives: i64, nets: i64) void {
     // Device (\_SB.COM1): an 8250 at 0x3f8 on IRQ 4.
     var com1 = Buf(u8).empty
     defer a.free(com1)
@@ -171,32 +171,37 @@ fn dsdt_body(a: Allocator, inout out: Buf(u8), with_blk: bool, with_net: bool) v
     name_crs(a, &ps2, ps2_res)
     device(a, &out, ps2)
 
-    // The block device's line is level-triggered (it follows its interrupt
-    // status); the network device's is an edge, as in Firecracker.
-    if (with_blk) {
-        virtio_device(a, &out, "V000", 0, virtio.MMIO_BASE, virtio.MMIO_SIZE, virtio.IRQ, false)
-    }
-    if (with_net) {
-        virtio_device(a, &out, "V001", 1, vnet.MMIO_BASE, vnet.MMIO_SIZE, vnet.IRQ, true)
+    // A device per slot, \_SB.Vnnn with nnn the slot in hex: the drives,
+    // then the network interfaces. A block device's line is
+    // level-triggered (it follows its interrupt status); a network
+    // device's is an edge, as in Firecracker.
+    var slot = 0
+    while (slot < drives + nets) {
+        virtio_device(a, &out, slot, slot >= drives)
+        slot = slot + 1
     }
 }
 
-// Device (name): virtio-mmio, its registers and its IRQ.
-fn virtio_device(a: Allocator, inout out: Buf(u8), name: str, uid: u64, base: u64, size: u64, irq: u64, edge: bool) void {
+// Device (\_SB.Vnnn): virtio-mmio at slot, its registers and its IRQ.
+fn virtio_device(a: Allocator, inout out: Buf(u8), slot: i64, edge: bool) void {
+    const digits = "0123456789ABCDEF"
     var v = Buf(u8).empty
     defer a.free(v)
-    a.append_str(&v, name)
+    a.push(&v, 'V')
+    a.push(&v, digits[(slot >> 8) & 0xf])
+    a.push(&v, digits[(slot >> 4) & 0xf])
+    a.push(&v, digits[slot & 0xf])
     name_str(a, &v, "_HID", "LNRO0005")
-    name_int(a, &v, "_UID", uid)
+    name_int(a, &v, "_UID", @as(u64, slot))
     a.append_str(&v, "\x08_CCA\x01")      // Name (_CCA, One)
     var res = Buf(u8).empty
     defer a.free(res)
     put(a, &res, 0x86, 1)                 // Memory32Fixed, read/write
     put(a, &res, 9, 2)
     put(a, &res, 1, 1)
-    put(a, &res, base, 4)
-    put(a, &res, size, 4)
-    interrupt(a, &res, irq, edge)
+    put(a, &res, virtq.slot_base(slot), 4)
+    put(a, &res, virtq.MMIO_SIZE, 4)
+    interrupt(a, &res, virtq.slot_irq(slot), edge)
     name_crs(a, &v, res)
     device(a, &out, v)
 }

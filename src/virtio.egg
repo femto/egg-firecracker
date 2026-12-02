@@ -1,7 +1,7 @@
 // A virtio block device on the virtio-mmio transport (virtq.egg), as in
 // Firecracker: one region of registers below 4 GiB, one interrupt line,
-// one queue. The kernel finds it in the ACPI tables' DSDT (acpi.egg), at
-// Firecracker's address for its first device.
+// one queue, at its slot (virtq.slot_base). The kernel finds it in the ACPI
+// tables' DSDT (acpi.egg).
 //
 // Requests are served when the guest writes QueueNotify, while its vCPU
 // waits on that exit; the interrupt status then says so, and the VMM holds
@@ -9,10 +9,6 @@
 uses fs
 const kvm = @import("kvm.egg")
 const virtq = @import("virtq.egg")
-
-const MMIO_BASE: u64 = 0xc0000000
-const MMIO_SIZE: u64 = 0x1000
-const IRQ: u64 = 5
 
 const DEVICE_BLOCK: u64 = 2
 const F_BLK_FLUSH: u64 = 1 << 9
@@ -34,18 +30,24 @@ const ID = "egg-firecracker"   // at most 20 bytes, VIRTIO_BLK_ID_BYTES
 const Blk = struct {
     disk: kvm.Disk
     t: virtq.Transport
+    // Its region's address and its interrupt line.
+    base: u64
+    irq: u64
+    // The line as the VMM last set it.
+    raised: bool
 
-    fn init(disk: kvm.Disk) Blk {
-        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, FEATURES, 1) }
+    // The device at slot (virtq.slot_base, virtq.slot_irq).
+    fn init(disk: kvm.Disk, slot: i64) Blk {
+        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, FEATURES, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false }
     }
 
     // No device: its region is not there.
     fn none() Blk {
-        return Blk.init(kvm.Disk{ .fd = -1, .size = 0 })
+        return Blk.init(kvm.Disk{ .fd = -1, .size = 0 }, 0)
     }
 
     fn owns(self: Blk, addr: u64) bool {
-        return self.disk.fd >= 0 and addr >= MMIO_BASE and addr < MMIO_BASE + MMIO_SIZE
+        return self.disk.fd >= 0 and addr >= self.base and addr < self.base + virtq.MMIO_SIZE
     }
 
     // The interrupt line, level-triggered: high while InterruptStatus has
@@ -57,7 +59,7 @@ const Blk = struct {
     // A read of size bytes at addr in the region. Registers are read 4
     // bytes at a time; the configuration space at any width.
     fn read(self: Blk, addr: u64, size: i64) u64 {
-        const off = addr - MMIO_BASE
+        const off = addr - self.base
         if (off >= virtq.CONFIG) {
             return self.read_config(off - virtq.CONFIG, size)
         }
@@ -86,7 +88,7 @@ const Blk = struct {
     // A write of size bytes at addr in the region; a QueueNotify serves the
     // queue there and then.
     fn write(inout self: Blk, mem: kvm.GuestMemory, addr: u64, size: i64, v: u64) void {
-        const off = addr - MMIO_BASE
+        const off = addr - self.base
         if (size != 4 or off >= virtq.CONFIG) {
             return
         }
