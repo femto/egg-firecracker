@@ -56,6 +56,7 @@ extern fn setsockopt(fd: i32, level: i32, name: i32, value: *u8, len: u32) i32 u
 // <signal.h>, which Egg's C has on macOS, where it would clash.)
 extern fn send(fd: i32, buf: *u8, n: usize, flags: i32) i64 uses fs
 
+const O_RDONLY: i32 = 0
 const O_RDWR: i32 = 2
 const O_CREAT_LINUX: i32 = 0x40
 const O_EXCL_LINUX: i32 = 0x80
@@ -78,6 +79,7 @@ const SOL_SOCKET_LINUX: i32 = 1
 const SO_RCVTIMEO_LINUX: i32 = 20
 const SOL_SOCKET_BSD: i32 = 0xffff
 const SO_RCVTIMEO_BSD: i32 = 0x1006
+const LOCK_SH: i32 = 1
 const LOCK_EX: i32 = 2
 const LOCK_NB: i32 = 4
 const O_CLOEXEC: i32 = 0x80000
@@ -476,11 +478,19 @@ const Disk = struct {
     size: u64
 
     // Locked for this process alone: two guests writing one file system
-    // image would corrupt it.
-    fn open_path(a: Allocator, path: str) !Disk {
-        const fd = try sys(open(a.cstr(path), O_RDWR | O_CLOEXEC, 0))
+    // image would corrupt it. Read-only, the file is opened so and locked
+    // shared: guests may share an image none of them writes, and none
+    // reads one another writes.
+    fn open_path(a: Allocator, path: str, read_only: bool) !Disk {
+        var mode = O_RDWR
+        var lock = LOCK_EX
+        if (read_only) {
+            mode = O_RDONLY
+            lock = LOCK_SH
+        }
+        const fd = try sys(open(a.cstr(path), mode | O_CLOEXEC, 0))
         errdefer close_fd(fd)
-        if (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        if (flock(fd, lock | LOCK_NB) < 0) {
             return error.DiskInUse
         }
         const size = lseek(fd, 0, SEEK_END_)

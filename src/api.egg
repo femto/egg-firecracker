@@ -3,7 +3,8 @@
 // them, answered 204 (done), 200 (with JSON) or 400 with a fault_message.
 //
 //     PUT /boot-source                 kernel_image_path, boot_args, initrd_path
-//     PUT /drives/{drive_id}           drive_id, path_on_host, is_root_device
+//     PUT /drives/{drive_id}           drive_id, path_on_host, is_root_device,
+//                                      is_read_only
 //     PUT /network-interfaces/{id}     iface_id, host_dev_name, guest_mac
 //     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib
 //     PUT /actions                     action_type: InstanceStart
@@ -34,6 +35,7 @@ const MEM_MIB_MAX = 3072
 const DEFAULT_MEM_MIB = 512
 const DEFAULT_CMDLINE = "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd"
 const ROOT_CMDLINE = " root=/dev/vda rw"
+const ROOT_RO_CMDLINE = " root=/dev/vda ro"
 
 const Request = owned struct {
     method: Buf(u8)
@@ -53,6 +55,7 @@ const Drive = struct {
     id: Buf(u8)
     path: Buf(u8)
     root: bool
+    read_only: bool
 }
 
 // A network interface as PUT /network-interfaces/{id} gave it; its MAC, or
@@ -103,39 +106,66 @@ const Config = owned struct {
         } else {
             a.append_str(&line, DEFAULT_CMDLINE)
         }
-        if (self.has_root()) {
+        const root = self.root()
+        if (root >= 0 and self.drives[root].read_only) {
+            a.append_str(&line, ROOT_RO_CMDLINE)
+        } else if (root >= 0) {
             a.append_str(&line, ROOT_CMDLINE)
         }
         return line
     }
 
-    fn has_root(self: Config) bool {
+    // The root drive's index, or -1.
+    fn root(self: Config) i64 {
         var i = 0
         while (i < @len(self.drives)) {
             if (self.drives[i].root) {
-                return true
+                return i
             }
             i = i + 1
         }
-        return false
+        return -1
     }
 
-    // The drives' paths, the root drive's first, so that it is /dev/vda;
-    // kept for the whole run.
-    fn drive_paths(self: Config, a: Allocator) Buf(str) {
-        var out = Buf(str).empty
+    // The drives' indexes in the order they go to the guest: the root
+    // drive's first, so that it is /dev/vda, then the rest as they came.
+    fn drive_order(self: Config, a: Allocator) Buf(i64) {
+        var out = Buf(i64).empty
+        const root = self.root()
+        if (root >= 0) {
+            a.push(&out, root)
+        }
         var i = 0
         while (i < @len(self.drives)) {
-            if (self.drives[i].root) {
-                a.push(&out, a.leak(self.drives[i].path))
+            if (i != root) {
+                a.push(&out, i)
             }
             i = i + 1
         }
-        i = 0
-        while (i < @len(self.drives)) {
-            if (!self.drives[i].root) {
-                a.push(&out, a.leak(self.drives[i].path))
-            }
+        return out
+    }
+
+    // The drives' paths, in that order; kept for the whole run.
+    fn drive_paths(self: Config, a: Allocator) Buf(str) {
+        const order = self.drive_order(a)
+        defer a.free(order)
+        var out = Buf(str).empty
+        var i = 0
+        while (i < @len(order)) {
+            a.push(&out, a.leak(self.drives[order[i]].path))
+            i = i + 1
+        }
+        return out
+    }
+
+    // Whether each drive is read-only, in that order.
+    fn drives_read_only(self: Config, a: Allocator) Buf(bool) {
+        const order = self.drive_order(a)
+        defer a.free(order)
+        var out = Buf(bool).empty
+        var i = 0
+        while (i < @len(order)) {
+            a.push(&out, self.drives[order[i]].read_only)
             i = i + 1
         }
         return out
@@ -462,9 +492,6 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     const ro = json.boolean(body, "is_read_only") catch {
         return fault(a, "is_read_only must be a boolean.")
     }
-    if (ro orelse false) {
-        return fault(a, "Read-only drives are not supported yet.")
-    }
     var at = -1
     var i = 0
     while (i < @len(cfg.drives)) {
@@ -480,7 +507,7 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     if (at < 0 and cfg.full()) {
         return fault(a, "Drives and network interfaces are at most 19 together.")
     }
-    const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root }
+    const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root, .read_only = ro orelse false }
     if (at >= 0) {
         a.free(@replace(&cfg.drives[at], d))
     } else {

@@ -1,6 +1,6 @@
 // Boots a Linux vmlinux with its console on ttyS0:
 //
-//     firecracker VMLINUX [--initrd FILE] [--drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]
+//     firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]
 //     firecracker --api-sock PATH
 //
 // With --api-sock, the guest is configured and started through
@@ -8,7 +8,9 @@
 // while it runs.
 // --drive attaches a disk image as a virtio block device, the first
 // /dev/vda, the next /dev/vdb and on; with no CMDLINE, the first is the
-// root file system. --tap attaches a TAP device on the host as a virtio
+// root file system. --ro-drive attaches one read-only, the guest told so
+// and its writes refused; a first drive read-only is mounted so (ro).
+// --tap attaches a TAP device on the host as a virtio
 // network device, the first eth0 with MAC 06:00:AC:10:00:02, the next eth1
 // with :03 and on. Drives and TAP devices together are at most 19. --vcpus
 // gives the guest N vCPUs, 1 to 32, each on a thread of its own; 1 without.
@@ -33,7 +35,8 @@ const devices = @import("devices.egg")
 const MEM_SIZE = 512 * 1024 * 1024
 const DEFAULT_CMDLINE = "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd"
 const ROOT_CMDLINE = " root=/dev/vda rw"
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]\n       firecracker --api-sock PATH"
+const ROOT_RO_CMDLINE = " root=/dev/vda ro"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]\n       firecracker --api-sock PATH"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
 // As Firecracker allows.
@@ -58,6 +61,8 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     var initrd = ""
     var drives = Buf(str).empty
     defer a.free(drives)
+    var read_only = Buf(bool).empty
+    defer a.free(read_only)
     var taps = Buf(str).empty
     defer a.free(taps)
     var macs = Buf(u64).empty
@@ -69,15 +74,16 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     var i = 2
     while (i < args.len()) {
         const arg = args.get(i)
-        if (arg == "--initrd" or arg == "--drive" or arg == "--tap" or arg == "--vcpus") {
+        if (arg == "--initrd" or arg == "--drive" or arg == "--ro-drive" or arg == "--tap" or arg == "--vcpus") {
             if (i + 1 == args.len()) {
                 io.eprint(USAGE)
                 return
             }
             if (arg == "--initrd") {
                 initrd = args.get(i + 1)
-            } else if (arg == "--drive") {
+            } else if (arg == "--drive" or arg == "--ro-drive") {
                 a.push(&drives, args.get(i + 1))
+                a.push(&read_only, arg == "--ro-drive")
             } else if (arg == "--vcpus") {
                 vcpus = count(args.get(i + 1))
                 if (vcpus < 1 or vcpus > MAX_VCPUS) {
@@ -104,14 +110,16 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
         a.append_str(&line, cmdline)
     } else {
         a.append_str(&line, DEFAULT_CMDLINE)
-        if (@len(drives) > 0) {
+        if (@len(drives) > 0 and read_only[0]) {
+            a.append_str(&line, ROOT_RO_CMDLINE)
+        } else if (@len(drives) > 0) {
             a.append_str(&line, ROOT_CMDLINE)
         }
     }
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    from_args(io, files, a, threads, args.get(1), initrd, drives, taps, macs, vcpus, full) catch |e| {
+    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vcpus, full) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
@@ -122,13 +130,17 @@ const Opened = struct {
     nets: Buf(vnet.NetDevice)
 }
 
-fn open_devices(io: Io, a: Allocator, drives: Buf(str), taps: Buf(str), macs: Buf(u64)) !Opened {
+fn open_devices(io: Io, a: Allocator, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64)) !Opened {
     var blks = Buf(virtio.Blk).empty
     errdefer close_blks(a, blks)
     var d = 0
     while (d < @len(drives)) {
-        const blk = virtio.Blk.init(try kvm.Disk.open_path(a, drives[d]), d)
-        io.eprint("[vmm] drive ", drives[d], ": ", blk.disk.size, " bytes, /dev/vd", letter(d))
+        const blk = virtio.Blk.init(try kvm.Disk.open_path(a, drives[d], read_only[d]), d, read_only[d])
+        var mode = ""
+        if (read_only[d]) {
+            mode = ", read-only"
+        }
+        io.eprint("[vmm] drive ", drives[d], ": ", blk.disk.size, " bytes, /dev/vd", letter(d), mode)
         a.push(&blks, blk)
         d = d + 1
     }
@@ -206,6 +218,8 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     // the interfaces' MACs, kept for the whole run too.
     const drives = cfg.drive_paths(a)
     defer a.free(drives)
+    const read_only = cfg.drives_read_only(a)
+    defer a.free(read_only)
     const taps = cfg.tap_names(a)
     defer a.free(taps)
     const macs = cfg.macs(a)
@@ -217,10 +231,10 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     const kbd_on = threads.atomic(0)
     defer kbd_on.close()
     threads.spawn(api.serve_running, cfg, a, sock, vm, keys.clone(), kbd_on.clone()).detach()
-    try run(io, files, a, threads, k, vm, keys, kbd_on, kernel, initrd, drives, taps, macs, vcpus, mem_size, cmdline)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, kernel, initrd, drives, read_only, taps, macs, vcpus, mem_size, cmdline)
 }
 
-fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), taps: Buf(str), macs: Buf(u64), vcpus: i64, cmdline: str) !void {
+fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vcpus: i64, cmdline: str) !void {
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
     try vm.create_irqchip(a)
@@ -229,15 +243,16 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     defer keys.close()
     const kbd_on = threads.atomic(0)
     defer kbd_on.close()
-    try run(io, files, a, threads, k, vm, keys, kbd_on, kernel, initrd, drives, taps, macs, vcpus, MEM_SIZE, cmdline)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, kernel, initrd, drives, read_only, taps, macs, vcpus, MEM_SIZE, cmdline)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
 // by the vCPU threads: whether the guest has the keyboard interrupt on.
-// drives: the disk images, the root's first; taps and macs: the network
+// drives: the disk images, the root's first, and whether each is
+// read-only; taps and macs: the network
 // interfaces' TAP devices and MACs. They take the slots in that order
 // (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, kernel: str, initrd: str, drives: Buf(str), taps: Buf(str), macs: Buf(u64), vcpus: i64, mem_size: i64, cmdline: str) !void {
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vcpus: i64, mem_size: i64, cmdline: str) !void {
     const start = time.monotonic()
     const mem = try vm.add_memory(a, 0, 0, mem_size)
 
@@ -295,7 +310,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     defer a.free(saved)
     defer kvm.restore_stdin(saved)
     const live = @len(saved) > 0
-    const opened = try open_devices(io, a, drives, taps, macs)
+    const opened = try open_devices(io, a, drives, read_only, taps, macs)
     // Past here nothing fails: the devices, and the channels and Atomics
     // made from here, go to the vCPU threads.
     // Each network interface's frames from its TAP device come on a

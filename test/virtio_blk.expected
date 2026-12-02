@@ -54,3 +54,10 @@ features 1:512, status after FEATURES_OK 11
 queue max 256, ready 0
 ready 1, status 15
 write without FLUSH: used 1 id 0 len 1, status 0, line true isr 1, after ack false
+features 1:544, status after FEATURES_OK 11
+queue max 256, ready 0
+ready 1, status 15
+read-only: write sector 1: used 1 id 0 len 1, status 1, line true isr 1, after ack false
+read-only: read sector 1: used 2 id 0 len 513, status 0, line true isr 1, after ack false
+sector 1: first 171, last 171, 512 of 512 like the first
+read-only: flush: used 3 id 0 len 1, status 0, line true isr 1, after ack false

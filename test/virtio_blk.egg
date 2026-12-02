@@ -1,6 +1,7 @@
 // The virtio block device, driven as Linux's virtio-mmio and virtio-blk
 // drivers drive it, on 1 MiB of guest memory in a buffer and a 64 KiB
-// disk in a temporary file. Needs no KVM.
+// disk in a temporary file; then read-only, its writes refused. Needs no
+// KVM.
 uses io, alloc, fs
 allow unsafe
 const kvm = @import("firecracker/kvm")
@@ -132,7 +133,7 @@ fn main(io: Io, a: Allocator) !void {
     const buf = a.alloc(MEM, @as(u8, 0))
     defer a.free(buf)
     const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
-    var b = virtio.Blk.init(try kvm.Disk.temp(a, DISK), 0)
+    var b = virtio.Blk.init(try kvm.Disk.temp(a, DISK), 0, false)
     defer b.disk.close()
 
     io.print("magic ", reg(b, 0x000), ", version ", reg(b, 0x004), ", device ", reg(b, 0x008))
@@ -140,7 +141,7 @@ fn main(io: Io, a: Allocator) !void {
     io.print("disk closes on exec ", b.disk.close_on_exec())
     io.print("owns 0xc0000fff ", b.owns(0xc0000fff), ", 0xc0001000 ", b.owns(0xc0001000), "; no device ", virtio.Blk.none().owns(0xc0000000))
     // A drive in slot 3: its own region and IRQ.
-    const third = virtio.Blk.init(b.disk, 3)
+    const third = virtio.Blk.init(b.disk, 3, false)
     io.print("slot 3 at ", third.base, ", IRQ ", third.irq, ": owns 0xc0003000 ", third.owns(0xc0003000), ", 0xc0000000 ", third.owns(0xc0000000), "; reads ", third.read(0xc0003000 + 0x100, 8), " sectors")
 
     // A driver without VERSION_1 is refused.
@@ -338,4 +339,25 @@ fn main(io: Io, a: Allocator) !void {
     try desc(mem, 0, HDR, 16, F_NEXT, 1)
     try desc(mem, 1, DATA, 512, F_NEXT, 2)
     try submit(io, &b, mem, "write without FLUSH", 0)
+
+    // Read-only (the same disk): RO offered (bit 5), a write refused with
+    // IOERR and the disk left as it was, reads and flushes served.
+    var r = virtio.Blk.init(b.disk, 0, true)
+    try mem.write_le(AVAIL + 2, 2, 0)
+    try mem.write_le(USED + 2, 2, 0)
+    start(io, &r, mem, true)
+    try fill(mem, DATA, 512, 0xcd)
+    try header(mem, 1, 1)
+    try desc(mem, 0, HDR, 16, F_NEXT, 1)
+    try desc(mem, 1, DATA, 512, F_NEXT, 2)
+    try submit(io, &r, mem, "read-only: write sector 1", 0)
+    try fill(mem, DATA2, 512, 0x11)
+    try header(mem, 0, 1)
+    try desc(mem, 0, HDR, 16, F_NEXT, 1)
+    try desc(mem, 1, DATA2, 512, F_NEXT | F_WRITE, 2)
+    try submit(io, &r, mem, "read-only: read sector 1", 0)
+    try show(io, mem, "sector 1", DATA2, 512)
+    try header(mem, 4, 0)
+    try desc(mem, 0, HDR, 16, F_NEXT, 2)
+    try submit(io, &r, mem, "read-only: flush", 0)
 }
