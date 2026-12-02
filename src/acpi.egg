@@ -4,7 +4,7 @@
 // controllers, the serial port and the i8042.
 //
 // RSDP at 0xe0000, where the kernel looks; then XSDT, FADT (hardware-
-// reduced ACPI, no VGA), MADT (the local APIC and one IOAPIC) and DSDT,
+// reduced ACPI, no VGA), MADT (a local APIC per vCPU, one IOAPIC) and DSDT,
 // whose AML describes the devices. The tables sit from the EBDA up, in
 // memory the e820 map leaves out.
 uses alloc
@@ -41,7 +41,7 @@ const IAPC_VGA_NOT_PRESENT: u64 = 1 << 2
 
 // Writes the tables, the DSDT describing the block device when there is
 // one; gives the RSDP's address.
-fn write_tables(mem: kvm.GuestMemory, a: Allocator, with_blk: bool, with_net: bool) !u64 {
+fn write_tables(mem: kvm.GuestMemory, a: Allocator, vcpus: i64, with_blk: bool, with_net: bool) !u64 {
     var addr = TABLES_START
 
     var dsdt = Buf(u8).empty
@@ -72,7 +72,8 @@ fn write_tables(mem: kvm.GuestMemory, a: Allocator, with_blk: bool, with_net: bo
     addr = addr + @as(u64, @len(fadt))
 
     // MADT: the local APIC's address, flags (no 8259s to disable), then
-    // the IOAPIC (GSIs from 0) and the one CPU's local APIC, enabled.
+    // the IOAPIC (GSIs from 0) and a local APIC for each vCPU, enabled,
+    // its APIC ID the vCPU's (kvm.cpuid_for).
     var madt = Buf(u8).empty
     defer a.free(madt)
     header(a, &madt, "APIC", 6, "EGGVMADT")
@@ -84,11 +85,15 @@ fn write_tables(mem: kvm.GuestMemory, a: Allocator, with_blk: bool, with_net: bo
     put(a, &madt, 0, 1)
     put(a, &madt, IOAPIC_ADDR, 4)
     put(a, &madt, 0, 4)               // GSI base
-    put(a, &madt, 0, 1)               // processor local APIC
-    put(a, &madt, 8, 1)
-    put(a, &madt, 0, 1)               // processor UID
-    put(a, &madt, 0, 1)               // APIC id
-    put(a, &madt, 1, 4)               // enabled
+    var cpu = 0
+    while (cpu < vcpus) {
+        put(a, &madt, 0, 1)           // processor local APIC
+        put(a, &madt, 8, 1)
+        put(a, &madt, @as(u64, cpu), 1)   // processor UID
+        put(a, &madt, @as(u64, cpu), 1)   // APIC id
+        put(a, &madt, 1, 4)           // enabled
+        cpu = cpu + 1
+    }
     finish(&madt)
     const madt_addr = addr
     try mem.write(addr, madt[0..])

@@ -1,6 +1,7 @@
 // The ACPI tables, followed from the RSDP as the kernel follows them, on
 // 1 MiB of guest memory in a buffer: each signature, length and checksum,
-// and the DSDT's AML as hex (for iasl -d). Needs no KVM.
+// a local APIC per vCPU in the MADT, and the DSDT's AML as hex (for
+// iasl -d). Needs no KVM.
 uses io, alloc
 allow unsafe
 const kvm = @import("firecracker/kvm")
@@ -39,8 +40,8 @@ fn table(io: Io, a: Allocator, mem: kvm.GuestMemory, addr: u64) !u64 {
     return len
 }
 
-fn dump(io: Io, a: Allocator, mem: kvm.GuestMemory, what: str, with_blk: bool, with_net: bool) !void {
-    const rsdp = try acpi.write_tables(mem, a, with_blk, with_net)
+fn dump(io: Io, a: Allocator, mem: kvm.GuestMemory, what: str, vcpus: i64, with_blk: bool, with_net: bool) !void {
+    const rsdp = try acpi.write_tables(mem, a, vcpus, with_blk, with_net)
     const sig = try signature(a, mem, rsdp, 8)
     defer a.free(sig)
     io.print(what, ": ", sig, " at ", rsdp, ", revision ", try mem.read_le(rsdp + 15, 1), ", sum of 20 ", try sum(mem, rsdp, 20), ", of 36 ", try sum(mem, rsdp, 36))
@@ -56,7 +57,24 @@ fn dump(io: Io, a: Allocator, mem: kvm.GuestMemory, what: str, with_blk: bool, w
             dsdt = try mem.read_le(t + 140, 8)
             io.print("  FADT flags ", try mem.read_le(t + 112, 4), ", iapc_boot_arch ", try mem.read_le(t + 109, 2))
         } else if (tsig == 0x43495041) {   // "APIC"
-            io.print("  MADT local APIC ", try mem.read_le(t + 36, 4), ", IOAPIC ", try mem.read_le(t + 48, 4), ", CPU flags ", try mem.read_le(t + 60, 4))
+            io.print("  MADT local APIC ", try mem.read_le(t + 36, 4), ", IOAPIC ", try mem.read_le(t + 48, 4))
+            // The local APICs after the IOAPIC: type, length, UID, APIC
+            // ID, flags.
+            var c = t + 56
+            var cpus = Buf(u8).empty
+            defer a.free(cpus)
+            while (c < t + try mem.read_le(t + 4, 4)) {
+                a.append_str(&cpus, " ")
+                a.append_int(&cpus, @as(i64, try mem.read_le(c, 1)))
+                a.append_str(&cpus, "/")
+                a.append_int(&cpus, @as(i64, try mem.read_le(c + 2, 1)))
+                a.append_str(&cpus, "/")
+                a.append_int(&cpus, @as(i64, try mem.read_le(c + 3, 1)))
+                a.append_str(&cpus, "/")
+                a.append_int(&cpus, @as(i64, try mem.read_le(c + 4, 4)))
+                c = c + try mem.read_le(c + 1, 1)
+            }
+            io.print("  CPUs (type/UID/APIC ID/flags):", cpus)
         }
         p = p + 8
     }
@@ -78,7 +96,8 @@ fn main(io: Io, a: Allocator) !void {
     const buf = a.alloc(MEM, @as(u8, 0))
     defer a.free(buf)
     const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
-    try dump(io, a, mem, "no drive", false, false)
-    try dump(io, a, mem, "with a drive", true, false)
-    try dump(io, a, mem, "with a drive and a tap", true, true)
+    try dump(io, a, mem, "no drive", 1, false, false)
+    try dump(io, a, mem, "with a drive", 1, true, false)
+    try dump(io, a, mem, "with a drive and a tap", 1, true, true)
+    try dump(io, a, mem, "with a drive, a tap and 32 vCPUs", 32, true, true)
 }

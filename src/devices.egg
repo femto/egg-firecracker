@@ -1,0 +1,262 @@
+// The devices the vCPUs reach by IO and MMIO exits, as one value. With
+// several vCPUs, each on a thread of its own, they take turns with it: it
+// waits in a channel that holds one, a thread takes it for an exit and puts
+// it back after, so that one exit at a time touches the devices; threads
+// share nothing mutable, here as elsewhere. The channels and Atomics the
+// devices use to reach the other threads (input, the TAP device's frames,
+// the API's keystrokes) come with it.
+// fs: KVM_IRQ_LINE, as kvm.egg declares ioctl.
+uses io, alloc, thread, fs
+const time = @import("std/time")
+const kvm = @import("kvm.egg")
+const serial = @import("serial.egg")
+const console = @import("console.egg")
+const input = @import("input.egg")
+const virtio = @import("virtio.egg")
+const vnet = @import("net.egg")
+const i8042 = @import("i8042.egg")
+
+const CMOS_DATA = 0x71
+
+// What an exit did to the machine: nothing, or how it ended.
+const GOES_ON = 0
+const RESET = 1          // 0xfe at the i8042: reboot=k
+const SYSTEM_EVENT = 2   // a shutdown or reset KVM reports
+const TRIPLE_FAULT = 3
+const HALTED = 4
+const UNEXPECTED = 5
+const FAILED = 6         // KVM_RUN, or an ioctl handling the exit, failed
+
+fn why(end: i64) str {
+    if (end == RESET) {
+        return "the guest reset the machine (i8042)"
+    }
+    if (end == SYSTEM_EVENT) {
+        return "the guest shut down or reset (system event)"
+    }
+    if (end == TRIPLE_FAULT) {
+        return "triple fault"
+    }
+    if (end == HALTED) {
+        return "the vCPU halted"
+    }
+    if (end == UNEXPECTED) {
+        return "unexpected exit"
+    }
+    return "KVM failed"
+}
+
+const Devices = owned struct {
+    mem: kvm.GuestMemory
+    vm: kvm.Vm
+    uart: serial.Serial
+    kbd: i8042.I8042
+    blk: virtio.Blk
+    // The block device's line as last set.
+    blk_line: bool
+    netdev: vnet.NetDevice
+    // What the guest wrote to the console, up to its newline.
+    line: Buf(u8)
+    live: bool
+    exits: i64
+    // Standard input (input.egg), and whether the guest has the UART's
+    // received-data interrupt on, for the input thread.
+    rx: Receiver(u8)
+    rx_on: Atomic
+    // Frames from the TAP device, and whether its thread may wake the
+    // guest (vnet.rx_loop).
+    frames: Receiver(Buf(u8))
+    kick: Atomic
+    // A SendCtrlAltDel from the API thread; whether the guest has the
+    // keyboard interrupt on, for that thread.
+    keys: Atomic
+    kbd_on: Atomic
+
+    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, blk: virtio.Blk, netdev: vnet.NetDevice, live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink frames: Receiver(Buf(u8)), sink kick: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
+        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blk = blk, .blk_line = false, .netdev = netdev, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .frames = frames, .kick = kick, .keys = keys, .kbd_on = kbd_on }
+    }
+
+    fn deinit(sink self: Devices, a: Allocator) void {
+        a.free(self.line)
+        self.rx.close()
+        self.rx_on.close()
+        self.frames.close()
+        self.kick.close()
+        self.keys.close()
+        self.kbd_on.close()
+        self.blk.disk.close()
+        kvm.close_file(self.netdev.tap)
+        @forget(self)
+    }
+
+    // One exit of vcpu's, handled: what it did to the machine.
+    fn exit(inout self: Devices, io: Io, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit) !i64 {
+        self.exits = self.exits + 1
+        if (exit.reason == kvm.EXIT_IO and exit.write) {
+            if (serial.Serial.owns(exit.port)) {
+                try console.out(io, a, &self.uart, &self.line, vcpu, exit, self.live)
+                if (self.uart.rx_irq_on()) {
+                    self.rx_on.store(1)
+                } else {
+                    self.rx_on.store(0)
+                }
+                if (self.uart.take_irq()) {
+                    try self.vm.irq_pulse(a, serial.IRQ)
+                }
+            } else if (i8042.I8042.owns(exit.port)) {
+                if (self.kbd.write(exit.port, @as(u8, exit.data & 0xff)) == i8042.WRITE_RESET) {
+                    return RESET
+                }
+                try self.kbd_irq(a)
+            }
+            return GOES_ON
+        }
+        if (exit.reason == kvm.EXIT_IO) {
+            var v: u64 = 0
+            if (serial.Serial.owns(exit.port)) {
+                if (self.uart.reads_rx(exit.port)) {
+                    input.drain(self.rx, &self.uart)
+                }
+                v = @as(u64, self.uart.read(exit.port))
+            } else if (i8042.I8042.owns(exit.port)) {
+                i8042.take_keys(self.keys, &self.kbd)
+                v = @as(u64, self.kbd.read(exit.port))
+            } else if (exit.port != CMOS_DATA) {
+                // Nothing here: the bus floats high.
+                v = 0xffffffff
+            }
+            try vcpu.complete_read(exit, v)
+            if (self.uart.take_irq()) {
+                try self.vm.irq_pulse(a, serial.IRQ)
+            }
+            try self.kbd_irq(a)
+            return GOES_ON
+        }
+        if (exit.reason == kvm.EXIT_MMIO) {
+            if (self.blk.owns(exit.addr)) {
+                if (exit.write) {
+                    self.blk.write(self.mem, exit.addr, exit.size, exit.data)
+                } else {
+                    try vcpu.complete_read(exit, self.blk.read(exit.addr, exit.size))
+                }
+                // The device's line is level-triggered: it follows the
+                // interrupt status, raised by a completion, lowered by
+                // the driver's acknowledgement or a reset.
+                if (self.blk.line() != self.blk_line) {
+                    self.blk_line = self.blk.line()
+                    var level: u64 = 0
+                    if (self.blk_line) {
+                        level = 1
+                    }
+                    try self.vm.irq_line(a, virtio.IRQ, level)
+                }
+            } else if (self.netdev.owns(exit.addr)) {
+                const v = self.netdev.mmio(self.mem, a, self.frames, self.kick, exit.addr, exit.size, exit.write, exit.data)
+                if (!exit.write) {
+                    try vcpu.complete_read(exit, v)
+                }
+                if (self.netdev.take_irq()) {
+                    try self.vm.irq_pulse(a, vnet.IRQ)
+                }
+            } else if (!exit.write) {
+                try vcpu.complete_read(exit, 0)
+            }
+            return GOES_ON
+        }
+        if (exit.reason == kvm.EXIT_SYSTEM_EVENT) {
+            return SYSTEM_EVENT
+        }
+        if (exit.reason == kvm.EXIT_SHUTDOWN) {
+            return TRIPLE_FAULT
+        }
+        if (exit.reason == kvm.EXIT_HLT) {
+            return HALTED
+        }
+        io.eprint("[vmm] exit reason ", exit.reason, ", detail ", exit.detail)
+        return UNEXPECTED
+    }
+
+    // After an access to the i8042: whether the guest has the keyboard
+    // interrupt on, for the API thread; a SendCtrlAltDel waiting, taken
+    // after the access (a write can flush the buffer); and the interrupt.
+    // kbd_on is stored before keys is taken, and the API thread stores keys
+    // before it loads kbd_on: one of the two sees the other, so a request
+    // that comes as the interrupt goes on is either taken here or raised
+    // there.
+    fn kbd_irq(inout self: Devices, a: Allocator) !void {
+        if (self.kbd.irq_on()) {
+            self.kbd_on.store(1)
+        } else {
+            self.kbd_on.store(0)
+        }
+        i8042.take_keys(self.keys, &self.kbd)
+        if (self.kbd.take_irq()) {
+            try self.vm.irq_pulse(a, i8042.IRQ)
+        }
+    }
+}
+
+// A vCPU on a thread of its own: it runs until an exit, takes the devices
+// for it, and puts them back. The exit that ends the machine keeps them
+// (no other exit is handled after it), says why, and sends what ended it on
+// ends, for the main thread to return.
+fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends: Sender(i64), io: Io, a: Allocator, vcpu: kvm.Vcpu, start: i64) void {
+    defer take.close()
+    defer give.close()
+    defer ends.close()
+    // Until it first runs: a vCPU other than 0 waits in KVM_RUN for an
+    // INIT, which KVM_RUN returns from with EAGAIN; it is run again.
+    var started = false
+    while (true) {
+        var waiting = false
+        if (!started) {
+            waiting = uninitialized(a, vcpu)
+        }
+        const exit = run_once(vcpu)
+        if (exit.reason == RUN_FAILED and waiting) {
+            continue
+        }
+        started = true
+        var d = take.recv() orelse {
+            return
+        }
+        var end = FAILED
+        if (exit.reason != RUN_FAILED) {
+            end = handle(&d, io, a, vcpu, exit)
+        } else {
+            io.eprint("[vmm] KVM_RUN failed")
+        }
+        if (end != GOES_ON) {
+            console.flush(io, a, &d.line)
+            const ms = (time.monotonic() - start) / 1000000
+            io.eprint("[vmm] ", why(end), " after ", ms, " ms and ", d.exits, " VM exits")
+            d.deinit(a)
+            ends.send(end)
+            return
+        }
+        give.send(d)
+    }
+}
+
+// An exit reason KVM has none of: KVM_RUN failed.
+const RUN_FAILED = -1
+
+fn run_once(vcpu: kvm.Vcpu) kvm.Exit {
+    return vcpu.run() catch {
+        return kvm.Exit.other(RUN_FAILED, 0)
+    }
+}
+
+fn uninitialized(a: Allocator, vcpu: kvm.Vcpu) bool {
+    const state = vcpu.mp_state(a) catch {
+        return false
+    }
+    return state == kvm.MP_STATE_UNINITIALIZED
+}
+
+fn handle(inout d: Devices, io: Io, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit) i64 {
+    return d.exit(io, a, vcpu, exit) catch |e| {
+        io.eprint("[vmm] exit ", exit.reason, " at port ", exit.port, " addr ", exit.addr, ": ", @errorName(e))
+        return FAILED
+    }
+}

@@ -5,11 +5,11 @@
 //     PUT /boot-source                 kernel_image_path, boot_args, initrd_path
 //     PUT /drives/{drive_id}           drive_id, path_on_host, is_root_device
 //     PUT /network-interfaces/{id}     iface_id, host_dev_name, guest_mac
-//     PUT /machine-config              vcpu_count (1), mem_size_mib
+//     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib
 //     PUT /actions                     action_type: InstanceStart
 //     GET /, GET /machine-config
 //
-// One drive and one network interface; one vCPU. Once the guest runs, the
+// One drive and one network interface; 1 to 32 vCPUs. Once the guest runs, the
 // API still answers, and a change to the configuration is refused.
 uses alloc, io, fs, thread
 const kvm = @import("kvm.egg")
@@ -25,6 +25,7 @@ const IDLE_SECS = 5
 const KBD_IRQ: u64 = 1
 const MIB = 1024 * 1024
 const MEM_MIB_MIN = 128
+const VCPUS_MAX = 32
 // Guest memory ends below the devices, from 0xc0000000.
 const MEM_MIB_MAX = 3072
 const DEFAULT_MEM_MIB = 512
@@ -58,13 +59,14 @@ const Config = owned struct {
     iface_id: Buf(u8)
     tap: Buf(u8)
     mac: u64
+    vcpus: i64
     mem_mib: i64
     started: bool
     // A SendCtrlAltDel to pass on (serve_running).
     ctrl_alt_del: bool
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drive_id = Buf(u8).empty, .drive = Buf(u8).empty, .root = false, .iface_id = Buf(u8).empty, .tap = Buf(u8).empty, .mac = DEFAULT_MAC, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drive_id = Buf(u8).empty, .drive = Buf(u8).empty, .root = false, .iface_id = Buf(u8).empty, .tap = Buf(u8).empty, .mac = DEFAULT_MAC, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -253,7 +255,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     }
     if (m == "GET" and p == "/machine-config") {
         var body = Buf(u8).empty
-        a.append_str(&body, "{\"vcpu_count\": 1, \"mem_size_mib\": ")
+        a.append_str(&body, "{\"vcpu_count\": ")
+        a.append_int(&body, cfg.vcpus)
+        a.append_str(&body, ", \"mem_size_mib\": ")
         a.append_int(&body, cfg.mem_mib)
         a.append_str(&body, ", \"smt\": false}")
         return Reply{ .status = 200, .body = body }
@@ -343,12 +347,13 @@ fn machine_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
     }) orelse {
         return fault(a, "mem_size_mib is required.")
     }
-    if (vcpus != 1) {
-        return fault(a, "Only one vCPU is supported: vcpu_count must be 1.")
+    if (vcpus < 1 or vcpus > VCPUS_MAX) {
+        return fault(a, "vcpu_count must be from 1 to 32.")
     }
     if (mem < MEM_MIB_MIN or mem > MEM_MIB_MAX) {
         return fault(a, "mem_size_mib must be from 128 to 3072.")
     }
+    cfg.vcpus = vcpus
     cfg.mem_mib = mem
     return done()
 }
