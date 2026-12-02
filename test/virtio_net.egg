@@ -11,7 +11,8 @@ const vnet = @import("firecracker/net")
 
 const MEM = 0x100000
 const N: u64 = 8
-const BASE = vnet.MMIO_BASE
+// The device in slot 1, as it is behind a drive.
+const BASE: u64 = 0xc0001000
 
 // Each queue's descriptor table and rings, and the buffers.
 const RX_DESC: u64 = 0x1000
@@ -105,7 +106,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     defer frames.close()
     const tx = frames.sender()
     defer tx.close()
-    var n = vnet.NetDevice.init(pipe.w, vnet.DEFAULT_MAC)
+    var n = vnet.NetDevice.init(pipe.w, vnet.DEFAULT_MAC, 1)
 
     io.print("magic ", reg(n, 0x000), ", version ", reg(n, 0x004), ", device ", reg(n, 0x008))
     io.print("mac ", n.read(BASE + 0x100, 4), " ", n.read(BASE + 0x104, 2), ", byte 5 ", n.read(BASE + 0x105, 1), ", past it ", n.read(BASE + 0x106, 2))
@@ -251,7 +252,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     // before DRIVER_OK; the write of DRIVER_OK itself brings the frame in.
     const kick = threads.atomic(0)
     defer kick.close()
-    var m = vnet.NetDevice.init(pipe.w, vnet.DEFAULT_MAC)
+    var m = vnet.NetDevice.init(pipe.w, vnet.DEFAULT_MAC, 1)
     try mem.write_le(RX_AVAIL + 2, 2, 0)
     try mem.write_le(RX_USED + 2, 2, 0)
     _ = m.mmio(mem, a, frames, kick, BASE + 0x070, 4, true, 3)

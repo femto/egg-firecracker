@@ -40,8 +40,8 @@ fn table(io: Io, a: Allocator, mem: kvm.GuestMemory, addr: u64) !u64 {
     return len
 }
 
-fn dump(io: Io, a: Allocator, mem: kvm.GuestMemory, what: str, vcpus: i64, with_blk: bool, with_net: bool) !void {
-    const rsdp = try acpi.write_tables(mem, a, vcpus, with_blk, with_net)
+fn dump(io: Io, a: Allocator, mem: kvm.GuestMemory, what: str, vcpus: i64, drives: i64, nets: i64) !void {
+    const rsdp = try acpi.write_tables(mem, a, vcpus, drives, nets)
     const sig = try signature(a, mem, rsdp, 8)
     defer a.free(sig)
     io.print(what, ": ", sig, " at ", rsdp, ", revision ", try mem.read_le(rsdp + 15, 1), ", sum of 20 ", try sum(mem, rsdp, 20), ", of 36 ", try sum(mem, rsdp, 36))
@@ -96,8 +96,10 @@ fn main(io: Io, a: Allocator) !void {
     const buf = a.alloc(MEM, @as(u8, 0))
     defer a.free(buf)
     const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
-    try dump(io, a, mem, "no drive", 1, false, false)
-    try dump(io, a, mem, "with a drive", 1, true, false)
-    try dump(io, a, mem, "with a drive and a tap", 1, true, true)
-    try dump(io, a, mem, "with a drive, a tap and 32 vCPUs", 32, true, true)
+    try dump(io, a, mem, "no drive", 1, 0, 0)
+    try dump(io, a, mem, "with a drive", 1, 1, 0)
+    try dump(io, a, mem, "with a drive and a tap", 1, 1, 1)
+    try dump(io, a, mem, "with a drive, a tap and 32 vCPUs", 32, 1, 1)
+    try dump(io, a, mem, "with 3 drives and 2 taps", 1, 3, 2)
+    try dump(io, a, mem, "with 19 devices and 32 vCPUs", 32, 10, 9)
 }

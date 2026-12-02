@@ -7,6 +7,24 @@
 // request that fails a check fails alone, never the VMM.
 const kvm = @import("kvm.egg")
 
+// Where the devices sit, as Firecracker lays them out: slot k's registers
+// at MMIO_BASE + k * MMIO_SIZE, below 4 GiB, and its interrupt on IRQ
+// FIRST_IRQ + k, up to the IOAPIC's last line, 23. The root drive takes
+// slot 0, so that it is /dev/vda; the other drives follow, then the
+// network interfaces.
+const MMIO_BASE: u64 = 0xc0000000
+const MMIO_SIZE: u64 = 0x1000
+const FIRST_IRQ: u64 = 5
+const SLOTS = 19
+
+fn slot_base(slot: i64) u64 {
+    return MMIO_BASE + @as(u64, slot) * MMIO_SIZE
+}
+
+fn slot_irq(slot: i64) u64 {
+    return FIRST_IRQ + @as(u64, slot)
+}
+
 // Registers, as offsets in a device's region.
 const MAGIC_VALUE: u64 = 0x000
 const VERSION: u64 = 0x004

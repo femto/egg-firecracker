@@ -46,15 +46,33 @@ fn why(end: i64) str {
     return "KVM failed"
 }
 
+// A network interface's link to its receive thread (vnet.rx_loop): the
+// frames from its TAP device, and whether that thread may wake the guest.
+const NetPort = owned struct {
+    frames: Receiver(Buf(u8))
+    kick: Atomic
+
+    fn init(sink frames: Receiver(Buf(u8)), sink kick: Atomic) NetPort {
+        return NetPort{ .frames = frames, .kick = kick }
+    }
+
+    fn deinit(sink self: NetPort, a: Allocator) void {
+        self.frames.close()
+        self.kick.close()
+        @forget(self)
+    }
+}
+
 const Devices = owned struct {
     mem: kvm.GuestMemory
     vm: kvm.Vm
     uart: serial.Serial
     kbd: i8042.I8042
-    blk: virtio.Blk
-    // The block device's line as last set.
-    blk_line: bool
-    netdev: vnet.NetDevice
+    // The drives, the root drive first, and the network interfaces, each
+    // network interface with its port at the same index.
+    blks: Buf(virtio.Blk)
+    nets: Buf(vnet.NetDevice)
+    ports: Buf(NetPort)
     // What the guest wrote to the console, up to its newline.
     line: Buf(u8)
     live: bool
@@ -63,29 +81,36 @@ const Devices = owned struct {
     // received-data interrupt on, for the input thread.
     rx: Receiver(u8)
     rx_on: Atomic
-    // Frames from the TAP device, and whether its thread may wake the
-    // guest (vnet.rx_loop).
-    frames: Receiver(Buf(u8))
-    kick: Atomic
     // A SendCtrlAltDel from the API thread; whether the guest has the
     // keyboard interrupt on, for that thread.
     keys: Atomic
     kbd_on: Atomic
 
-    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, blk: virtio.Blk, netdev: vnet.NetDevice, live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink frames: Receiver(Buf(u8)), sink kick: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
-        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blk = blk, .blk_line = false, .netdev = netdev, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .frames = frames, .kick = kick, .keys = keys, .kbd_on = kbd_on }
+    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(NetPort), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
+        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
     }
 
     fn deinit(sink self: Devices, a: Allocator) void {
+        var i = 0
+        while (i < @len(self.blks)) {
+            self.blks[i].disk.close()
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(self.nets)) {
+            kvm.close_file(self.nets[i].tap)
+            i = i + 1
+        }
+        a.free(self.blks)
+        a.free(self.nets)
+        // a.free ends each element: NetPort.deinit closes its channel and
+        // its Atomic.
+        a.free(self.ports)
         a.free(self.line)
         self.rx.close()
         self.rx_on.close()
-        self.frames.close()
-        self.kick.close()
         self.keys.close()
         self.kbd_on.close()
-        self.blk.disk.close()
-        kvm.close_file(self.netdev.tap)
         @forget(self)
     }
 
@@ -133,32 +158,23 @@ const Devices = owned struct {
             return GOES_ON
         }
         if (exit.reason == kvm.EXIT_MMIO) {
-            if (self.blk.owns(exit.addr)) {
-                if (exit.write) {
-                    self.blk.write(self.mem, exit.addr, exit.size, exit.data)
-                } else {
-                    try vcpu.complete_read(exit, self.blk.read(exit.addr, exit.size))
+            var i = 0
+            while (i < @len(self.blks)) {
+                if (self.blks[i].owns(exit.addr)) {
+                    try self.blk_access(a, vcpu, exit, i)
+                    return GOES_ON
                 }
-                // The device's line is level-triggered: it follows the
-                // interrupt status, raised by a completion, lowered by
-                // the driver's acknowledgement or a reset.
-                if (self.blk.line() != self.blk_line) {
-                    self.blk_line = self.blk.line()
-                    var level: u64 = 0
-                    if (self.blk_line) {
-                        level = 1
-                    }
-                    try self.vm.irq_line(a, virtio.IRQ, level)
+                i = i + 1
+            }
+            i = 0
+            while (i < @len(self.nets)) {
+                if (self.nets[i].owns(exit.addr)) {
+                    try self.net_access(a, vcpu, exit, i)
+                    return GOES_ON
                 }
-            } else if (self.netdev.owns(exit.addr)) {
-                const v = self.netdev.mmio(self.mem, a, self.frames, self.kick, exit.addr, exit.size, exit.write, exit.data)
-                if (!exit.write) {
-                    try vcpu.complete_read(exit, v)
-                }
-                if (self.netdev.take_irq()) {
-                    try self.vm.irq_pulse(a, vnet.IRQ)
-                }
-            } else if (!exit.write) {
+                i = i + 1
+            }
+            if (!exit.write) {
                 try vcpu.complete_read(exit, 0)
             }
             return GOES_ON
@@ -174,6 +190,37 @@ const Devices = owned struct {
         }
         io.eprint("[vmm] exit reason ", exit.reason, ", detail ", exit.detail)
         return UNEXPECTED
+    }
+
+    // An access to drive i. Its line is level-triggered: it follows the
+    // interrupt status, raised by a completion, lowered by the driver's
+    // acknowledgement or a reset.
+    fn blk_access(inout self: Devices, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit, i: i64) !void {
+        if (exit.write) {
+            self.blks[i].write(self.mem, exit.addr, exit.size, exit.data)
+        } else {
+            try vcpu.complete_read(exit, self.blks[i].read(exit.addr, exit.size))
+        }
+        const high = self.blks[i].line()
+        if (high != self.blks[i].raised) {
+            self.blks[i].raised = high
+            var level: u64 = 0
+            if (high) {
+                level = 1
+            }
+            try self.vm.irq_line(a, self.blks[i].irq, level)
+        }
+    }
+
+    // An access to network interface i; its interrupt is an edge.
+    fn net_access(inout self: Devices, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit, i: i64) !void {
+        const v = self.nets[i].mmio(self.mem, a, self.ports[i].frames, self.ports[i].kick, exit.addr, exit.size, exit.write, exit.data)
+        if (!exit.write) {
+            try vcpu.complete_read(exit, v)
+        }
+        if (self.nets[i].take_irq()) {
+            try self.vm.irq_pulse(a, self.nets[i].irq)
+        }
     }
 
     // After an access to the i8042: whether the guest has the keyboard
