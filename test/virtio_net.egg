@@ -2,7 +2,9 @@
 // it, on 1 MiB of guest memory in a buffer: packets transmitted (header and
 // frame, as a TAP device with IFF_VNET_HDR takes them) go to a pipe
 // standing in for the TAP device, and packets to receive come over the
-// channel the receive thread would send them on. Needs no KVM.
+// channel the receive thread would send them on: into one chain each, for
+// a driver that does not take MRG_RXBUF, and across several buffers for
+// one that does. Needs no KVM.
 uses io, alloc, fs, thread
 allow unsafe
 const kvm = @import("firecracker/kvm")
@@ -31,8 +33,8 @@ fn reg(n: vnet.NetDevice, off: u64) u64 {
     return n.read(BASE + off, 4)
 }
 
-fn set(inout n: vnet.NetDevice, mem: kvm.GuestMemory, a: Allocator, frames: Receiver(Buf(u8)), off: u64, v: u64) void {
-    n.write(mem, a, frames, BASE + off, 4, v)
+fn set(inout n: vnet.NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: vnet.RxPort, off: u64, v: u64) void {
+    n.write(mem, a, &port, BASE + off, 4, v)
 }
 
 fn desc(mem: kvm.GuestMemory, table: u64, i: u64, addr: u64, len: u64, flags: u64, next: u64) !void {
@@ -103,9 +105,10 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     defer kvm.close_file(pipe.r)
     defer kvm.close_file(pipe.w)
     const frames = threads.channel(Buf(u8), 8)
-    defer frames.close()
     const tx = frames.sender()
     defer tx.close()
+    var port = vnet.RxPort.init(frames, threads.atomic(0))
+    defer port.deinit(a)
     var n = vnet.NetDevice.init(pipe.w, vnet.DEFAULT_MAC, 1)
 
     io.print("magic ", reg(n, 0x000), ", version ", reg(n, 0x004), ", device ", reg(n, 0x008))
@@ -113,34 +116,35 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     io.print("owns ", n.owns(BASE), " ", n.owns(BASE + 0xfff), " ", n.owns(BASE + 0x1000), "; no device ", vnet.NetDevice.none().owns(BASE))
 
     // The driver starts it: features, both queues, DRIVER_OK.
-    set(&n, mem, a, frames, 0x070, 3)
-    set(&n, mem, a, frames, 0x014, 0)
+    set(&n, mem, a, &port, 0x070, 3)
+    set(&n, mem, a, &port, 0x014, 0)
     const lo = reg(n, 0x010)
-    set(&n, mem, a, frames, 0x014, 1)
+    set(&n, mem, a, &port, 0x014, 1)
     const hi = reg(n, 0x010)
-    set(&n, mem, a, frames, 0x024, 0)
-    set(&n, mem, a, frames, 0x020, lo)
-    set(&n, mem, a, frames, 0x024, 1)
-    set(&n, mem, a, frames, 0x020, hi)
-    set(&n, mem, a, frames, 0x070, 11)
+    // Without MRG_RXBUF (bit 15): a packet in one chain.
+    set(&n, mem, a, &port, 0x024, 0)
+    set(&n, mem, a, &port, 0x020, lo & ~@as(u64, 0x8000))
+    set(&n, mem, a, &port, 0x024, 1)
+    set(&n, mem, a, &port, 0x020, hi)
+    set(&n, mem, a, &port, 0x070, 11)
     io.print("features ", hi, ":", lo, ", status ", reg(n, 0x070))
-    set(&n, mem, a, frames, 0x030, 2)
+    set(&n, mem, a, &port, 0x030, 2)
     io.print("queue 2: max ", reg(n, 0x034))
-    set(&n, mem, a, frames, 0x030, 0)
-    set(&n, mem, a, frames, 0x038, N)
-    set(&n, mem, a, frames, 0x080, RX_DESC)
-    set(&n, mem, a, frames, 0x090, RX_AVAIL)
-    set(&n, mem, a, frames, 0x0a0, RX_USED)
-    set(&n, mem, a, frames, 0x044, 1)
-    set(&n, mem, a, frames, 0x030, 1)
-    set(&n, mem, a, frames, 0x038, N)
-    set(&n, mem, a, frames, 0x080, TX_DESC)
-    set(&n, mem, a, frames, 0x090, TX_AVAIL)
-    set(&n, mem, a, frames, 0x0a0, TX_USED)
-    set(&n, mem, a, frames, 0x044, 1)
+    set(&n, mem, a, &port, 0x030, 0)
+    set(&n, mem, a, &port, 0x038, N)
+    set(&n, mem, a, &port, 0x080, RX_DESC)
+    set(&n, mem, a, &port, 0x090, RX_AVAIL)
+    set(&n, mem, a, &port, 0x0a0, RX_USED)
+    set(&n, mem, a, &port, 0x044, 1)
+    set(&n, mem, a, &port, 0x030, 1)
+    set(&n, mem, a, &port, 0x038, N)
+    set(&n, mem, a, &port, 0x080, TX_DESC)
+    set(&n, mem, a, &port, 0x090, TX_AVAIL)
+    set(&n, mem, a, &port, 0x0a0, TX_USED)
+    set(&n, mem, a, &port, 0x044, 1)
     io.print("rx wanted before DRIVER_OK: ", n.wants_rx(mem))
     io.print("offload before DRIVER_OK: wanted ", n.offload_wanted(), ", taken ", n.offload)
-    set(&n, mem, a, frames, 0x070, 15)
+    set(&n, mem, a, &port, 0x070, 15)
     // A pipe refuses TUNSETOFFLOAD: what the TAP took stays as it was.
     io.print("status ", reg(n, 0x070), ", rx wanted with no buffers: ", n.wants_rx(mem), ", offload wanted ", n.offload_wanted(), ", taken by a pipe ", n.offload)
 
@@ -152,18 +156,18 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try desc(mem, TX_DESC, 0, TX_BUF, 12, F_NEXT, 1)
     try desc(mem, TX_DESC, 1, TX_BUF + 12, 60, 0, 0)
     try offer(mem, TX_AVAIL, 0)
-    set(&n, mem, a, frames, 0x050, 1)
+    set(&n, mem, a, &port, 0x050, 1)
     try used(io, mem, TX_USED, "transmit 12 + 60")
     sent(io, a, pipe, "  frame")
     io.print("  irq ", n.take_irq(), ", isr ", reg(n, 0x060), ", tx frames ", n.tx_frames)
-    set(&n, mem, a, frames, 0x064, 1)
+    set(&n, mem, a, &port, 0x064, 1)
     // Header and a 1514-byte frame in one descriptor.
     const f1514 = frame(a, 1514, 7)
     defer a.free(f1514)
     try mem.write(TX_BUF + 12, f1514[0..])
     try desc(mem, TX_DESC, 2, TX_BUF, 12 + 1514, 0, 0)
     try offer(mem, TX_AVAIL, 2)
-    set(&n, mem, a, frames, 0x050, 1)
+    set(&n, mem, a, &port, 0x050, 1)
     try used(io, mem, TX_USED, "transmit 1526 in one")
     sent(io, a, pipe, "  frame")
     // A TCP segment of 3000 bytes for the host to cut (HOST_TSO4): its
@@ -181,7 +185,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try desc(mem, TX_DESC, 6, TX_BUF, 12, F_NEXT, 7)
     try desc(mem, TX_DESC, 7, TX_BUF + 12, 3000, 0, 0)
     try offer(mem, TX_AVAIL, 6)
-    set(&n, mem, a, frames, 0x050, 1)
+    set(&n, mem, a, &port, 0x050, 1)
     try used(io, mem, TX_USED, "transmit a 3000-byte segment")
     sent(io, a, pipe, "  packet")
     // A header alone, and a frame after a writable buffer: not sent, but
@@ -191,15 +195,15 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try desc(mem, TX_DESC, 4, TX_BUF, 12, F_NEXT | F_WRITE, 5)
     try desc(mem, TX_DESC, 5, TX_BUF + 12, 60, 0, 0)
     try offer(mem, TX_AVAIL, 4)
-    set(&n, mem, a, frames, 0x050, 1)
+    set(&n, mem, a, &port, 0x050, 1)
     try used(io, mem, TX_USED, "header alone, then readable after writable")
     io.print("  tx frames ", n.tx_frames)
     _ = n.take_irq()
-    set(&n, mem, a, frames, 0x064, 1)
+    set(&n, mem, a, &port, 0x064, 1)
 
     // Receive: a frame waits while there is no buffer for it.
     tx.send(packet(a, 98, 33))
-    n.receive(mem, a, frames)
+    n.receive(mem, a, &port)
     io.print("frame, no buffer: rx used ", try mem.read_le(RX_USED + 2, 2), ", irq ", n.take_irq())
     // A buffer of 1526 bytes: the driver notifies queue 0, which brings the
     // frame in, behind a header saying one buffer.
@@ -207,18 +211,18 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try desc(mem, RX_DESC, 0, RX_BUF, 1526, F_WRITE, 0)
     try offer(mem, RX_AVAIL, 0)
     io.print("rx wanted with a buffer: ", n.wants_rx(mem))
-    set(&n, mem, a, frames, 0x050, 0)
+    set(&n, mem, a, &port, 0x050, 0)
     try used(io, mem, RX_USED, "receive 98")
     io.print("  header ", try mem.read_le(RX_BUF, 8), " ", try mem.read_le(RX_BUF + 8, 2), ", num_buffers ", try mem.read_le(RX_BUF + 10, 2))
     io.print("  frame first ", try mem.read_le(RX_BUF + 12, 1), ", last ", try mem.read_le(RX_BUF + 12 + 97, 1), ", after it ", try mem.read_le(RX_BUF + 12 + 98, 1))
     io.print("  irq ", n.take_irq(), ", isr ", reg(n, 0x060), ", rx frames ", n.rx_frames)
-    set(&n, mem, a, frames, 0x064, 1)
+    set(&n, mem, a, &port, 0x064, 1)
     // Header and frame across two buffers (10 + 1516).
     try desc(mem, RX_DESC, 1, RX_BUF, 10, F_NEXT | F_WRITE, 2)
     try desc(mem, RX_DESC, 2, RX_BUF + 0x1000, 1516, F_WRITE, 0)
     try offer(mem, RX_AVAIL, 1)
     tx.send(packet(a, 1514, 5))
-    n.receive(mem, a, frames)
+    n.receive(mem, a, &port)
     try used(io, mem, RX_USED, "receive 1514 into 10 + 1516")
     io.print("  num_buffers ", try mem.read_le(RX_BUF + 0x1000, 2), ", frame first ", try mem.read_le(RX_BUF + 0x1000 + 2, 1), ", last ", try mem.read_le(RX_BUF + 0x1000 + 2 + 1513, 1))
     // A buffer too small for the frame: dropped, the buffer given back
@@ -226,14 +230,14 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try desc(mem, RX_DESC, 3, RX_BUF, 64, F_WRITE, 0)
     try offer(mem, RX_AVAIL, 3)
     tx.send(packet(a, 98, 33))
-    n.receive(mem, a, frames)
+    n.receive(mem, a, &port)
     try used(io, mem, RX_USED, "receive 98 into 64")
     io.print("  rx frames ", n.rx_frames, ", dropped ", n.rx_dropped)
     // A readable buffer on the receive queue: dropped too.
     try desc(mem, RX_DESC, 4, RX_BUF, 1526, 0, 0)
     try offer(mem, RX_AVAIL, 4)
     tx.send(packet(a, 98, 33))
-    n.receive(mem, a, frames)
+    n.receive(mem, a, &port)
     try used(io, mem, RX_USED, "receive into a readable buffer")
     io.print("  dropped ", n.rx_dropped, ", rx wanted with none left: ", n.wants_rx(mem))
     // A 30000-byte segment from the host (GUEST_TSO4) into a big-packet
@@ -244,48 +248,105 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try desc(mem, RX_DESC, 7, 0x46000, 8192, F_WRITE, 0)
     try offer(mem, RX_AVAIL, 4)
     tx.send(packet(a, 30000, 17))
-    n.receive(mem, a, frames)
+    n.receive(mem, a, &port)
     try used(io, mem, RX_USED, "receive a 30000-byte segment into 4 x 8192")
     io.print("  num_buffers ", try mem.read_le(0x40000 + 10, 2), ", frame first ", try mem.read_le(0x40000 + 12, 1), ", last ", try mem.read_le(0x40000 + 12 + 29999, 1), ", rx frames ", n.rx_frames)
 
     // Through the VMM's way in (mmio): buffers posted and a frame come
     // before DRIVER_OK; the write of DRIVER_OK itself brings the frame in.
-    const kick = threads.atomic(0)
-    defer kick.close()
     var m = vnet.NetDevice.init(pipe.w, vnet.DEFAULT_MAC, 1)
     try mem.write_le(RX_AVAIL + 2, 2, 0)
     try mem.write_le(RX_USED + 2, 2, 0)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x070, 4, true, 3)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x024, 4, true, 1)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x020, 4, true, hi)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x070, 4, true, 11)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x030, 4, true, 0)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x038, 4, true, N)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x080, 4, true, RX_DESC)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x090, 4, true, RX_AVAIL)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x0a0, 4, true, RX_USED)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x044, 4, true, 1)
+    _ = m.mmio(mem, a, &port, BASE + 0x070, 4, true, 3)
+    _ = m.mmio(mem, a, &port, BASE + 0x024, 4, true, 1)
+    _ = m.mmio(mem, a, &port, BASE + 0x020, 4, true, hi)
+    _ = m.mmio(mem, a, &port, BASE + 0x070, 4, true, 11)
+    _ = m.mmio(mem, a, &port, BASE + 0x030, 4, true, 0)
+    _ = m.mmio(mem, a, &port, BASE + 0x038, 4, true, N)
+    _ = m.mmio(mem, a, &port, BASE + 0x080, 4, true, RX_DESC)
+    _ = m.mmio(mem, a, &port, BASE + 0x090, 4, true, RX_AVAIL)
+    _ = m.mmio(mem, a, &port, BASE + 0x0a0, 4, true, RX_USED)
+    _ = m.mmio(mem, a, &port, BASE + 0x044, 4, true, 1)
     try desc(mem, RX_DESC, 0, RX_BUF, 1526, F_WRITE, 0)
     try offer(mem, RX_AVAIL, 0)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x050, 4, true, 0)
+    _ = m.mmio(mem, a, &port, BASE + 0x050, 4, true, 0)
     tx.send(packet(a, 60, 9))
-    io.print("before DRIVER_OK: rx used ", try mem.read_le(RX_USED + 2, 2), ", kick ", kick.load())
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x070, 4, true, 15)
+    io.print("before DRIVER_OK: rx used ", try mem.read_le(RX_USED + 2, 2), ", kick ", port.kick.load())
+    _ = m.mmio(mem, a, &port, BASE + 0x070, 4, true, 15)
     io.print("a driver taking VERSION_1 alone: offload wanted ", m.offload_wanted())
     try used(io, mem, RX_USED, "DRIVER_OK brings the waiting frame in")
-    io.print("  rx frames ", m.rx_frames, ", irq ", m.take_irq(), ", kick with the buffer used ", kick.load())
+    io.print("  rx frames ", m.rx_frames, ", irq ", m.take_irq(), ", kick with the buffer used ", port.kick.load())
     // A buffer posted: kick is up, and an InterruptStatus read drains first.
     try desc(mem, RX_DESC, 1, RX_BUF, 1526, F_WRITE, 0)
     try offer(mem, RX_AVAIL, 1)
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x050, 4, true, 0)
-    io.print("buffer posted: kick ", kick.load())
-    _ = m.mmio(mem, a, frames, kick, BASE + 0x064, 4, true, 1)
+    _ = m.mmio(mem, a, &port, BASE + 0x050, 4, true, 0)
+    io.print("buffer posted: kick ", port.kick.load())
+    _ = m.mmio(mem, a, &port, BASE + 0x064, 4, true, 1)
     tx.send(packet(a, 70, 9))
-    io.print("isr read with a frame waiting: ", m.mmio(mem, a, frames, kick, BASE + 0x060, 4, false, 0), ", rx frames ", m.rx_frames)
+    io.print("isr read with a frame waiting: ", m.mmio(mem, a, &port, BASE + 0x060, 4, false, 0), ", rx frames ", m.rx_frames)
 
     // A reset: nothing ready, nothing wanted.
-    set(&n, mem, a, frames, 0x070, 0)
+    set(&n, mem, a, &port, 0x070, 0)
     io.print("after reset: status ", reg(n, 0x070), ", rx wanted ", n.wants_rx(mem), ", offload wanted ", n.offload_wanted())
-    set(&n, mem, a, frames, 0x030, 0)
+    set(&n, mem, a, &port, 0x030, 0)
     io.print("  queue 0 ready ", reg(n, 0x044))
+
+    // With MRG_RXBUF: a packet goes across as many buffers as it fills,
+    // each a chain of its own, num_buffers in the first saying how many.
+    var g = vnet.NetDevice.init(pipe.w, vnet.DEFAULT_MAC, 1)
+    try mem.write_le(RX_AVAIL + 2, 2, 0)
+    try mem.write_le(RX_USED + 2, 2, 0)
+    set(&g, mem, a, &port, 0x070, 3)
+    set(&g, mem, a, &port, 0x024, 0)
+    set(&g, mem, a, &port, 0x020, lo)
+    set(&g, mem, a, &port, 0x024, 1)
+    set(&g, mem, a, &port, 0x020, hi)
+    set(&g, mem, a, &port, 0x070, 11)
+    set(&g, mem, a, &port, 0x030, 0)
+    set(&g, mem, a, &port, 0x038, N)
+    set(&g, mem, a, &port, 0x080, RX_DESC)
+    set(&g, mem, a, &port, 0x090, RX_AVAIL)
+    set(&g, mem, a, &port, 0x0a0, RX_USED)
+    set(&g, mem, a, &port, 0x044, 1)
+    set(&g, mem, a, &port, 0x070, 15)
+    io.print("MRG_RXBUF taken: offered ", (lo >> 15) & 1)
+    // Seven buffers of 4096 for a segment of 30000 (and its header): it
+    // waits, none taken; an eighth brings it in, eight buffers at once.
+    var b: u64 = 0
+    while (b < 7) {
+        try desc(mem, RX_DESC, b, 0x40000 + b * 0x1000, 4096, F_WRITE, 0)
+        try offer(mem, RX_AVAIL, b)
+        b = b + 1
+    }
+    tx.send(packet(a, 30000, 17))
+    g.receive(mem, a, &port)
+    io.print("30012 bytes, 7 x 4096 posted: rx used ", try mem.read_le(RX_USED + 2, 2), ", waiting ", @len(port.pending), ", rx wanted ", g.wants_rx(mem))
+    try desc(mem, RX_DESC, 7, 0x40000 + 7 * 0x1000, 4096, F_WRITE, 0)
+    try offer(mem, RX_AVAIL, 7)
+    set(&g, mem, a, &port, 0x050, 0)
+    io.print("an eighth posted: rx used ", try mem.read_le(RX_USED + 2, 2), ", waiting ", @len(port.pending), ", num_buffers ", try mem.read_le(0x40000 + 10, 2))
+    var u: u64 = 0
+    var lens = Buf(u8).empty
+    defer a.free(lens)
+    while (u < 8) {
+        a.append_str(&lens, " ")
+        a.append_int(&lens, @as(i64, try mem.read_le(RX_USED + 4 + 8 * u + 4, 4)))
+        u = u + 1
+    }
+    io.print("  used lengths", lens)
+    io.print("  frame first ", try mem.read_le(0x40000 + 12, 1), ", byte 4084 (the first buffer's last) ", try mem.read_le(0x40000 + 4095, 1), ", byte 4085 ", try mem.read_le(0x41000, 1), ", last ", try mem.read_le(0x47000 + 1339, 1))
+    io.print("  irq ", g.take_irq(), ", rx frames ", g.rx_frames)
+    // A small packet: one buffer (used entries 0 and 1 again: the ring of
+    // 8 has wrapped).
+    try desc(mem, RX_DESC, 0, 0x40000, 4096, F_WRITE, 0)
+    try offer(mem, RX_AVAIL, 0)
+    tx.send(packet(a, 60, 9))
+    g.receive(mem, a, &port)
+    io.print("60 bytes: rx used ", try mem.read_le(RX_USED + 2, 2), ", length ", try mem.read_le(RX_USED + 4 + 8 * 0 + 4, 4), ", num_buffers ", try mem.read_le(0x40000 + 10, 2))
+    // A first buffer too small for the header: dropped, given back empty.
+    try desc(mem, RX_DESC, 1, 0x41000, 8, F_WRITE, 0)
+    try offer(mem, RX_AVAIL, 1)
+    tx.send(packet(a, 60, 9))
+    g.receive(mem, a, &port)
+    io.print("header into 8 bytes: rx used ", try mem.read_le(RX_USED + 2, 2), ", length ", try mem.read_le(RX_USED + 4 + 8 * 1 + 4, 4), ", dropped ", g.rx_dropped)
 }

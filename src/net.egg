@@ -5,9 +5,12 @@
 //
 // It offers checksum and TCP segmentation offloads both ways (CSUM,
 // HOST_TSO4/6: the guest sends partial checksums and segments of up to 64
-// KiB; GUEST_CSUM, GUEST_TSO4/6: the host may send it the same), and no
-// mergeable buffers: a guest taking big segments posts receive chains
-// that hold one (Linux's big packets). The TAP device reads and writes the
+// KiB; GUEST_CSUM, GUEST_TSO4/6: the host may send it the same), and
+// mergeable receive buffers (MRG_RXBUF): a packet goes across as many of
+// the guest's buffers as it fills, num_buffers saying how many, all given
+// back at once. A driver that does not take them posts receive chains
+// that hold a whole packet (Linux's big packets). A packet with no room
+// in the buffers out waits for more. The TAP device reads and writes the
 // same 12-byte virtio-net header the guest's driver does (IFF_VNET_HDR),
 // so the header passes through as it is, and the host's kernel segments
 // and checksums what needs it; the device only sets num_buffers, which the
@@ -33,10 +36,16 @@ const F_GUEST_TSO4: u64 = 1 << 7
 const F_GUEST_TSO6: u64 = 1 << 8
 const F_HOST_TSO4: u64 = 1 << 11
 const F_HOST_TSO6: u64 = 1 << 12
-const FEATURES: u64 = F_CSUM | F_GUEST_CSUM | F_MAC | F_GUEST_TSO4 | F_GUEST_TSO6 | F_HOST_TSO4 | F_HOST_TSO6 | virtq.F_VERSION_1
+const F_MRG_RXBUF: u64 = 1 << 15
+const FEATURES: u64 = F_CSUM | F_GUEST_CSUM | F_MAC | F_GUEST_TSO4 | F_GUEST_TSO6 | F_HOST_TSO4 | F_HOST_TSO6 | F_MRG_RXBUF | virtq.F_VERSION_1
 
 const RXQ = 0
 const TXQ = 1
+
+// What became of a packet for the guest (NetDevice.deliver).
+const DELIVERED = 0
+const DROPPED = 1
+const NO_ROOM = 2
 
 // struct virtio_net_hdr, with num_buffers as VERSION_1 always has it:
 // flags, gso_type, hdr_len, gso_size, csum_start, csum_offset (u16s after
@@ -131,25 +140,25 @@ const NetDevice = struct {
     // buffers notified) with frames that came before waiting. kick is set
     // before each draining, so a frame that comes after one wakes the
     // guest (rx_loop), and once more at the end, as buffers may be gone.
-    fn mmio(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, frames: Receiver(Buf(u8)), kick: Atomic, addr: u64, size: i64, write: bool, data: u64) u64 {
-        set_kick(kick, self.wants_rx(mem))
-        self.receive(mem, a, frames)
+    fn mmio(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort, addr: u64, size: i64, write: bool, data: u64) u64 {
+        set_kick(port.kick, self.wants_rx(mem))
+        self.receive(mem, a, &port)
         var v: u64 = 0
         if (write) {
-            self.write(mem, a, frames, addr, size, data)
+            self.write(mem, a, &port, addr, size, data)
         } else {
             v = self.read(addr, size)
         }
-        set_kick(kick, self.wants_rx(mem))
-        self.receive(mem, a, frames)
-        set_kick(kick, self.wants_rx(mem))
+        set_kick(port.kick, self.wants_rx(mem))
+        self.receive(mem, a, &port)
+        set_kick(port.kick, self.wants_rx(mem))
         return v
     }
 
     // A write of size bytes at addr in the region: a notify of the transmit
     // queue sends what is there; one of the receive queue means buffers to
     // fill with frames waiting.
-    fn write(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, rx: Receiver(Buf(u8)), addr: u64, size: i64, v: u64) void {
+    fn write(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort, addr: u64, size: i64, v: u64) void {
         const off = addr - self.base
         if (size != 4 or off >= virtq.CONFIG) {
             return
@@ -159,7 +168,7 @@ const NetDevice = struct {
         if (q == TXQ) {
             self.transmit(mem, a)
         } else if (q == RXQ) {
-            self.receive(mem, a, rx)
+            self.receive(mem, a, &port)
         }
     }
 
@@ -239,34 +248,33 @@ const NetDevice = struct {
         return kvm.write_frame(self.tap, frame)
     }
 
-    // Packets (header and frame, from the TAP device) waiting on the
-    // channel into the guest's receive buffers, as long as there are both:
-    // each saying one buffer, and dropped when its buffer is too small or
-    // malformed.
-    fn receive(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, rx: Receiver(Buf(u8))) void {
+    // Packets (header and frame, from the TAP device) waiting in the port,
+    // into the guest's receive buffers while it has them (deliver: across
+    // several with MRG_RXBUF, into one chain without). One that does not
+    // fit in the buffers out now waits in the port for more (a guest posts
+    // them, and notifies, as it takes what came).
+    fn receive(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort) void {
         var done = false
         while (self.wants_rx(mem)) {
-            if (rx.recv_timeout(0)) |frame| {
-                defer a.free(frame)
-                const head = self.t.qs[RXQ].pop(mem)
-                if (head < 0) {
-                    self.rx_dropped = self.rx_dropped + 1
+            var frame = @replace(&port.pending, Buf(u8).empty)
+            if (@len(frame) == 0) {
+                a.free(frame)
+                frame = port.frames.recv_timeout(0) orelse {
                     break
                 }
-                var written: u64 = 0
-                if (self.put(mem, @as(u64, head), frame[0..])) {
-                    written = @as(u64, @len(frame))
-                    self.rx_frames = self.rx_frames + 1
-                } else {
-                    self.rx_dropped = self.rx_dropped + 1
-                }
-                if (!self.t.qs[RXQ].push_used(mem, @as(u64, head), written)) {
-                    return
-                }
-                done = true
-            } else {
+            }
+            const r = self.deliver(mem, a, frame[0..])
+            if (r == NO_ROOM) {
+                a.free(@replace(&port.pending, frame))
                 break
             }
+            a.free(frame)
+            if (r == DELIVERED) {
+                self.rx_frames = self.rx_frames + 1
+            } else {
+                self.rx_dropped = self.rx_dropped + 1
+            }
+            done = true
         }
         if (done) {
             self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
@@ -274,44 +282,144 @@ const NetDevice = struct {
         }
     }
 
-    // A packet, header and frame, into the writable stream of the chain at
-    // head, when it holds it: as the TAP device gave it, a copy per
-    // descriptor, but num_buffers (one buffer), which the kernel leaves
-    // unwritten.
-    fn put(self: NetDevice, mem: kvm.GuestMemory, head: u64, packet: []u8) bool {
+    // A packet, header and frame as the TAP device gave it, to the guest:
+    // DELIVERED, DROPPED (its buffers given back empty), or NO_ROOM (none
+    // taken). With MRG_RXBUF it goes into as many buffers as it fills,
+    // each a chain the driver posted, num_buffers in the header saying how
+    // many; without, into one chain that holds it all.
+    fn deliver(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, packet: []u8) i64 {
+        const len = @as(u64, @len(packet))
+        if (!self.t.negotiated(F_MRG_RXBUF)) {
+            const head = self.t.qs[RXQ].pop(mem)
+            if (head < 0) {
+                return NO_ROOM
+            }
+            // Given back whatever happens, empty when the packet did not go in.
+            var written: u64 = 0
+            if (len > HDR_LEN and self.fill(mem, @as(u64, head), packet, 0, true) == len and self.set_buffers(mem, @as(u64, head), 1)) {
+                written = len
+            }
+            if (!self.t.qs[RXQ].push_used(mem, @as(u64, head), written) or written == 0) {
+                return DROPPED
+            }
+            return DELIVERED
+        }
+        var heads = Buf(u64).empty
+        defer a.free(heads)
+        var lens = Buf(u64).empty
+        defer a.free(lens)
+        var off: u64 = 0
+        var bad = len <= HDR_LEN
+        while (off < len or @len(heads) == 0) {
+            const head = self.t.qs[RXQ].pop(mem)
+            if (head < 0) {
+                self.t.qs[RXQ].rewind(@as(u64, @len(heads)))
+                return NO_ROOM
+            }
+            a.push(&heads, @as(u64, head))
+            // The header goes whole into the first buffer.
+            const n = self.fill(mem, @as(u64, head), packet, off, false)
+            if (bad or n == 0 or (off == 0 and n < HDR_LEN)) {
+                bad = true
+                a.push(&lens, 0)
+                break
+            }
+            a.push(&lens, n)
+            off = off + n
+        }
+        if (bad or !self.set_buffers(mem, heads[0], @as(u64, @len(heads)))) {
+            bad = true
+        }
+        var k = 0
+        while (k < @len(heads)) {
+            var n: u64 = 0
+            if (!bad) {
+                n = lens[k]
+            }
+            _ = self.t.qs[RXQ].put_used(mem, @as(u64, k), heads[k], n)
+            k = k + 1
+        }
+        _ = self.t.qs[RXQ].publish_used(mem, @as(u64, @len(heads)))
+        if (bad) {
+            return DROPPED
+        }
+        return DELIVERED
+    }
+
+    // Bytes of packet from off into the writable stream of the chain at
+    // head, a copy per descriptor: how many went in, as many as fit (all
+    // or none when whole), 0 for a chain that is no receive buffer.
+    fn fill(self: NetDevice, mem: kvm.GuestMemory, head: u64, packet: []u8, off: u64, whole: bool) u64 {
         const q = self.t.qs[RXQ]
         const c = q.chain(mem, head)
+        if (!c.ok or c.readable != 0 or c.writable == 0) {
+            return 0
+        }
         const len = @as(u64, @len(packet))
-        if (!c.ok or c.readable != 0 or len <= HDR_LEN or c.writable < len) {
-            return false
+        var n = len - off
+        if (n > c.writable) {
+            if (whole) {
+                return 0
+            }
+            n = c.writable
         }
         var start: u64 = 0
         var d = head
         var k: u64 = 0
-        while (k < c.count and start < len) {
+        while (k < c.count and start < n) {
             const x = q.desc_at(mem, d)
-            // This descriptor's share of bytes [0, len), in one copy.
+            // This descriptor's share of bytes [0, n), in one copy.
             var hi = start + x.len
-            if (hi > len) {
-                hi = len
+            if (hi > n) {
+                hi = n
             }
             if (start < hi) {
-                mem.write(x.addr, packet[@as(i64, start)..@as(i64, hi)]) catch {
-                    return false
+                mem.write(x.addr, packet[@as(i64, off + start)..@as(i64, off + hi)]) catch {
+                    return 0
                 }
             }
             start = start + x.len
             d = x.next
             k = k + 1
         }
-        // num_buffers: one buffer.
-        mem.write_le(q.stream_addr(mem, head, c.count, true, HDR_NUM_BUFFERS), 1, 1) catch {
+        return n
+    }
+
+    // num_buffers, which the TAP device leaves unwritten: the header's
+    // last two bytes, in the chain at head.
+    fn set_buffers(self: NetDevice, mem: kvm.GuestMemory, head: u64, count: u64) bool {
+        const q = self.t.qs[RXQ]
+        const c = q.chain(mem, head)
+        if (!c.ok or c.writable < HDR_LEN) {
             return false
         }
-        mem.write_le(q.stream_addr(mem, head, c.count, true, HDR_NUM_BUFFERS + 1), 1, 0) catch {
+        mem.write_le(q.stream_addr(mem, head, c.count, true, HDR_NUM_BUFFERS), 1, count & 0xff) catch {
+            return false
+        }
+        mem.write_le(q.stream_addr(mem, head, c.count, true, HDR_NUM_BUFFERS + 1), 1, (count >> 8) & 0xff) catch {
             return false
         }
         return true
+    }
+}
+
+// A network interface's link to its receive thread (rx_loop): the frames
+// from its TAP device, whether that thread may wake the guest, and a frame
+// that waits for room in the guest's buffers.
+const RxPort = owned struct {
+    frames: Receiver(Buf(u8))
+    kick: Atomic
+    pending: Buf(u8)
+
+    fn init(sink frames: Receiver(Buf(u8)), sink kick: Atomic) RxPort {
+        return RxPort{ .frames = frames, .kick = kick, .pending = Buf(u8).empty }
+    }
+
+    fn deinit(sink self: RxPort, a: Allocator) void {
+        self.frames.close()
+        self.kick.close()
+        a.free(self.pending)
+        @forget(self)
     }
 }
 

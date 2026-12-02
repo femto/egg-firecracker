@@ -46,23 +46,6 @@ fn why(end: i64) str {
     return "KVM failed"
 }
 
-// A network interface's link to its receive thread (vnet.rx_loop): the
-// frames from its TAP device, and whether that thread may wake the guest.
-const NetPort = owned struct {
-    frames: Receiver(Buf(u8))
-    kick: Atomic
-
-    fn init(sink frames: Receiver(Buf(u8)), sink kick: Atomic) NetPort {
-        return NetPort{ .frames = frames, .kick = kick }
-    }
-
-    fn deinit(sink self: NetPort, a: Allocator) void {
-        self.frames.close()
-        self.kick.close()
-        @forget(self)
-    }
-}
-
 const Devices = owned struct {
     mem: kvm.GuestMemory
     vm: kvm.Vm
@@ -72,7 +55,7 @@ const Devices = owned struct {
     // network interface with its port at the same index.
     blks: Buf(virtio.Blk)
     nets: Buf(vnet.NetDevice)
-    ports: Buf(NetPort)
+    ports: Buf(vnet.RxPort)
     // What the guest wrote to the console, up to its newline.
     line: Buf(u8)
     live: bool
@@ -86,7 +69,7 @@ const Devices = owned struct {
     keys: Atomic
     kbd_on: Atomic
 
-    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(NetPort), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
+    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
         return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
     }
 
@@ -103,8 +86,8 @@ const Devices = owned struct {
         }
         a.free(self.blks)
         a.free(self.nets)
-        // a.free ends each element: NetPort.deinit closes its channel and
-        // its Atomic.
+        // a.free ends each element: RxPort.deinit closes its channel and
+        // its Atomic, and frees a frame left waiting.
         a.free(self.ports)
         a.free(self.line)
         self.rx.close()
@@ -214,7 +197,7 @@ const Devices = owned struct {
 
     // An access to network interface i; its interrupt is an edge.
     fn net_access(inout self: Devices, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit, i: i64) !void {
-        const v = self.nets[i].mmio(self.mem, a, self.ports[i].frames, self.ports[i].kick, exit.addr, exit.size, exit.write, exit.data)
+        const v = self.nets[i].mmio(self.mem, a, &self.ports[i], exit.addr, exit.size, exit.write, exit.data)
         if (!exit.write) {
             try vcpu.complete_read(exit, v)
         }
