@@ -14,6 +14,17 @@ fn out_exit(count: i64) kvm.Exit {
     return kvm.Exit{ .reason = kvm.EXIT_IO, .write = true, .size = 1, .port = 0x3f8, .count = count, .addr = 0, .data = 0, .data_offset = DATA, .detail = 0 }
 }
 
+// What the test says, on standard output as the console writes it, so
+// that the two come out in order.
+fn note(a: Allocator, what: str, n: i64) void {
+    var b = Buf(u8).empty
+    defer a.free(b)
+    a.append_str(&b, what)
+    a.append_int(&b, n)
+    a.push(&b, '\n')
+    kvm.write_stdout(b)
+}
+
 fn main(io: Io, a: Allocator) !void {
     var page = a.alloc(PAGE, @as(u8, 0))
     defer a.free(page)
@@ -37,14 +48,19 @@ fn main(io: Io, a: Allocator) !void {
         i = i + 1
     }
     try console.out(io, a, &uart, &line, vcpu, out_exit(4000), false)
-    io.print("kept ", @len(line))
+    note(a, "kept ", @len(line))
     try console.out(io, a, &uart, &line, vcpu, out_exit(96), false)
-    io.print("kept ", @len(line))
+    note(a, "kept ", @len(line))
     try console.out(io, a, &uart, &line, vcpu, out_exit(4), false)
-    io.print("kept ", @len(line))
+    note(a, "kept ", @len(line))
 
     // An exit claiming more elements than kvm_run holds is refused.
     console.out(io, a, &uart, &line, vcpu, out_exit(PAGE), false) catch |e| {
-        io.print("refused: ", @errorName(e))
+        var b = Buf(u8).empty
+        defer a.free(b)
+        a.append_str(&b, "refused: ")
+        a.append_str(&b, @errorName(e))
+        a.push(&b, '\n')
+        kvm.write_stdout(b)
     }
 }

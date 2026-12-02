@@ -150,6 +150,7 @@ const KVM_GET_SREGS: u64 = 0x8138AE83
 const KVM_SET_SREGS: u64 = 0x4138AE84
 const KVM_SET_FPU: u64 = 0x41A0AE8D
 const KVM_GET_LAPIC: u64 = 0x8400AE8E
+const KVM_GET_MP_STATE: u64 = 0x8004AE98
 const KVM_SET_LAPIC: u64 = 0x4400AE8F
 const KVM_SET_CPUID2: u64 = 0x4008AE90
 
@@ -160,6 +161,8 @@ const FPU_SIZE = 416        // struct kvm_fpu
 const LAPIC_SIZE = 1024     // struct kvm_lapic_state
 const CPUID_ENTRY_SIZE = 40 // struct kvm_cpuid_entry2
 const CPUID_MAX_ENTRIES = 256
+// kvm_cpuid_entry2.flags: the subleaf (index) tells entries apart.
+const CPUID_FLAG_SIGNIFICANT_INDEX: u64 = 1
 
 // Where KVM puts the three pages of the TSS Intel needs, below 4 GiB and
 // out of guest RAM; Firecracker's address.
@@ -173,6 +176,9 @@ const EXIT_SHUTDOWN = 8
 const EXIT_FAIL_ENTRY = 9
 const EXIT_INTERNAL_ERROR = 17
 const EXIT_SYSTEM_EVENT = 24
+// struct kvm_mp_state: a vCPU no INIT has reached yet, as the vCPUs
+// other than 0 start.
+const MP_STATE_UNINITIALIZED: u64 = 1
 
 // kvm_regs, as indexes of u64
 const RAX = 0
@@ -605,6 +611,123 @@ const Kvm = struct {
     }
 }
 
+// The CPUID that vCPU id of count gets: its APIC ID in leaf 1, and the
+// x2APIC topology leaves 0xb and 0x1f, which say what an APIC ID is made
+// of: each vCPU a core of its own, one thread each, all in one package, as
+// the MADT lists them. KVM leaves these to the VMM, listing at most the
+// host's first subleaf; they are written here whole, a subleaf for the
+// threads, one for the cores and one that ends them, for each of the two
+// leaves the host has. On AMD (and Hygon), whose topology Linux reads from
+// 0x80000008 and 0x8000001e, those say the same; 0x80000026, AMD's newer
+// topology leaf, is left out, for Linux to use these.
+fn cpuid_for(a: Allocator, cpuid: Buf(u8), id: u64, count: u64) Buf(u8) {
+    var b = Buf(u8).empty
+    a.append_str(&b, cpuid[0..8])
+    // The bits of an APIC ID that number the cores.
+    var shift: u64 = 0
+    while ((@as(u64, 1) << shift) < count) {
+        shift = shift + 1
+    }
+    const amd = amd_like(cpuid)
+    var has_b = false
+    var has_1f = false
+    var n: u64 = 0
+    const total = @as(i64, le(cpuid[0..], 0, 4))
+    var i = 0
+    while (i < total and 8 + (i + 1) * CPUID_ENTRY_SIZE <= @len(cpuid)) {
+        // struct kvm_cpuid_entry2: function, index, flags, eax, ebx, ecx,
+        // edx, padding
+        const e = 8 + i * CPUID_ENTRY_SIZE
+        const f = le(cpuid[0..], e, 4)
+        if (f == 0xb) {
+            has_b = true
+        } else if (f == 0x1f) {
+            has_1f = true
+        } else if (amd and f == 0x80000026) {
+            // left out
+        } else {
+            const at = @len(b)
+            a.append_str(&b, cpuid[e..e + CPUID_ENTRY_SIZE])
+            if (f == 1) {
+                // EBX: the APIC ID in 31:24, the IDs a package has in
+                // 23:16; EDX bit 28 (HTT) says that field counts.
+                const ebx = (le(b[0..], at + 16, 4) & 0xffff) | (id << 24) | ((count & 0xff) << 16)
+                put_le(&b[0..], at + 16, 4, ebx)
+                var edx = le(b[0..], at + 24, 4) & ~(@as(u64, 1) << 28)
+                if (count > 1) {
+                    edx = edx | (@as(u64, 1) << 28)
+                }
+                put_le(&b[0..], at + 24, 4, edx)
+            } else if (amd and f == 0x80000008) {
+                // ECX: the APIC ID bits for cores in 15:12, the cores
+                // less one in 7:0.
+                const ecx = (le(b[0..], at + 20, 4) & ~@as(u64, 0xf0ff)) | (shift << 12) | ((count - 1) & 0xff)
+                put_le(&b[0..], at + 20, 4, ecx)
+            } else if (amd and f == 0x8000001e) {
+                // EAX the extended APIC ID; EBX the core's ID, one thread
+                // per core (threads less one in 15:8); ECX node 0, one
+                // node (nodes less one in 10:8).
+                put_le(&b[0..], at + 12, 4, id)
+                put_le(&b[0..], at + 16, 4, id & 0xff)
+                put_le(&b[0..], at + 20, 4, 0)
+            }
+            n = n + 1
+        }
+        i = i + 1
+    }
+    if (has_b) {
+        topology(a, &b, 0xb, id, count, shift)
+        n = n + 3
+    }
+    if (has_1f) {
+        topology(a, &b, 0x1f, id, count, shift)
+        n = n + 3
+    }
+    put_le(&b[0..], 0, 4, n)
+    return b
+}
+
+// Whether leaf 0 names AMD ("AuthenticAMD") or Hygon ("HygonGenuine"):
+// EBX, the vendor's first four bytes.
+fn amd_like(cpuid: Buf(u8)) bool {
+    const total = @as(i64, le(cpuid[0..], 0, 4))
+    var i = 0
+    while (i < total and 8 + (i + 1) * CPUID_ENTRY_SIZE <= @len(cpuid)) {
+        const e = 8 + i * CPUID_ENTRY_SIZE
+        if (le(cpuid[0..], e, 4) == 0) {
+            const ebx = le(cpuid[0..], e + 16, 4)
+            return ebx == 0x68747541 or ebx == 0x6f677948
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Leaf f's subleaves, each with EAX the shift to the next level's ID, EBX
+// the logical processors at its level, ECX its number and type (1 SMT,
+// 2 core, 0 none past them), EDX the x2APIC ID.
+fn topology(a: Allocator, inout b: Buf(u8), f: u64, id: u64, count: u64, shift: u64) void {
+    cpuid_entry(a, &b, f, 0, 0, 1, 0 | (1 << 8), id)
+    cpuid_entry(a, &b, f, 1, shift, count, 1 | (2 << 8), id)
+    cpuid_entry(a, &b, f, 2, 0, 0, 2, id)
+}
+
+fn cpuid_entry(a: Allocator, inout b: Buf(u8), f: u64, index: u64, eax: u64, ebx: u64, ecx: u64, edx: u64) void {
+    const at = @len(b)
+    var k = 0
+    while (k < CPUID_ENTRY_SIZE) {
+        a.push(&b, 0)
+        k = k + 1
+    }
+    put_le(&b[0..], at, 4, f)
+    put_le(&b[0..], at + 4, 4, index)
+    put_le(&b[0..], at + 8, 4, CPUID_FLAG_SIGNIFICANT_INDEX)
+    put_le(&b[0..], at + 12, 4, eax)
+    put_le(&b[0..], at + 16, 4, ebx)
+    put_le(&b[0..], at + 20, 4, ecx)
+    put_le(&b[0..], at + 24, 4, edx)
+}
+
 const Vm = struct {
     fd: i32
     kvm: i32
@@ -783,6 +906,13 @@ const Vcpu = struct {
 
     fn set_sregs(self: Vcpu, sregs: Buf(u8)) !void {
         _ = try ioctl_buf(self.fd, KVM_SET_SREGS, sregs)
+    }
+
+    fn mp_state(self: Vcpu, a: Allocator) !u64 {
+        const b = a.alloc(4, @as(u8, 0))
+        defer a.free(b)
+        _ = try ioctl_buf(self.fd, KVM_GET_MP_STATE, b)
+        return le(b[0..], 0, 4)
     }
 
     fn set_cpuid(self: Vcpu, cpuid: Buf(u8)) !void {

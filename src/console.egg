@@ -48,7 +48,11 @@ fn flush(io: Io, a: Allocator, inout line: Buf(u8)) void {
     }
 }
 
+// Written straight to standard output, as the live console writes: a
+// file or a pipe would otherwise get the guest's lines in blocks, the last
+// of them held until the VMM exits.
 fn print(io: Io, a: Allocator, inout line: Buf(u8)) void {
-    io.print(line)
+    a.push(&line, '\n')
+    kvm.write_stdout(line)
     a.resize(&line, 0, 0)
 }

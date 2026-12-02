@@ -1,0 +1,23 @@
+Intel: 11 entries
+  0.0 flags 0: eax 31 ebx 1970169159 ecx 0 edx 0
+  1.0 flags 0: eax 591597 ebx 33818624 ecx 2147154943 edx 529267711
+  2147483656.0 flags 0: eax 12336 ebx 0 ecx 28679 edx 0
+  2147483678.0 flags 0: eax 7 ebx 259 ecx 768 edx 0
+  2147483686.0 flags 0: eax 1 ebx 2 ecx 256 edx 7
+  11.0 flags 1: eax 0 ebx 1 ecx 256 edx 2
+  11.1 flags 1: eax 2 ebx 4 ecx 513 edx 2
+  11.2 flags 1: eax 0 ebx 0 ecx 2 edx 2
+  31.0 flags 1: eax 0 ebx 1 ecx 256 edx 2
+  31.1 flags 1: eax 2 ebx 4 ecx 513 edx 2
+  31.2 flags 1: eax 0 ebx 0 ecx 2 edx 2
+AMD: 10 entries
+  0.0 flags 0: eax 31 ebx 1752462657 ecx 0 edx 0
+  1.0 flags 0: eax 591597 ebx 33818624 ecx 2147154943 edx 529267711
+  2147483656.0 flags 0: eax 12336 ebx 0 ecx 8195 edx 0
+  2147483678.0 flags 0: eax 2 ebx 2 ecx 0 edx 0
+  11.0 flags 1: eax 0 ebx 1 ecx 256 edx 2
+  11.1 flags 1: eax 2 ebx 4 ecx 513 edx 2
+  11.2 flags 1: eax 0 ebx 0 ecx 2 edx 2
+  31.0 flags 1: eax 0 ebx 1 ecx 256 edx 2
+  31.1 flags 1: eax 2 ebx 4 ecx 513 edx 2
+  31.2 flags 1: eax 0 ebx 0 ecx 2 edx 2
