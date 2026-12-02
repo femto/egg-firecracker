@@ -248,13 +248,11 @@ const NetDevice = struct {
         return kvm.write_frame(self.tap, frame)
     }
 
-    // Packets (header and frame, from the TAP device) waiting on the
-    // channel into the guest's receive buffers, as long as there are both:
-    // each saying one buffer, and dropped when its buffer is too small or
-    // malformed.
-    // Frames waiting, into the guest's receive buffers while it has them.
-    // One that does not fit in the buffers out now waits in the port for
-    // more (a guest posts them, and notifies, as it takes what came).
+    // Packets (header and frame, from the TAP device) waiting in the port,
+    // into the guest's receive buffers while it has them (deliver: across
+    // several with MRG_RXBUF, into one chain without). One that does not
+    // fit in the buffers out now waits in the port for more (a guest posts
+    // them, and notifies, as it takes what came).
     fn receive(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort) void {
         var done = false
         while (self.wants_rx(mem)) {

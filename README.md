@@ -97,7 +97,7 @@ device reads and writes the virtio-net header the guest's driver uses
 kernel segments and checksums what needs it; when the driver is up, the
 TAP device is told which offloads the guest took (`TUNSETOFFLOAD`).
 With mergeable receive buffers (`MRG_RXBUF`), which Linux takes, a packet
-goes across as many of the guest's page-sized buffers as it fills, and
+goes across as many of the guest's receive buffers as it fills, and
 they are given back at once; a driver that does not take them posts
 chains that hold a whole packet (Linux's big packets). Measured on
 Omarchy, the two receive at the same speed, about 400 MB/s into the guest. Transmit is served
