@@ -240,12 +240,11 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
                     try vm.irq_pulse(a, serial.IRQ)
                 }
             } else if (i8042.I8042.owns(exit.port)) {
-                take_keys(keys, &kbd)
                 if (kbd.write(exit.port, @as(u8, exit.data & 0xff)) == i8042.WRITE_RESET) {
                     done(io, a, &line, start, exits, "the guest reset the machine (i8042)")
                     return
                 }
-                try kbd_irq(a, vm, kbd_on, &kbd)
+                try kbd_irq(a, vm, keys, kbd_on, &kbd)
             }
         } else if (exit.reason == kvm.EXIT_IO) {
             var v: u64 = 0
@@ -255,7 +254,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
                 }
                 v = @as(u64, uart.read(exit.port))
             } else if (i8042.I8042.owns(exit.port)) {
-                take_keys(keys, &kbd)
+                i8042.take_keys(keys, &kbd)
                 v = @as(u64, kbd.read(exit.port))
             } else if (exit.port != CMOS_DATA) {
                 // Nothing here: the bus floats high.
@@ -265,7 +264,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
             if (uart.take_irq()) {
                 try vm.irq_pulse(a, serial.IRQ)
             }
-            try kbd_irq(a, vm, kbd_on, &kbd)
+            try kbd_irq(a, vm, keys, kbd_on, &kbd)
         } else if (exit.reason == kvm.EXIT_MMIO) {
             if (blk.owns(exit.addr)) {
                 if (exit.write) {
@@ -312,21 +311,19 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     }
 }
 
-// A SendCtrlAltDel waiting: its keystrokes into the i8042.
-fn take_keys(keys: Atomic, inout kbd: i8042.I8042) void {
-    if (keys.swap(0) != 0) {
-        _ = kbd.ctrl_alt_del()
-    }
-}
-
-// The keyboard's interrupt as the access left it, and whether the guest
-// has it on, for the API thread.
-fn kbd_irq(a: Allocator, vm: kvm.Vm, kbd_on: Atomic, inout kbd: i8042.I8042) !void {
+// After an access to the i8042: whether the guest has the keyboard
+// interrupt on, for the API thread; a SendCtrlAltDel waiting, taken after
+// the access (a write can flush the buffer); and the interrupt.
+// kbd_on is stored before keys is taken, and the API thread stores keys
+// before it loads kbd_on: one of the two sees the other, so a request that
+// comes as the interrupt goes on is either taken here or raised there.
+fn kbd_irq(a: Allocator, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, inout kbd: i8042.I8042) !void {
     if (kbd.irq_on()) {
         kbd_on.store(1)
     } else {
         kbd_on.store(0)
     }
+    i8042.take_keys(keys, &kbd)
     if (kbd.take_irq()) {
         try vm.irq_pulse(a, i8042.IRQ)
     }

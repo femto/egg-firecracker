@@ -19,4 +19,40 @@ ctrl-alt-del: true, irq true
   read with nothing: 0
 buffer: 4 ctrl-alt-dels fit, irq true
 interrupt off: irq false
+flushed: irq false, CTR 69
+waiting, interrupt off: irq false
+  interrupt on: irq true
+  then:
+  byte 20
+  byte 17
+  byte 224
+  byte 113
+taken after a keyboard command: keys 0, irq true
+  bytes:
+  byte 250
+  byte 20
+  byte 17
+  byte 224
+  byte 113
+13 bytes waiting: keys 1
+  read:
+  byte 250
+  byte 20
+  byte 17
+  byte 224
+  byte 113
+  byte 20
+  byte 17
+  byte 224
+  byte 113
+  byte 20
+  byte 17
+  byte 224
+  byte 113
+  room again: keys 0, status 17
+  bytes:
+  byte 20
+  byte 17
+  byte 224
+  byte 113
 0xfe at 0x64: 1, at 0x60 (a byte for the keyboard): 0

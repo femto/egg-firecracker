@@ -9,6 +9,8 @@
 // with the keyboard interrupt on: before that, early in boot, an interrupt
 // can reach a CPU not ready for it (as IRQ 4 once did, as vector 4).
 
+uses thread
+
 const DATA = 0x60
 const STATUS = 0x64      // and commands, written
 const IRQ: u64 = 1
@@ -121,6 +123,10 @@ const I8042 = struct {
             if (self.cmd == CMD_WRITE_CTR) {
                 self.control = v
                 self.ctr_written = true
+                // Bytes that waited while the interrupt was off.
+                if (self.len > 0) {
+                    self.interrupt()
+                }
             } else if (self.cmd == CMD_WRITE_OUTP) {
                 self.outp = v
             }
@@ -178,9 +184,20 @@ const I8042 = struct {
         return v
     }
 
+    // Drops what waits, and the edge for it: an interrupt with nothing to
+    // read could have the driver take a command's reply for a key.
     fn flush(inout self: I8042) void {
         self.head = 0
         self.len = 0
         self.status = self.status & ~SB_OUT_DATA_AVAIL
+        self.raise = false
+    }
+}
+
+// A SendCtrlAltDel the API thread left in keys: its keystrokes into the
+// i8042, or, with no room for them, left for a later access.
+fn take_keys(keys: Atomic, inout kbd: I8042) void {
+    if (keys.swap(0) != 0 and !kbd.ctrl_alt_del()) {
+        keys.store(1)
     }
 }

@@ -2,18 +2,29 @@
 // and written, its self-test, the output port, keyboard commands
 // acknowledged, the CPU reset, and Ctrl-Alt-Del with its interrupts, which
 // wait until the driver has written the control register with the
-// keyboard interrupt on. Needs no KVM.
-uses io
+// keyboard interrupt on, the edge dropped with what a flush drops, and
+// raised for bytes waiting when the interrupt goes on; a SendCtrlAltDel
+// taken from the API thread's Atomic, after a write, and kept when there
+// is no room. Needs no KVM.
+uses io, thread
 const i8042 = @import("firecracker/i8042")
 
 const DATA = 0x60
 const STATUS = 0x64
 
+fn drain(io: Io, inout k: i8042.I8042, what: str) void {
+    io.print(what, ":")
+    while (k.read(STATUS) & 1 != 0) {
+        io.print("  byte ", k.read(DATA))
+    }
+    _ = k.take_irq()
+}
+
 fn show(io: Io, inout k: i8042.I8042, what: str) void {
     io.print(what, ": status ", k.read(STATUS), ", irq ", k.take_irq())
 }
 
-fn main(io: Io) void {
+fn main(io: Io, threads: Threads) void {
     var k = i8042.I8042.init()
     io.print("owns 0x60 ", i8042.I8042.owns(DATA), ", 0x64 ", i8042.I8042.owns(STATUS), ", 0x61 ", i8042.I8042.owns(0x61))
     show(io, &k, "at reset")
@@ -67,6 +78,41 @@ fn main(io: Io) void {
     _ = k.write(DATA, 0x44)
     _ = k.write(DATA, 0xff)
     io.print("interrupt off: irq ", k.take_irq())
+    // A flush drops the edge with the bytes.
+    _ = k.write(STATUS, 0x60)
+    _ = k.write(DATA, 0x45)
+    _ = k.ctrl_alt_del()
+    _ = k.write(STATUS, 0x20)
+    io.print("flushed: irq ", k.take_irq(), ", CTR ", k.read(DATA))
+    // Bytes that came while the interrupt was off: an edge when it goes on.
+    _ = k.write(STATUS, 0x60)
+    _ = k.write(DATA, 0x44)
+    _ = k.write(STATUS, 0x60)
+    _ = k.ctrl_alt_del()
+    io.print("waiting, interrupt off: irq ", k.take_irq())
+    _ = k.write(DATA, 0x45)
+    io.print("  interrupt on: irq ", k.take_irq())
+    drain(io, &k, "  then")
+    // From the API thread: taken after a write that flushes, so it stays.
+    const keys = threads.atomic(0)
+    defer keys.close()
+    keys.store(1)
+    _ = k.write(DATA, 0xf4)
+    i8042.take_keys(keys, &k)
+    io.print("taken after a keyboard command: keys ", keys.load(), ", irq ", k.take_irq())
+    drain(io, &k, "  bytes")
+    // No room: kept for later.
+    _ = k.write(DATA, 0xf4)
+    _ = k.ctrl_alt_del()
+    _ = k.ctrl_alt_del()
+    _ = k.ctrl_alt_del()
+    keys.store(1)
+    i8042.take_keys(keys, &k)
+    io.print("13 bytes waiting: keys ", keys.load())
+    drain(io, &k, "  read")
+    i8042.take_keys(keys, &k)
+    io.print("  room again: keys ", keys.load(), ", status ", k.read(STATUS))
+    drain(io, &k, "  bytes")
     // The reset.
     io.print("0xfe at 0x64: ", k.write(STATUS, 0xfe), ", at 0x60 (a byte for the keyboard): ", k.write(DATA, 0xfe))
 }
