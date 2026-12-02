@@ -259,9 +259,18 @@ fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends:
     defer give.close()
     defer ends.close()
     defer p.deinit(a)
-    p.tids.send(kvm.block_kick(a))
+    // Its thread id, or -1 when no kick could reach it in KVM_RUN: then
+    // the machine cannot be paused, and the main thread refuses to.
+    const tid = kvm.block_kick(a)
+    var ok = tid > 0
     vcpu.unblock_kick_in_run(a) catch {
-        io.eprint("[vmm] KVM_SET_SIGNAL_MASK failed: this vCPU cannot be paused")
+        io.eprint("[vmm] KVM_SET_SIGNAL_MASK failed: the vCPUs cannot be paused")
+        ok = false
+    }
+    if (ok) {
+        p.tids.send(tid)
+    } else {
+        p.tids.send(-1)
     }
     // Until it first runs: a vCPU other than 0 waits in KVM_RUN for an
     // INIT, and KVM_RUN returns EAGAIN once one has come, with the vCPU

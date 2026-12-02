@@ -229,10 +229,11 @@ const Control = owned struct {
         @forget(self)
     }
 
-    // Has it done, and waits for it.
-    fn apply(self: Control, cmd: i64) void {
+    // Has it done, and waits for it: whether it was.
+    fn apply(self: Control, cmd: i64) bool {
         self.ctl.send(cmd)
-        _ = self.replies.recv()
+        const r = self.replies.recv() orelse 0
+        return r == cmd
     }
 }
 
@@ -773,11 +774,15 @@ fn serve_conn(a: Allocator, conn: i32, inout cfg: Config, control: Control) bool
             }
             defer req.deinit(a)
             const was = cfg.started
-            const r = handle(a, &cfg, req)
+            var r = handle(a, &cfg, req)
             defer r.deinit(a)
             if (cfg.want != 0) {
-                control.apply(cfg.want)
-                cfg.paused = cfg.want == PAUSE
+                if (control.apply(cfg.want)) {
+                    cfg.paused = cfg.want == PAUSE
+                } else {
+                    r.deinit(a)
+                    r = fault(a, "The microVM could not be paused or resumed.")
+                }
                 cfg.want = 0
             }
             const bytes = encode(a, r)

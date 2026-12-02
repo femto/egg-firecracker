@@ -143,7 +143,12 @@ fn steer(a: Allocator, cmds: Receiver(i64), replies: Sender(i64), ends: Receiver
                 return devices.FAILED
             }
         }
-        if (cmd == api.PAUSE and !stopped) {
+        var done = cmd
+        if (cmd == api.PAUSE and !stopped and !pausable(ids)) {
+            // A vCPU no kick reaches (KVM_SET_SIGNAL_MASK failed): it would
+            // never stop.
+            done = 0
+        } else if (cmd == api.PAUSE and !stopped) {
             paused.store(1)
             var i = 0
             while (i < @len(ids)) {
@@ -174,9 +179,22 @@ fn steer(a: Allocator, cmds: Receiver(i64), replies: Sender(i64), ends: Receiver
             }
             stopped = false
         }
-        replies.send(cmd)
+        replies.send(done)
     }
     return devices.FAILED
+}
+
+// Whether every vCPU thread can be kicked: each told its thread id, none
+// -1.
+fn pausable(ids: Buf(i64)) bool {
+    var i = 0
+    while (i < @len(ids)) {
+        if (ids[i] <= 0) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
 }
 
 // The drives, then the network interfaces, in their slots.

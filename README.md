@@ -134,7 +134,8 @@ Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PATCH /vm`, and `GET /` and `/machine-config`, answered 204, 200 or
 400 with a `fault_message`. Drives and network interfaces, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
-While the guest runs the API still answers, and refuses changes. The
+While the guest runs the API still answers, and refuses configuration
+changes; `PATCH /vm` and `SendCtrlAltDel` act on the running guest. The
 requests are read by a small HTTP/1.1 reader and their bodies by a small
 JSON one (`src/json.egg`), as Egg's `std/http` would bring in socket
 headers that clash with the externs here:

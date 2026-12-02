@@ -47,6 +47,26 @@ fn one(io: Io, a: Allocator, inout cfg: api.Config, method: str, path: []u8, bod
     answer_all(io, a, &inbox, &cfg)
 }
 
+// The main thread, for a PATCH /vm: takes the command, and replies only
+// once it has looked for an answer at the client (a second, at most) and
+// found none: the API must wait for it. Says on early what it got, or -2
+// when the client had an answer too soon.
+fn stand_in(sink cmds: Receiver(i64), sink replies: Sender(i64), sink early: Sender(i64), a: Allocator, client: i32) void {
+    defer cmds.close()
+    defer replies.close()
+    defer early.close()
+    const cmd = cmds.recv() orelse 0
+    kvm.recv_timeout(a, client, 1)
+    const peek = a.alloc(16, @as(u8, 0))
+    defer a.free(peek)
+    if (kvm.read_fd(client, peek) > 0) {
+        early.send(-2)
+    } else {
+        early.send(cmd)
+    }
+    replies.send(cmd)
+}
+
 // The drives as they go to the guest, the root's first, and the network
 // interfaces with their MACs.
 fn devices(io: Io, a: Allocator, cfg: api.Config) void {
@@ -258,8 +278,8 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     request(a, &out, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
     request(a, &out, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
     _ = kvm.send_all(a, client, out)
-    // The main thread's side of PATCH /vm: commands come on cmds; a reply
-    // waits on replies already, as the main thread would send it once done.
+    // The main thread's side of PATCH /vm: commands come on cmds, replies
+    // go on replies (stand_in, below, for the PATCH).
     const cmds = threads.channel(i64, 4)
     defer cmds.close()
     const replies = threads.channel(i64, 4)
@@ -294,10 +314,8 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     io.print(shown)
 
     // PATCH /vm, the guest running: the command goes to the main thread,
-    // and the answer waits for its reply; GET / then says Paused.
-    const answer = replies.sender()
-    defer answer.close()
-    answer.send(api.PAUSE)
+    // played by stand_in, which finds the client with no answer yet before
+    // it replies; GET / then says Paused.
     const pauser = try kvm.connect_unix(a, path)
     defer kvm.close_file(pauser)
     var patch = Buf(u8).empty
@@ -305,10 +323,34 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     request(a, &patch, "PATCH", "/vm", "{\"state\": \"Paused\"}")
     request(a, &patch, "GET", "/", "")
     _ = kvm.send_all(a, pauser, patch)
+    const early = threads.channel(i64, 1)
+    defer early.close()
+    const t = threads.spawn(stand_in, cmds.clone(), replies.sender(), early.sender(), a, pauser)
     const c0 = kvm.accept_conn(sock)
     _ = api.serve_conn(a, c0, &served, control)
     kvm.close_file(c0)
-    const sent = cmds.recv_timeout(0) orelse 0
+    t.join()
+    const sent = early.recv_timeout(0) orelse -1
+    // Refused: a main thread that could not pause (a vCPU it cannot kick).
+    const refuser = try kvm.connect_unix(a, path)
+    defer kvm.close_file(refuser)
+    var again = Buf(u8).empty
+    defer a.free(again)
+    request(a, &again, "PATCH", "/vm", "{\"state\": \"Resumed\"}")
+    _ = kvm.send_all(a, refuser, again)
+    const no = replies.sender()
+    no.send(0)
+    no.close()
+    const c3 = kvm.accept_conn(sock)
+    _ = api.serve_conn(a, c3, &served, control)
+    kvm.close_file(c3)
+    _ = cmds.recv_timeout(0)
+    var refused = Buf(u8).empty
+    defer a.free(refused)
+    const got = kvm.read_fd(refuser, reply)
+    if (got > 0) {
+        a.append_str(&refused, reply[0..got])
+    }
     var seen = Buf(u8).empty
     defer a.free(seen)
     while (true) {
@@ -324,8 +366,9 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
             i = i + 1
         }
     }
-    io.print("PATCH /vm Paused: command ", sent, " (PAUSE ", api.PAUSE, "), paused ", served.paused, "; GET / after it:")
+    io.print("PATCH /vm Paused: the main thread got ", sent, " (PAUSE ", api.PAUSE, "; -2 would be an answer sent before its reply), paused ", served.paused, "; GET / after it:")
     io.print(seen)
+    io.print("PATCH /vm the main thread could not do: ", refused[0..12], ", still paused ", served.paused)
 
     // A client gone before its reply: the write fails (EPIPE), raising no
     // SIGPIPE, and this process goes on.
