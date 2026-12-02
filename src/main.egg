@@ -9,11 +9,12 @@
 // --drive attaches a disk image as a virtio block device, the first
 // /dev/vda, the next /dev/vdb and on; with no CMDLINE, the first is the
 // root file system. --ro-drive attaches one read-only, the guest told so
-// and its writes refused; a first drive read-only is mounted so (ro).
-// --tap attaches a TAP device on the host as a virtio
-// network device, the first eth0 with MAC 06:00:AC:10:00:02, the next eth1
-// with :03 and on. Drives and TAP devices together are at most 19. --vcpus
-// gives the guest N vCPUs, 1 to 32, each on a thread of its own; 1 without.
+// and its writes refused; with no CMDLINE, a first drive read-only is
+// mounted so (root=/dev/vda ro). --tap attaches a TAP device on the host
+// as a virtio network device, the first eth0 with MAC 06:00:AC:10:00:02,
+// the next eth1 with :03 and on. Drives and TAP devices together are at
+// most 19. --vcpus gives the guest N vCPUs, 1 to 32, each on a thread of
+// its own; 1 without.
 // The interrupt controllers and the PIT are KVM's; this handles the VM
 // exits for the serial port and the i8042: its keyboard, for
 // SendCtrlAltDel, and the reset that `reboot=k` uses.
@@ -33,9 +34,6 @@ const i8042 = @import("i8042.egg")
 const devices = @import("devices.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
-const DEFAULT_CMDLINE = "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd"
-const ROOT_CMDLINE = " root=/dev/vda rw"
-const ROOT_RO_CMDLINE = " root=/dev/vda ro"
 const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]\n       firecracker --api-sock PATH"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
@@ -109,11 +107,11 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     if (have_cmdline) {
         a.append_str(&line, cmdline)
     } else {
-        a.append_str(&line, DEFAULT_CMDLINE)
+        a.append_str(&line, api.DEFAULT_CMDLINE)
         if (@len(drives) > 0 and read_only[0]) {
-            a.append_str(&line, ROOT_RO_CMDLINE)
+            a.append_str(&line, api.ROOT_RO_CMDLINE)
         } else if (@len(drives) > 0) {
-            a.append_str(&line, ROOT_CMDLINE)
+            a.append_str(&line, api.ROOT_CMDLINE)
         }
     }
     // Kept for the whole run, as the arguments are.
@@ -249,9 +247,8 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
 // by the vCPU threads: whether the guest has the keyboard interrupt on.
 // drives: the disk images, the root's first, and whether each is
-// read-only; taps and macs: the network
-// interfaces' TAP devices and MACs. They take the slots in that order
-// (virtq.slot_base).
+// read-only; taps and macs: the network interfaces' TAP devices and MACs.
+// They take the slots in that order (virtq.slot_base).
 fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vcpus: i64, mem_size: i64, cmdline: str) !void {
     const start = time.monotonic()
     const mem = try vm.add_memory(a, 0, 0, mem_size)

@@ -61,3 +61,7 @@ read-only: write sector 1: used 1 id 0 len 1, status 1, line true isr 1, after a
 read-only: read sector 1: used 2 id 0 len 513, status 0, line true isr 1, after ack false
 sector 1: first 171, last 171, 512 of 512 like the first
 read-only: flush: used 3 id 0 len 1, status 0, line true isr 1, after ack false
+locks: two read-only opens of one image: 4096 bytes each
+  a writable open meanwhile: DiskInUse
+  writable alone: open; a read-only open meanwhile: DiskInUse, another writable one: DiskInUse
+  writable closed: a writable open, open

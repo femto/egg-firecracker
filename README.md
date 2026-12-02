@@ -166,7 +166,7 @@ receive thread of its own. A drive with `is_read_only` (or `--ro-drive`)
 offers `VIRTIO_BLK_F_RO` and refuses writes; its image is opened read-only
 and locked shared, so guests can share one image none of them writes,
 while a guest that writes it has it to itself. A read-only root drive is
-mounted with `root=/dev/vda ro`. An interface given no `guest_mac` gets
+mounted with `root=/dev/vda ro` (on the command line, with no CMDLINE). An interface given no `guest_mac` gets
 06:00:AC:10:00:02, then :03 and on. On the command line, `--drive` and
 `--tap` may be given again. With two drives and two TAP devices, Ubuntu
 mounts the second drive, and 200 MB pulled from each interface at once

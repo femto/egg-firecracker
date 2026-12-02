@@ -492,6 +492,7 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     const ro = json.boolean(body, "is_read_only") catch {
         return fault(a, "is_read_only must be a boolean.")
     }
+    const ro_now = ro orelse false
     var at = -1
     var i = 0
     while (i < @len(cfg.drives)) {
@@ -499,15 +500,17 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
             at = i
         } else if (root and cfg.drives[i].root) {
             return fault(a, "Only one drive can be the root device.")
-        } else if (cfg.drives[i].path == path) {
-            return fault(a, "path_on_host is another drive's.")
+        } else if (cfg.drives[i].path == path and !(ro_now and cfg.drives[i].read_only)) {
+            // One image twice is only safe read-only both times, as the
+            // locks allow it (kvm.Disk.open_path).
+            return fault(a, "path_on_host is another drive's, and not both read-only.")
         }
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
         return fault(a, "Drives and network interfaces are at most 19 together.")
     }
-    const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root, .read_only = ro orelse false }
+    const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root, .read_only = ro_now }
     if (at >= 0) {
         a.free(@replace(&cfg.drives[at], d))
     } else {

@@ -1,7 +1,8 @@
 // The virtio block device, driven as Linux's virtio-mmio and virtio-blk
 // drivers drive it, on 1 MiB of guest memory in a buffer and a 64 KiB
-// disk in a temporary file; then read-only, its writes refused. Needs no
-// KVM.
+// disk in a temporary file; then read-only, its writes refused; and the
+// locks on an image file, shared read-only and exclusive writable. Needs
+// no KVM.
 uses io, alloc, fs
 allow unsafe
 const kvm = @import("firecracker/kvm")
@@ -360,4 +361,34 @@ fn main(io: Io, a: Allocator) !void {
     try header(mem, 4, 0)
     try desc(mem, 0, HDR, 16, F_NEXT, 2)
     try submit(io, &r, mem, "read-only: flush", 0)
+
+    // The locks on an image file: read-only opens share it, a writable one
+    // has it alone, either way round.
+    var name = a.concat("/tmp/egg-firecracker-lock-", "")
+    a.append_int(&name, kvm.getpid())
+    const path = a.leak(name)
+    a.free(name)
+    kvm.remove_path(a, path)
+    const made = try kvm.Disk.create(a, path, 4096)
+    made.close()
+    defer kvm.remove_path(a, path)
+    const ro1 = try kvm.Disk.open_path(a, path, true)
+    const ro2 = try kvm.Disk.open_path(a, path, true)
+    io.print("locks: two read-only opens of one image: ", ro2.size, " bytes each")
+    io.print("  a writable open meanwhile: ", lock_result(a, path, false))
+    ro1.close()
+    ro2.close()
+    const rw = try kvm.Disk.open_path(a, path, false)
+    io.print("  writable alone: open; a read-only open meanwhile: ", lock_result(a, path, true), ", another writable one: ", lock_result(a, path, false))
+    rw.close()
+    io.print("  writable closed: a writable open, ", lock_result(a, path, false))
+}
+
+// What an open of path does: "open" (closed again) or the error.
+fn lock_result(a: Allocator, path: str, read_only: bool) str {
+    const d = kvm.Disk.open_path(a, path, read_only) catch |e| {
+        return @errorName(e)
+    }
+    d.close()
+    return "open"
 }

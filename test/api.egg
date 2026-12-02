@@ -174,6 +174,13 @@ fn main(io: Io, a: Allocator) !void {
     one(io, a, &long, "PUT", "/drives/rootfs", "{\"drive_id\": \"rootfs\", \"path_on_host\": \"/r\", \"is_root_device\": false}")
     one(io, a, &long, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
 
+    // One image twice: only read-only both times.
+    var shared = api.Config.init()
+    defer shared.deinit(a)
+    one(io, a, &shared, "PUT", "/drives/a", "{\"drive_id\": \"a\", \"path_on_host\": \"/img\", \"is_root_device\": false, \"is_read_only\": true}")
+    one(io, a, &shared, "PUT", "/drives/b", "{\"drive_id\": \"b\", \"path_on_host\": \"/img\", \"is_root_device\": false, \"is_read_only\": true}")
+    one(io, a, &shared, "PUT", "/drives/c", "{\"drive_id\": \"c\", \"path_on_host\": \"/img\", \"is_root_device\": false}")
+
     // 19 devices at most, drives and interfaces together.
     var many = api.Config.init()
     defer many.deinit(a)

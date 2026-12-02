@@ -23,7 +23,7 @@ PUT /drives/data -> 204
   (0 bytes wait for more)
 PUT /drives/again -> 400 {"fault_message": "Only one drive can be the root device."}
   (0 bytes wait for more)
-PUT /drives/same -> 400 {"fault_message": "path_on_host is another drive's."}
+PUT /drives/same -> 400 {"fault_message": "path_on_host is another drive's, and not both read-only."}
   (0 bytes wait for more)
 PUT /drives/data -> 204 
   (0 bytes wait for more)
@@ -106,6 +106,12 @@ PUT /actions -> 400 {"fault_message": "The kernel command line is too long."}
 PUT /drives/rootfs -> 204 
   (0 bytes wait for more)
 PUT /actions -> 204 
+  (0 bytes wait for more)
+PUT /drives/a -> 204 
+  (0 bytes wait for more)
+PUT /drives/b -> 204 
+  (0 bytes wait for more)
+PUT /drives/c -> 400 {"fault_message": "path_on_host is another drive's, and not both read-only."}
   (0 bytes wait for more)
 PUT /drives/d18 -> 204 
   (0 bytes wait for more)

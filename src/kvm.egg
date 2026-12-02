@@ -477,10 +477,10 @@ const Disk = struct {
     fd: i32
     size: u64
 
-    // Locked for this process alone: two guests writing one file system
-    // image would corrupt it. Read-only, the file is opened so and locked
-    // shared: guests may share an image none of them writes, and none
-    // reads one another writes.
+    // Writable, locked exclusive, for this process alone: two guests
+    // writing one file system image would corrupt it. Read-only, opened so
+    // and locked shared: guests may share an image that none of them
+    // writes, and none can open it to write while they do.
     fn open_path(a: Allocator, path: str, read_only: bool) !Disk {
         var mode = O_RDWR
         var lock = LOCK_EX
@@ -505,16 +505,22 @@ const Disk = struct {
     fn temp(a: Allocator, size: i64) !Disk {
         var name = a.concat("/tmp/egg-firecracker-disk-", "")
         a.append_int(&name, getpid())
-        const path = a.cstr(a.leak(name))
+        const path = a.leak(name)
         a.free(name)
-        // One exclusive create: an existing file or symlink at the path
-        // makes it fail, rather than be opened or truncated.
-        var create = O_CREAT_LINUX | O_EXCL_LINUX | O_CLOEXEC
+        const d = try Disk.create(a, path, size)
+        _ = unlink(a.cstr(path))
+        return d
+    }
+
+    // A new file at path of size bytes, all zero, open, not locked: for
+    // tests. One exclusive create: an existing file or symlink at the path
+    // makes it fail, rather than be opened or truncated.
+    fn create(a: Allocator, path: str, size: i64) !Disk {
+        var mode = O_CREAT_LINUX | O_EXCL_LINUX | O_CLOEXEC
         if (!on_linux(a)) {
-            create = O_CREAT_BSD | O_EXCL_BSD | O_CLOEXEC_BSD
+            mode = O_CREAT_BSD | O_EXCL_BSD | O_CLOEXEC_BSD
         }
-        const fd = try sys(open(path, O_RDWR | create, 0x180))   // 0600
-        _ = unlink(path)
+        const fd = try sys(open(a.cstr(path), O_RDWR | mode, 0x180))   // 0600
         errdefer close_fd(fd)
         _ = try sys(ftruncate(fd, size))
         return Disk{ .fd = fd, .size = @as(u64, size) }
