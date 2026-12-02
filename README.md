@@ -96,8 +96,11 @@ device reads and writes the virtio-net header the guest's driver uses
 (`IFF_VNET_HDR`), so headers pass through as they are and the host's
 kernel segments and checksums what needs it; when the driver is up, the
 TAP device is told which offloads the guest took (`TUNSETOFFLOAD`).
-Without mergeable receive buffers, a guest taking big segments posts
-receive chains that hold one (Linux's big packets). Transmit is served
+With mergeable receive buffers (`MRG_RXBUF`), which Linux takes, a packet
+goes across as many of the guest's page-sized buffers as it fills, and
+they are given back at once; a driver that does not take them posts
+chains that hold a whole packet (Linux's big packets). Measured on
+Omarchy, the two receive at the same speed, about 400 MB/s into the guest. Transmit is served
 when the guest notifies the queue, one `write` to the TAP per packet.
 Packets from the TAP come in on a thread of their own and over a channel,
 and the vCPU thread puts them into the guest's receive buffers whenever

@@ -1,7 +1,7 @@
 magic 1953655158, version 2, device 1
 mac 279707654 512, byte 5 2, past it 0
 owns true true false; no device false
-features 1:6563, status 11
+features 1:39331, status 11
 queue 2: max 0
 rx wanted before DRIVER_OK: false
 offload before DRIVER_OK: wanted 0, taken 0
@@ -37,3 +37,11 @@ buffer posted: kick 1
 isr read with a frame waiting: 1, rx frames 2
 after reset: status 0, rx wanted false, offload wanted 0
   queue 0 ready 0
+MRG_RXBUF taken: offered 1
+30012 bytes, 7 x 4096 posted: rx used 0, waiting 30012, rx wanted true
+an eighth posted: rx used 8, waiting 0, num_buffers 8
+  used lengths 4096 4096 4096 4096 4096 4096 4096 1340
+  frame first 17, byte 4084 (the first buffer's last) 68, byte 4085 69, last 64
+  irq true, rx frames 1
+60 bytes: rx used 9, length 72, num_buffers 1
+header into 8 bytes: rx used 10, length 0, dropped 1

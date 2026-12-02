@@ -158,18 +158,39 @@ const Queue = struct {
     // Gives the chain at head back to the driver, len bytes written into
     // it.
     fn push_used(inout self: Queue, mem: kvm.GuestMemory, head: u64, len: u64) bool {
-        const entry = self.used + 4 + 8 * (self.used_idx % self.num)
+        if (!self.put_used(mem, 0, head, len)) {
+            return false
+        }
+        return self.publish_used(mem, 1)
+    }
+
+    // The used ring entry k after the last given back: head, len bytes
+    // written into it, not yet seen by the driver (publish_used).
+    fn put_used(self: Queue, mem: kvm.GuestMemory, k: u64, head: u64, len: u64) bool {
+        const entry = self.used + 4 + 8 * ((self.used_idx + k) % self.num)
         mem.write_le(entry, 4, head) catch {
             return false
         }
         mem.write_le(entry + 4, 4, len) catch {
             return false
         }
-        self.used_idx = (self.used_idx + 1) & 0xffff
+        return true
+    }
+
+    // The next n used entries, given to the driver at once: a packet in
+    // several buffers is seen whole or not at all.
+    fn publish_used(inout self: Queue, mem: kvm.GuestMemory, n: u64) bool {
+        self.used_idx = (self.used_idx + n) & 0xffff
         mem.write_le(self.used + 2, 2, self.used_idx) catch {
             return false
         }
         return true
+    }
+
+    // The last n chains taken, given back to the avail ring, to be taken
+    // again: none of them was used.
+    fn rewind(inout self: Queue, n: u64) void {
+        self.last_avail = (self.last_avail + 0x10000 - (n & 0xffff)) & 0xffff
     }
 
     fn desc_at(self: Queue, mem: kvm.GuestMemory, i: u64) Desc {
