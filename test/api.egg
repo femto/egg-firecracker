@@ -347,8 +347,12 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     _ = cmds.recv_timeout(0)
     var refused = Buf(u8).empty
     defer a.free(refused)
-    const got = kvm.read_fd(refuser, reply)
-    if (got > 0) {
+    // Read until the server closes: the answer may come in pieces.
+    while (true) {
+        const got = kvm.read_fd(refuser, reply)
+        if (got <= 0) {
+            break
+        }
         a.append_str(&refused, reply[0..got])
     }
     var seen = Buf(u8).empty
@@ -368,7 +372,11 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     }
     io.print("PATCH /vm Paused: the main thread got ", sent, " (PAUSE ", api.PAUSE, "; -2 would be an answer sent before its reply), paused ", served.paused, "; GET / after it:")
     io.print(seen)
-    io.print("PATCH /vm the main thread could not do: ", refused[0..12], ", still paused ", served.paused)
+    var status = @len(refused)
+    if (status > 12) {
+        status = 12
+    }
+    io.print("PATCH /vm the main thread could not do: ", refused[0..status], ", still paused ", served.paused)
 
     // A client gone before its reply: the write fails (EPIPE), raising no
     // SIGPIPE, and this process goes on.
