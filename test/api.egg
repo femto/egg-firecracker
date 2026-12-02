@@ -2,7 +2,8 @@
 // a connection sent (pipelined, partial, too large), each route and its
 // errors, the configuration they build, and round trips over a real Unix
 // socket: one that ends with InstanceStart, a client gone before its
-// reply, and one that stalls. Needs no KVM.
+// reply, and one that stalls. SendCtrlAltDel, once started, is left for
+// serve_running to pass on. Needs no KVM.
 uses io, alloc, fs
 const kvm = @import("firecracker/kvm")
 const api = @import("firecracker/api")
@@ -84,6 +85,9 @@ fn main(io: Io, a: Allocator) !void {
     io.print("cmdline: ", line)
     one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
     one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    io.print("ctrl-alt-del to pass on: ", cfg.ctrl_alt_del)
+    one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"SendCtrlAltDel\"}")
+    io.print("ctrl-alt-del to pass on: ", cfg.ctrl_alt_del)
     one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": \"/other\"}")
     one(io, a, &cfg, "GET", "/", "")
 

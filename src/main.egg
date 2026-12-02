@@ -10,7 +10,8 @@
 // no CMDLINE, it is the root file system. --tap attaches a TAP device on
 // the host as a virtio network device, MAC 06:00:AC:10:00:02.
 // The interrupt controllers and the PIT are KVM's; this handles the VM
-// exits for the serial port and the i8042 reset that `reboot=k` uses.
+// exits for the serial port and the i8042: its keyboard, for
+// SendCtrlAltDel, and the reset that `reboot=k` uses.
 // Standard input goes to the serial port; on a terminal, raw, with ^A x to
 // stop.
 uses io, args, fs, alloc, thread
@@ -24,6 +25,7 @@ const virtio = @import("virtio.egg")
 const acpi = @import("acpi.egg")
 const vnet = @import("net.egg")
 const api = @import("api.egg")
+const i8042 = @import("i8042.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
 const DEFAULT_CMDLINE = "console=ttyS0 reboot=k panic=1 pci=off i8042.noaux i8042.nomux i8042.dumbkbd"
@@ -32,8 +34,6 @@ const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE] [--tap 
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
 
-const I8042_COMMAND = 0x64
-const I8042_RESET: u64 = 0xfe
 const CMOS_DATA = 0x71
 
 fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
@@ -91,7 +91,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    run(io, files, a, threads, args.get(1), initrd, drive, tap, vnet.DEFAULT_MAC, MEM_SIZE, full) catch |e| {
+    from_args(io, files, a, threads, args.get(1), initrd, drive, tap, full) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
@@ -99,6 +99,10 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
 // The guest as the API configures it: requests until InstanceStart, then
 // the run, with the API answering on a thread of its own.
 fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void {
+    // The VM made first, for the API thread to raise the keyboard's IRQ.
+    const k = try kvm.Kvm.init(a)
+    const vm = try k.create_vm()
+    try vm.create_irqchip(a)
     const sock = try kvm.listen_unix(a, path)
     defer kvm.remove_path(a, path)
     io.eprint("[vmm] API on ", path)
@@ -114,15 +118,30 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     const tap = a.leak(cfg.tap)
     const mac = cfg.mac
     const mem_size = cfg.mem_mib * api.MIB
-    threads.spawn(api.serve_running, cfg, a, sock).detach()
-    try run(io, files, a, threads, kernel, initrd, drive, tap, mac, mem_size, cmdline)
+    const keys = threads.atomic(0)
+    defer keys.close()
+    const kbd_on = threads.atomic(0)
+    defer kbd_on.close()
+    threads.spawn(api.serve_running, cfg, a, sock, vm, keys.clone(), kbd_on.clone()).detach()
+    try run(io, files, a, threads, k, vm, keys, kbd_on, kernel, initrd, drive, tap, mac, mem_size, cmdline)
 }
 
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drive: str, tap: str, mac: u64, mem_size: i64, cmdline: str) !void {
-    const start = time.monotonic()
+fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drive: str, tap: str, cmdline: str) !void {
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
     try vm.create_irqchip(a)
+    // No API: no keystrokes to send.
+    const keys = threads.atomic(0)
+    defer keys.close()
+    const kbd_on = threads.atomic(0)
+    defer kbd_on.close()
+    try run(io, files, a, threads, k, vm, keys, kbd_on, kernel, initrd, drive, tap, vnet.DEFAULT_MAC, MEM_SIZE, cmdline)
+}
+
+// keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
+// by this thread: whether the guest has the keyboard interrupt on.
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, kernel: str, initrd: str, drive: str, tap: str, mac: u64, mem_size: i64, cmdline: str) !void {
+    const start = time.monotonic()
     const mem = try vm.add_memory(a, 0, 0, mem_size)
 
     const image = try kvm.read_file(a, kernel)
@@ -202,6 +221,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
     }
 
     var uart = serial.Serial.init()
+    var kbd = i8042.I8042.init()
     var line = Buf(u8).empty
     defer a.free(line)
     var exits = 0
@@ -219,9 +239,12 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
                 if (uart.take_irq()) {
                     try vm.irq_pulse(a, serial.IRQ)
                 }
-            } else if (exit.port == I8042_COMMAND and exit.data == I8042_RESET) {
-                done(io, a, &line, start, exits, "the guest reset the machine (i8042)")
-                return
+            } else if (i8042.I8042.owns(exit.port)) {
+                if (kbd.write(exit.port, @as(u8, exit.data & 0xff)) == i8042.WRITE_RESET) {
+                    done(io, a, &line, start, exits, "the guest reset the machine (i8042)")
+                    return
+                }
+                try kbd_irq(a, vm, keys, kbd_on, &kbd)
             }
         } else if (exit.reason == kvm.EXIT_IO) {
             var v: u64 = 0
@@ -230,7 +253,10 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
                     input.drain(rx, &uart)
                 }
                 v = @as(u64, uart.read(exit.port))
-            } else if (exit.port != I8042_COMMAND and exit.port != CMOS_DATA) {
+            } else if (i8042.I8042.owns(exit.port)) {
+                i8042.take_keys(keys, &kbd)
+                v = @as(u64, kbd.read(exit.port))
+            } else if (exit.port != CMOS_DATA) {
                 // Nothing here: the bus floats high.
                 v = 0xffffffff
             }
@@ -238,6 +264,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
             if (uart.take_irq()) {
                 try vm.irq_pulse(a, serial.IRQ)
             }
+            try kbd_irq(a, vm, keys, kbd_on, &kbd)
         } else if (exit.reason == kvm.EXIT_MMIO) {
             if (blk.owns(exit.addr)) {
                 if (exit.write) {
@@ -281,6 +308,24 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: s
             io.eprint("[vmm] exit reason ", exit.reason, ", detail ", exit.detail)
             return error.UnexpectedExit
         }
+    }
+}
+
+// After an access to the i8042: whether the guest has the keyboard
+// interrupt on, for the API thread; a SendCtrlAltDel waiting, taken after
+// the access (a write can flush the buffer); and the interrupt.
+// kbd_on is stored before keys is taken, and the API thread stores keys
+// before it loads kbd_on: one of the two sees the other, so a request that
+// comes as the interrupt goes on is either taken here or raised there.
+fn kbd_irq(a: Allocator, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, inout kbd: i8042.I8042) !void {
+    if (kbd.irq_on()) {
+        kbd_on.store(1)
+    } else {
+        kbd_on.store(0)
+    }
+    i8042.take_keys(keys, &kbd)
+    if (kbd.take_irq()) {
+        try vm.irq_pulse(a, i8042.IRQ)
     }
 }
 
