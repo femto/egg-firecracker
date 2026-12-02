@@ -59,6 +59,8 @@ PUT /drives/ -> 400 {"fault_message": "Invalid request method and/or path: PUT /
   (0 bytes wait for more)
 PUT /actions -> 400 {"fault_message": "SendCtrlAltDel needs the microVM running."}
   (0 bytes wait for more)
+PATCH /vm -> 400 {"fault_message": "The microVM is not running."}
+  (0 bytes wait for more)
 PUT /actions -> 400 {"fault_message": "action_type must be InstanceStart or SendCtrlAltDel."}
   (0 bytes wait for more)
   drive 0: /fc/u.ext4, read-only false
@@ -83,6 +85,13 @@ ctrl-alt-del to pass on: false
 PUT /actions -> 204 
   (0 bytes wait for more)
 ctrl-alt-del to pass on: true
+PATCH /vm -> 204 
+  (0 bytes wait for more)
+PATCH /vm Resumed: to carry out 2 (RESUME 2)
+PATCH /vm -> 400 {"fault_message": "state must be Paused or Resumed."}
+  (0 bytes wait for more)
+PATCH /vm -> 400 {"fault_message": "state must be a string."}
+  (0 bytes wait for more)
 PUT /boot-source -> 400 {"fault_message": "The requested operation is not supported after starting the microVM."}
   (0 bytes wait for more)
 GET / -> 200 {"id": "anonymous-instance", "state": "Running", "vmm_version": "0.1.0", "app_name": "egg-firecracker"}
@@ -140,5 +149,18 @@ Connection: close
 Content-Length: 0
 
 
+PATCH /vm Paused: command 1 (PAUSE 1), paused true; GET / after it:
+HTTP/1.1 204 No Content
+Server: egg-firecracker
+Connection: close
+Content-Length: 0
+
+HTTP/1.1 200 OK
+Server: egg-firecracker
+Connection: close
+Content-Type: application/json
+Content-Length: 102
+
+{"id": "anonymous-instance", "state": "Paused", "vmm_version": "0.1.0", "app_name": "egg-firecracker"}
 client gone: started false, and this process is still here
 stalled client: let go, started false

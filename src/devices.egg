@@ -226,14 +226,43 @@ const Devices = owned struct {
     }
 }
 
+// A vCPU thread's part in pausing (main.egg's pause): it tells its thread
+// id on tids, for the main thread to kick it out of KVM_RUN (kvm.kick);
+// kicked while paused is set, it says so on acks and waits for a token on
+// resumes.
+const Pausing = owned struct {
+    tids: Sender(i64)
+    acks: Sender(i64)
+    resumes: Receiver(i64)
+    paused: Atomic
+
+    fn init(sink tids: Sender(i64), sink acks: Sender(i64), sink resumes: Receiver(i64), sink paused: Atomic) Pausing {
+        return Pausing{ .tids = tids, .acks = acks, .resumes = resumes, .paused = paused }
+    }
+
+    fn deinit(sink self: Pausing, a: Allocator) void {
+        self.tids.close()
+        self.acks.close()
+        self.resumes.close()
+        self.paused.close()
+        @forget(self)
+    }
+}
+
 // A vCPU on a thread of its own: it runs until an exit, takes the devices
 // for it, and puts them back. The exit that ends the machine keeps them
 // (no other exit is handled after it), says why, and sends what ended it on
-// ends, for the main thread to return.
-fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends: Sender(i64), io: Io, a: Allocator, vcpu: kvm.Vcpu, start: i64) void {
+// ends, for the main thread to return. A kick (pausing) takes it out of
+// KVM_RUN with no exit to handle.
+fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends: Sender(i64), sink p: Pausing, io: Io, a: Allocator, vcpu: kvm.Vcpu, start: i64) void {
     defer take.close()
     defer give.close()
     defer ends.close()
+    defer p.deinit(a)
+    p.tids.send(kvm.block_kick(a))
+    vcpu.unblock_kick_in_run(a) catch {
+        io.eprint("[vmm] KVM_SET_SIGNAL_MASK failed: this vCPU cannot be paused")
+    }
     // Until it first runs: a vCPU other than 0 waits in KVM_RUN for an
     // INIT, and KVM_RUN returns EAGAIN once one has come, with the vCPU
     // past UNINITIALIZED: it is run again. Egg gives no errno, so that is
@@ -247,6 +276,16 @@ fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends:
             waiting = uninitialized(a, vcpu)
         }
         const exit = run_once(vcpu)
+        if (exit.reason == kvm.EXIT_INTR) {
+            _ = kvm.take_kick(a)
+            if (p.paused.load() != 0) {
+                p.acks.send(1)
+                _ = p.resumes.recv() orelse {
+                    return
+                }
+            }
+            continue
+        }
         if (exit.reason == RUN_FAILED and waiting) {
             if (moved_on(a, vcpu)) {
                 continue

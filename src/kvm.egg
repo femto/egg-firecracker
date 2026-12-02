@@ -36,6 +36,9 @@ extern fn flock(fd: i32, op: i32) i32 uses fs
 // with a char * that a *u8 here would clash with. uname tells which
 // system's open flags to use, as the tests run on macOS too.
 extern fn getpid() i32 uses fs
+// Linux system calls with no libc name Egg may declare (pthread_kill,
+// sigprocmask and the like are in headers eggc includes): see kick.
+extern fn syscall(n: i64, a: i64, b: i64, c: i64, d: i64) i64 uses fs
 extern fn uname(buf: *u8) i32 uses fs
 // fcntl is variadic; F_GETFD takes no third argument, and 0 is passed.
 extern fn fcntl(fd: i32, cmd: i32, arg: i32) i32 uses fs
@@ -153,6 +156,7 @@ const KVM_SET_SREGS: u64 = 0x4138AE84
 const KVM_SET_FPU: u64 = 0x41A0AE8D
 const KVM_GET_LAPIC: u64 = 0x8400AE8E
 const KVM_GET_MP_STATE: u64 = 0x8004AE98
+const KVM_SET_SIGNAL_MASK: u64 = 0x4004AE8B
 const KVM_SET_LAPIC: u64 = 0x4400AE8F
 const KVM_SET_CPUID2: u64 = 0x4008AE90
 
@@ -178,6 +182,53 @@ const EXIT_SHUTDOWN = 8
 const EXIT_FAIL_ENTRY = 9
 const EXIT_INTERNAL_ERROR = 17
 const EXIT_SYSTEM_EVENT = 24
+// KVM_RUN gave way to a signal (EINTR): a kick.
+const EXIT_INTR = 10
+
+// Kicking a vCPU out of KVM_RUN, without a signal handler, as QEMU does:
+// each vCPU thread blocks SIGURG, and has KVM unblock it only while the
+// vCPU runs (KVM_SET_SIGNAL_MASK). A SIGURG sent to the thread then makes
+// KVM_RUN return, exit reason EXIT_INTR, or return so as soon as it is
+// next called; back in the thread it is blocked again, so no handler
+// runs, and the thread takes it with take_kick. SIGURG, ignored by
+// default, would do nothing were it ever delivered. Linux x86_64 numbers.
+const SIGURG = 23
+const SIG_BLOCK = 0
+const SYS_RT_SIGPROCMASK = 14
+const SYS_RT_SIGTIMEDWAIT = 128
+const SYS_GETTID = 186
+const SYS_TGKILL = 234
+const KERNEL_SIGSET = 8
+
+// The kernel's sigset (8 bytes) with SIGURG alone.
+fn urg_set(a: Allocator) Buf(u8) {
+    var set = a.alloc(KERNEL_SIGSET, @as(u8, 0))
+    put_le(&set[0..], 0, 8, @as(u64, 1) << (SIGURG - 1))
+    return set
+}
+
+// This thread: SIGURG blocked; its thread id, for kick.
+fn block_kick(a: Allocator) i64 {
+    const set = urg_set(a)
+    defer a.free(set)
+    _ = syscall(SYS_RT_SIGPROCMASK, SIG_BLOCK, @as(i64, @intFromPtr(@bufPtr(set))), 0, KERNEL_SIGSET)
+    return syscall(SYS_GETTID, 0, 0, 0, 0)
+}
+
+// Makes thread tid's KVM_RUN return (EXIT_INTR).
+fn kick(tid: i64) bool {
+    return syscall(SYS_TGKILL, @as(i64, getpid()), tid, SIGURG, 0) == 0
+}
+
+// Takes a kick waiting for this thread, if one is: whether there was one.
+fn take_kick(a: Allocator) bool {
+    const set = urg_set(a)
+    defer a.free(set)
+    // struct timespec: no time at all.
+    const zero = a.alloc(16, @as(u8, 0))
+    defer a.free(zero)
+    return syscall(SYS_RT_SIGTIMEDWAIT, @as(i64, @intFromPtr(@bufPtr(set))), 0, @as(i64, @intFromPtr(@bufPtr(zero))), KERNEL_SIGSET) == SIGURG
+}
 // struct kvm_mp_state: a vCPU no INIT has reached yet, as the vCPUs
 // other than 0 start.
 const MP_STATE_UNINITIALIZED: u64 = 1
@@ -957,8 +1008,25 @@ const Vcpu = struct {
         _ = try ioctl_buf(self.fd, KVM_SET_LAPIC, lapic)
     }
 
+    // While it runs, no signal blocked, SIGURG included (see kick).
+    fn unblock_kick_in_run(self: Vcpu, a: Allocator) !void {
+        // struct kvm_signal_mask: len, then the sigset.
+        var m = a.alloc(4 + KERNEL_SIGSET, @as(u8, 0))
+        defer a.free(m)
+        put_le(&m[0..], 0, 4, @as(u64, KERNEL_SIGSET))
+        _ = try ioctl_buf(self.fd, KVM_SET_SIGNAL_MASK, m)
+    }
+
     fn run(self: Vcpu) !Exit {
-        _ = try sys(ioctl(self.fd, KVM_RUN, 0))
+        // The exit reason cleared, so that one KVM_RUN leaves when it fails
+        // tells a kick (EXIT_INTR) from the rest.
+        @ptrAdd(self.run_page, 8).* = 0
+        if (ioctl(self.fd, KVM_RUN, 0) < 0) {
+            if (le(@sliceFromPtr(self.run_page, self.run_size), 8, 4) == @as(u64, EXIT_INTR)) {
+                return Exit.other(EXIT_INTR, 0)
+            }
+            return error.KvmFailed
+        }
         const r = @sliceFromPtr(self.run_page, self.run_size)
         // struct kvm_run: exit_reason at 8; the union of exit details at 32.
         const reason = @as(i64, le(r, 8, 4))

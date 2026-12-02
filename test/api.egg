@@ -1,10 +1,11 @@
 // Firecracker's API as the VMM serves it: requests taken out of the bytes
 // a connection sent (pipelined, partial, too large), each route and its
 // errors, the configuration they build, and round trips over a real Unix
-// socket: one that ends with InstanceStart, a client gone before its
-// reply, and one that stalls. SendCtrlAltDel, once started, is left for
-// serve_running to pass on. Needs no KVM.
-uses io, alloc, fs
+// socket: one that ends with InstanceStart, PATCH /vm carried out before
+// its answer, a client gone before its reply, and one that stalls.
+// SendCtrlAltDel, once started, is left for serve_running to pass on.
+// Needs no KVM.
+uses io, alloc, fs, thread
 const kvm = @import("firecracker/kvm")
 const api = @import("firecracker/api")
 
@@ -69,7 +70,7 @@ fn devices(io: Io, a: Allocator, cfg: api.Config) void {
     }
 }
 
-fn main(io: Io, a: Allocator) !void {
+fn main(io: Io, a: Allocator, threads: Threads) !void {
     var cfg = api.Config.init()
     defer cfg.deinit(a)
 
@@ -113,6 +114,7 @@ fn main(io: Io, a: Allocator) !void {
     one(io, a, &cfg, "PUT", "/snapshot/create", "{}")
     one(io, a, &cfg, "PUT", "/drives/", "{}")
     one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"SendCtrlAltDel\"}")
+    one(io, a, &cfg, "PATCH", "/vm", "{\"state\": \"Paused\"}")
     one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"Explode\"}")
     devices(io, a, cfg)
     // eth1's default MAC, 06:00:AC:10:00:03, is the one eth0 was given:
@@ -129,6 +131,10 @@ fn main(io: Io, a: Allocator) !void {
     io.print("ctrl-alt-del to pass on: ", cfg.ctrl_alt_del)
     one(io, a, &cfg, "PUT", "/actions", "{\"action_type\": \"SendCtrlAltDel\"}")
     io.print("ctrl-alt-del to pass on: ", cfg.ctrl_alt_del)
+    one(io, a, &cfg, "PATCH", "/vm", "{\"state\": \"Resumed\"}")
+    io.print("PATCH /vm Resumed: to carry out ", cfg.want, " (RESUME ", api.RESUME, ")")
+    one(io, a, &cfg, "PATCH", "/vm", "{\"state\": \"Asleep\"}")
+    one(io, a, &cfg, "PATCH", "/vm", "{\"state\": 1}")
     one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": \"/other\"}")
     one(io, a, &cfg, "GET", "/", "")
 
@@ -252,9 +258,17 @@ fn main(io: Io, a: Allocator) !void {
     request(a, &out, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
     request(a, &out, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
     _ = kvm.send_all(a, client, out)
+    // The main thread's side of PATCH /vm: commands come on cmds; a reply
+    // waits on replies already, as the main thread would send it once done.
+    const cmds = threads.channel(i64, 4)
+    defer cmds.close()
+    const replies = threads.channel(i64, 4)
+    defer replies.close()
+    const control = api.Control.init(cmds.sender(), replies.clone())
+    defer control.deinit(a)
     var served = api.Config.init()
     defer served.deinit(a)
-    api.serve_until_start(a, sock, &served)
+    api.serve_until_start(a, sock, &served, control)
     // Read until the server closes: the replies may come in pieces.
     var shown = Buf(u8).empty
     defer a.free(shown)
@@ -279,6 +293,40 @@ fn main(io: Io, a: Allocator) !void {
     io.print("socket: started ", served.started, ", kernel ", served.kernel, ", reply ", total, " bytes:")
     io.print(shown)
 
+    // PATCH /vm, the guest running: the command goes to the main thread,
+    // and the answer waits for its reply; GET / then says Paused.
+    const answer = replies.sender()
+    defer answer.close()
+    answer.send(api.PAUSE)
+    const pauser = try kvm.connect_unix(a, path)
+    defer kvm.close_file(pauser)
+    var patch = Buf(u8).empty
+    defer a.free(patch)
+    request(a, &patch, "PATCH", "/vm", "{\"state\": \"Paused\"}")
+    request(a, &patch, "GET", "/", "")
+    _ = kvm.send_all(a, pauser, patch)
+    const c0 = kvm.accept_conn(sock)
+    _ = api.serve_conn(a, c0, &served, control)
+    kvm.close_file(c0)
+    const sent = cmds.recv_timeout(0) orelse 0
+    var seen = Buf(u8).empty
+    defer a.free(seen)
+    while (true) {
+        const n = kvm.read_fd(pauser, reply)
+        if (n <= 0) {
+            break
+        }
+        var i = 0
+        while (i < n) {
+            if (reply[i] != '\r') {
+                a.push(&seen, reply[i])
+            }
+            i = i + 1
+        }
+    }
+    io.print("PATCH /vm Paused: command ", sent, " (PAUSE ", api.PAUSE, "), paused ", served.paused, "; GET / after it:")
+    io.print(seen)
+
     // A client gone before its reply: the write fails (EPIPE), raising no
     // SIGPIPE, and this process goes on.
     const gone = try kvm.connect_unix(a, path)
@@ -290,7 +338,7 @@ fn main(io: Io, a: Allocator) !void {
     const c1 = kvm.accept_conn(sock)
     var cfg2 = api.Config.init()
     defer cfg2.deinit(a)
-    io.print("client gone: started ", api.serve_conn(a, c1, &cfg2), ", and this process is still here")
+    io.print("client gone: started ", api.serve_conn(a, c1, &cfg2, control), ", and this process is still here")
     kvm.close_file(c1)
 
     // A client that sends part of a request and stalls is let go after
@@ -299,6 +347,6 @@ fn main(io: Io, a: Allocator) !void {
     defer kvm.close_file(slow)
     _ = kvm.send_all(a, slow, "GET / HT")
     const c2 = kvm.accept_conn(sock)
-    io.print("stalled client: let go, started ", api.serve_conn(a, c2, &cfg2))
+    io.print("stalled client: let go, started ", api.serve_conn(a, c2, &cfg2, control))
     kvm.close_file(c2)
 }
