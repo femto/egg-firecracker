@@ -131,10 +131,11 @@ With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
 `/machine-config` and `/actions` with `InstanceStart` or `SendCtrlAltDel`,
-and `GET /` and `/machine-config`, answered 204, 200 or 400 with a
-`fault_message`. Drives and network interfaces, at most 19 together; 1 to
-32 vCPUs; memory from 128 to 3072 MiB.
-While the guest runs the API still answers, and refuses changes. The
+`PATCH /vm`, and `GET /` and `/machine-config`, answered 204, 200 or
+400 with a `fault_message`. Drives and network interfaces, at most 19
+together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
+While the guest runs the API still answers, and refuses configuration
+changes; `PATCH /vm` and `SendCtrlAltDel` act on the running guest. The
 requests are read by a small HTTP/1.1 reader and their bodies by a small
 JSON one (`src/json.egg`), as Egg's `std/http` would bring in socket
 headers that clash with the externs here:
@@ -154,6 +155,14 @@ $ curl --unix-socket /tmp/fc.sock -X PUT http://localhost/actions \
 $ curl --unix-socket /tmp/fc.sock http://localhost/
 {"id": "anonymous-instance", "state": "Running", "vmm_version": "0.1.0", "app_name": "egg-firecracker"}
 ```
+
+`PATCH /vm` with `{"state": "Paused"}` stops every vCPU and answers once
+they all have; `"Resumed"` lets them go on, and `GET /` says which. Egg
+has no signal handlers, so a vCPU is stopped as QEMU stops one: its
+thread blocks SIGURG, KVM unblocks it only inside `KVM_RUN`
+(`KVM_SET_SIGNAL_MASK`), and a SIGURG sent to the thread makes `KVM_RUN`
+return (`KVM_EXIT_INTR`) with no handler to run. Two vCPUs busy in the
+guest pause in about 12 ms. This is the first step towards snapshots.
 
 `SendCtrlAltDel` presses Ctrl, Alt and Del on the keyboard behind the
 i8042 (`src/i8042.egg`, after Firecracker's): systemd takes it as a request

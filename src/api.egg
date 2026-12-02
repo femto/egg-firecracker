@@ -7,7 +7,9 @@
 //                                      is_read_only
 //     PUT /network-interfaces/{id}     iface_id, host_dev_name, guest_mac
 //     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib
-//     PUT /actions                     action_type: InstanceStart
+//     PUT /actions                     action_type: InstanceStart,
+//                                      SendCtrlAltDel
+//     PATCH /vm                        state: Paused, Resumed
 //     GET /, GET /machine-config
 //
 // Drives and network interfaces, at most 19 together (virtq.SLOTS), one
@@ -81,9 +83,13 @@ const Config = owned struct {
     started: bool
     // A SendCtrlAltDel to pass on (serve_running).
     ctrl_alt_del: bool
+    // The vCPUs paused; a PATCH /vm to carry out (PAUSE, RESUME), by
+    // serve_conn before it answers.
+    paused: bool
+    want: i64
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0 }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -200,6 +206,34 @@ const Config = owned struct {
     // Whether another device would take one slot too many.
     fn full(self: Config) bool {
         return @len(self.drives) + @len(self.ifaces) >= virtq.SLOTS
+    }
+}
+
+// What PATCH /vm asks of the main thread, on Control.
+const PAUSE = 1
+const RESUME = 2
+
+// The way to the main thread, which pauses and resumes the vCPUs: a
+// command on ctl, answered on replies once done.
+const Control = owned struct {
+    ctl: Sender(i64)
+    replies: Receiver(i64)
+
+    fn init(sink ctl: Sender(i64), sink replies: Receiver(i64)) Control {
+        return Control{ .ctl = ctl, .replies = replies }
+    }
+
+    fn deinit(sink self: Control, a: Allocator) void {
+        self.ctl.close()
+        self.replies.close()
+        @forget(self)
+    }
+
+    // Has it done, and waits for it: whether it was.
+    fn apply(self: Control, cmd: i64) bool {
+        self.ctl.send(cmd)
+        const r = self.replies.recv() orelse 0
+        return r == cmd
     }
 }
 
@@ -352,7 +386,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     if (m == "GET" and p == "/") {
         var body = Buf(u8).empty
         a.append_str(&body, "{\"id\": \"anonymous-instance\", \"state\": ")
-        if (cfg.started) {
+        if (cfg.paused) {
+            a.append_str(&body, "\"Paused\"")
+        } else if (cfg.started) {
             a.append_str(&body, "\"Running\"")
         } else {
             a.append_str(&body, "\"Not started\"")
@@ -368,6 +404,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
         a.append_int(&body, cfg.mem_mib)
         a.append_str(&body, ", \"smt\": false}")
         return Reply{ .status = 200, .body = body }
+    }
+    if (m == "PATCH" and p == "/vm") {
+        return vm_state(a, &cfg, req.body)
     }
     if (m != "PUT") {
         return unknown(a, req)
@@ -573,6 +612,28 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     return done()
 }
 
+// PATCH /vm: the vCPUs paused or resumed, once the guest runs; done by
+// serve_conn, through Control, before it answers.
+fn vm_state(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    const state = (json.string(a, body, "state") catch {
+        return fault(a, "state must be a string.")
+    }) orelse {
+        return fault(a, "state is required.")
+    }
+    defer a.free(state)
+    if (!cfg.started) {
+        return fault(a, "The microVM is not running.")
+    }
+    if (state == "Paused") {
+        cfg.want = PAUSE
+    } else if (state == "Resumed") {
+        cfg.want = RESUME
+    } else {
+        return fault(a, "state must be Paused or Resumed.")
+    }
+    return done()
+}
+
 fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
     const kind = (json.string(a, body, "action_type") catch {
         return fault(a, "action_type must be a string.")
@@ -685,8 +746,9 @@ fn encode(a: Allocator, r: Reply) Buf(u8) {
 // the replies say (Connection: close), so that connections are served one
 // at a time and none waits on another left open. The requests the client
 // sent together are all answered; one sent in part is waited for, but not
-// past IDLE_SECS with nothing. Whether a request started the guest.
-fn serve_conn(a: Allocator, conn: i32, inout cfg: Config) bool {
+// past IDLE_SECS with nothing. Whether a request started the guest. A
+// PATCH /vm is carried out, through control, before it is answered.
+fn serve_conn(a: Allocator, conn: i32, inout cfg: Config, control: Control) bool {
     kvm.recv_timeout(a, conn, IDLE_SECS)
     var inbox = Buf(u8).empty
     defer a.free(inbox)
@@ -712,8 +774,17 @@ fn serve_conn(a: Allocator, conn: i32, inout cfg: Config) bool {
             }
             defer req.deinit(a)
             const was = cfg.started
-            const r = handle(a, &cfg, req)
+            var r = handle(a, &cfg, req)
             defer r.deinit(a)
+            if (cfg.want != 0) {
+                if (control.apply(cfg.want)) {
+                    cfg.paused = cfg.want == PAUSE
+                } else {
+                    r.deinit(a)
+                    r = fault(a, "The microVM could not be paused or resumed.")
+                }
+                cfg.want = 0
+            }
             const bytes = encode(a, r)
             defer a.free(bytes)
             if (!kvm.send_all(a, conn, bytes)) {
@@ -729,13 +800,13 @@ fn serve_conn(a: Allocator, conn: i32, inout cfg: Config) bool {
 }
 
 // Connections, one at a time, until a request starts the guest.
-fn serve_until_start(a: Allocator, sock: i32, inout cfg: Config) void {
+fn serve_until_start(a: Allocator, sock: i32, inout cfg: Config, control: Control) void {
     while (!cfg.started) {
         const conn = kvm.accept_conn(sock)
         if (conn < 0) {
             continue
         }
-        _ = serve_conn(a, conn, &cfg)
+        _ = serve_conn(a, conn, &cfg, control)
         kvm.close_file(conn)
     }
 }
@@ -748,9 +819,10 @@ fn serve_until_start(a: Allocator, sock: i32, inout cfg: Config) void {
 // keyboard interrupt on (i8042.egg). keys is stored before kbd_on is
 // loaded, and the vCPU thread stores kbd_on before it takes keys, so a
 // request as the interrupt goes on is raised here or taken there.
-fn serve_running(sink cfg: Config, a: Allocator, sock: i32, vm: kvm.Vm, sink keys: Atomic, sink kbd_on: Atomic) void {
+fn serve_running(sink cfg: Config, sink control: Control, a: Allocator, sock: i32, vm: kvm.Vm, sink keys: Atomic, sink kbd_on: Atomic) void {
     var c = cfg
     defer c.deinit(a)
+    defer control.deinit(a)
     defer keys.close()
     defer kbd_on.close()
     while (true) {
@@ -758,7 +830,7 @@ fn serve_running(sink cfg: Config, a: Allocator, sock: i32, vm: kvm.Vm, sink key
         if (conn < 0) {
             return
         }
-        _ = serve_conn(a, conn, &c)
+        _ = serve_conn(a, conn, &c, control)
         kvm.close_file(conn)
         if (c.ctrl_alt_del) {
             c.ctrl_alt_del = false
