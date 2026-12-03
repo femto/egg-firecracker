@@ -81,7 +81,8 @@ const I8042 = struct {
         state.put_bool(a, &out, self.raise)
     }
 
-    // As save wrote it; out of range, the controller as at reset.
+    // As save wrote it; when r.ok is false after, the bytes were not a
+    // controller's, and what came back is to be dropped.
     fn load(b: []u8, inout r: state.Cursor) I8042 {
         var k = I8042.init()
         k.status = r.u8(b)

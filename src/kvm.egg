@@ -182,7 +182,7 @@ const DEBUGREGS_SIZE = 128
 const IRQCHIP_SIZE = 520    // struct kvm_irqchip: chip_id, pad, the chip
 const PIT2_SIZE = 112
 const CLOCK_SIZE = 48
-const MSR_LIST_MAX = 1024
+const MSR_LIST_MAX = 1024     // asked for first (msr_indexes)
 // struct kvm_irqchip's chip_id: the two PICs and the IOAPIC.
 const CHIP_PIC_MASTER: u64 = 0
 const CHIP_PIC_SLAVE: u64 = 1
@@ -666,17 +666,58 @@ const Disk = struct {
     }
 }
 
-// A file at path for this process to write, made or emptied, readable by
-// this user alone: for a snapshot.
+// A new file at path for this process to write, readable by this user
+// alone; none must be there (O_EXCL), so a name that is another's for the
+// same file fails here rather than overwrite what was just written.
 fn create_file(a: Allocator, path: str) !i32 {
-    var mode = O_WRONLY | O_CREAT_LINUX | O_TRUNC_LINUX | O_CLOEXEC
+    var mode = O_WRONLY | O_CREAT_LINUX | O_EXCL_LINUX | O_CLOEXEC
     if (!on_linux(a)) {
-        mode = O_WRONLY | O_CREAT_BSD | O_TRUNC_BSD | O_CLOEXEC_BSD
+        mode = O_WRONLY | O_CREAT_BSD | O_EXCL_BSD | O_CLOEXEC_BSD
     }
-    return sys(open(a.cstr(path), mode, 0x180))   // 0600
+    const fd = open(a.cstr(path), mode, 0x180)   // 0600
+    if (fd < 0) {
+        return error.CannotCreateFile
+    }
+    return fd
 }
 
-// The bytes of b into a new file at path (create_file).
+// Linux x86_64 system calls for files, whose libc names clash with headers
+// eggc includes (rename in <stdio.h>, stat in <sys/stat.h>).
+const SYS_STAT = 4
+const SYS_RENAME = 82
+const STAT_SIZE = 144       // struct stat: st_dev, st_ino first
+
+// from renamed to to, replacing what was there: on one file system, at
+// once, so a reader finds the old file or the new one, never part of one.
+fn rename_path(a: Allocator, from: str, to: str) !void {
+    if (!on_linux(a)) {
+        return error.Unsupported
+    }
+    if (syscall(SYS_RENAME, @as(i64, @intFromPtr(a.cstr(from))), @as(i64, @intFromPtr(a.cstr(to))), 0, 0) != 0) {
+        return error.RenameFailed
+    }
+}
+
+// Whether p and q both name one existing file (its device and inode).
+fn same_file(a: Allocator, p: str, q: str) bool {
+    if (!on_linux(a)) {
+        return false
+    }
+    const x = a.alloc(STAT_SIZE, @as(u8, 0))
+    defer a.free(x)
+    const y = a.alloc(STAT_SIZE, @as(u8, 0))
+    defer a.free(y)
+    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(p))), @as(i64, @intFromPtr(@bufPtr(x))), 0, 0) != 0) {
+        return false
+    }
+    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(q))), @as(i64, @intFromPtr(@bufPtr(y))), 0, 0) != 0) {
+        return false
+    }
+    return le(x[0..], 0, 8) == le(y[0..], 0, 8) and le(x[0..], 8, 8) == le(y[0..], 8, 8)
+}
+
+// The bytes of b into a new file at path (create_file), on the disk
+// before it returns.
 fn write_file(a: Allocator, path: str, b: Buf(u8)) !void {
     const fd = try create_file(a, path)
     defer close_fd(fd)
@@ -688,11 +729,12 @@ fn write_file(a: Allocator, path: str, b: Buf(u8)) !void {
         }
         done = done + n
     }
+    _ = try sys(fsync(fd))
 }
 
-// Guest memory into a new file at path, of its size: the pages with
-// anything in them written, runs of them at once, the rest left holes,
-// which read as zero (a sparse file).
+// Guest memory into a new file at path (create_file), of its size: the
+// pages with anything in them written, runs of them at once, the rest left
+// holes, which read as zero (a sparse file); on the disk before it returns.
 fn write_memory(a: Allocator, path: str, mem: GuestMemory) !void {
     const fd = try create_file(a, path)
     defer close_fd(fd)
@@ -718,6 +760,7 @@ fn write_memory(a: Allocator, path: str, mem: GuestMemory) !void {
             off = end
         }
     }
+    _ = try sys(fsync(fd))
 }
 
 // Whether the n bytes of guest memory at off (within it) are all zero.
@@ -777,19 +820,33 @@ const Kvm = struct {
 
     // The MSRs KVM saves and restores for a vCPU (KVM_GET_MSR_INDEX_LIST):
     // their indexes.
+    // Asked first for room for MSR_LIST_MAX; a host with more says how
+    // many (E2BIG, nmsrs set) and is asked again with room for them.
     fn msr_indexes(self: Kvm, a: Allocator) !Buf(u64) {
-        var b = a.alloc(4 + MSR_LIST_MAX * 4, @as(u8, 0))
-        defer a.free(b)
-        put_le(&b[0..], 0, 4, @as(u64, MSR_LIST_MAX))
-        _ = try ioctl_buf(self.fd, KVM_GET_MSR_INDEX_LIST, b)
-        const n = @as(i64, le(b[0..], 0, 4))
-        var out = Buf(u64).empty
-        var i = 0
-        while (i < n and i < MSR_LIST_MAX) {
-            a.push(&out, le(b[0..], 4 + i * 4, 4))
-            i = i + 1
+        var room = MSR_LIST_MAX
+        var tries = 0
+        while (tries < 2) {
+            var b = a.alloc(4 + room * 4, @as(u8, 0))
+            defer a.free(b)
+            put_le(&b[0..], 0, 4, @as(u64, room))
+            if (ioctl(self.fd, KVM_GET_MSR_INDEX_LIST, @as(u64, @intFromPtr(@bufPtr(b)))) >= 0) {
+                const n = @as(i64, le(b[0..], 0, 4))
+                var out = Buf(u64).empty
+                var i = 0
+                while (i < n and i < room) {
+                    a.push(&out, le(b[0..], 4 + i * 4, 4))
+                    i = i + 1
+                }
+                return out
+            }
+            const need = @as(i64, le(b[0..], 0, 4))
+            if (need <= room) {
+                return error.KvmFailed
+            }
+            room = need
+            tries = tries + 1
         }
-        return out
+        return error.KvmFailed
     }
 
     // struct kvm_cpuid2: nent, padding, then nent kvm_cpuid_entry2.
@@ -1153,9 +1210,11 @@ const Vcpu = struct {
     }
 
     // The MSRs among indexes it has, as (index, value) pairs: read one at a
-    // time, as KVM_GET_MSRS stops at the first it does not.
-    fn get_msrs(self: Vcpu, a: Allocator, indexes: Buf(u64)) Buf(u64) {
+    // time, as KVM_GET_MSRS stops at the first it does not. KVM_GET_MSRS
+    // reads 0 of an MSR it does not have; it failing is an error.
+    fn get_msrs(self: Vcpu, a: Allocator, indexes: Buf(u64)) !Buf(u64) {
         var out = Buf(u64).empty
+        errdefer a.free(out)
         // struct kvm_msrs: nmsrs, pad, then a kvm_msr_entry (index, pad,
         // data).
         var b = a.alloc(8 + 16, @as(u8, 0))
@@ -1165,7 +1224,7 @@ const Vcpu = struct {
             put_le(&b[0..], 0, 4, 1)
             put_le(&b[0..], 8, 4, indexes[i])
             put_le(&b[0..], 16, 8, 0)
-            const n = ioctl_buf(self.fd, KVM_GET_MSRS, b) catch 0
+            const n = try ioctl_buf(self.fd, KVM_GET_MSRS, b)
             if (n == 1) {
                 a.push(&out, indexes[i])
                 a.push(&out, le(b[0..], 16, 8))

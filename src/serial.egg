@@ -74,7 +74,8 @@ const Serial = struct {
         state.put_u64(a, &out, @as(u64, self.rx_len))
     }
 
-    // As save wrote it; out of range, the UART as at reset.
+    // As save wrote it; when r.ok is false after, the bytes were not a
+    // UART's, and what came back is to be dropped.
     fn load(b: []u8, inout r: state.Cursor) Serial {
         var u = Serial.init()
         u.ier = r.u8(b)

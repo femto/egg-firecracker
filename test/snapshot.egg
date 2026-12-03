@@ -1,6 +1,8 @@
 // A snapshot's state file without KVM: each device saved, loaded into a
 // fresh one and saved again, the same bytes both times, with state of its
-// own in it (bytes waiting in the UART and the i8042, queues set up); the
+// own in it (bytes waiting in the UART and the i8042, queues set up), and
+// refused onto a device configured otherwise or with indexes no driver
+// could have set; the
 // sections found by tag and index; and a cut-short or foreign file read
 // as one with nothing in it.
 uses io, alloc, fs, thread
@@ -71,6 +73,29 @@ fn main(io: Io, a: Allocator) !void {
     blk2.save(a, &d2)
     same(io, "drive", d1, d2, r.ok and r.pos == @len(d1))
     io.print("  status ", blk2.t.status, ", queue 0: ", blk2.t.qs[0].num, " at ", blk2.t.qs[0].desc, ", next ", blk2.t.qs[0].last_avail, ", line ", blk2.line())
+    // Saved writable, loaded onto a read-only drive: refused, and the
+    // drive keeps offering read-only.
+    r = state.Cursor.init(0, @len(d1))
+    var ro = virtio.Blk.init(disk, 0, true)
+    ro.load(d1[0..], &r)
+    io.print("  onto a read-only drive: read ", r.ok, ", still offers RO ", ro.t.features & 0x20 != 0)
+    // An index past 16 bits, and a ready queue of 6: refused.
+    blk.t.qs[0].last_avail = 0x10000
+    var d3 = Buf(u8).empty
+    defer a.free(d3)
+    blk.save(a, &d3)
+    r = state.Cursor.init(0, @len(d3))
+    var bad = virtio.Blk.init(disk, 0, false)
+    bad.load(d3[0..], &r)
+    io.print("  index 0x10000: read ", r.ok)
+    blk.t.qs[0].last_avail = 7
+    blk.t.qs[0].num = 6
+    var d4 = Buf(u8).empty
+    defer a.free(d4)
+    blk.save(a, &d4)
+    r = state.Cursor.init(0, @len(d4))
+    bad.load(d4[0..], &r)
+    io.print("  ready queue of 6: read ", r.ok)
 
     // A network interface: counters, and offloads to tell the TAP anew.
     var n = vnet.NetDevice.init(-1, vnet.DEFAULT_MAC, 1)

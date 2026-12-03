@@ -126,8 +126,17 @@ const Queue = struct {
         q.desc = r.u64(b)
         q.avail = r.u64(b)
         q.used = r.u64(b)
-        q.last_avail = r.u64(b) & 0xffff
-        q.used_idx = r.u64(b) & 0xffff
+        q.last_avail = r.u64(b)
+        q.used_idx = r.u64(b)
+        // Indexes run modulo 2^16; a ready queue has a size a driver could
+        // have set (its rings' places are checked against guest memory
+        // by the restore, as QUEUE_READY checks them).
+        if (q.last_avail > 0xffff or q.used_idx > 0xffff) {
+            r.ok = false
+        }
+        if (q.ready and (q.num == 0 or q.num > QUEUE_MAX or q.num & (q.num - 1) != 0)) {
+            r.ok = false
+        }
         return q
     }
 
@@ -316,8 +325,9 @@ const Transport = struct {
         state.put_u64(a, &out, self.interrupt_status)
     }
 
-    // As save wrote it. A ready queue is one the guest set up, its rings
-    // in guest memory: the restore checks them (Queue.ok) against it.
+    // As save wrote it; when r.ok is false after, the bytes were not a
+    // transport, and what came back is to be dropped. A ready queue's rings
+    // are the restore's to check against guest memory (Queue.ok).
     fn load(b: []u8, inout r: state.Cursor) Transport {
         var t = Transport.init(0, 0, 0)
         t.device_id = r.u64(b)
@@ -331,7 +341,7 @@ const Transport = struct {
         t.qs[0] = Queue.load(b, &r)
         t.qs[1] = Queue.load(b, &r)
         t.interrupt_status = r.u64(b)
-        if (t.nq > 2) {
+        if (t.nq > QUEUES_MAX) {
             r.ok = false
         }
         return t

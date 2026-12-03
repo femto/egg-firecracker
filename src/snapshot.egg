@@ -52,7 +52,7 @@ fn save(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gues
         state.put_section(a, &out, "MPST", n, mp)
         try section(a, &out, "EVTS", n, try v.get_events(a))
         try section(a, &out, "DBGR", n, try v.get_debugregs(a))
-        const pairs = v.get_msrs(a, msrs)
+        const pairs = try v.get_msrs(a, msrs)
         defer a.free(pairs)
         var m = Buf(u8).empty
         defer a.free(m)
@@ -95,8 +95,34 @@ fn save(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gues
         i = i + 1
     }
 
-    try kvm.write_memory(a, mem_path, mem)
-    try kvm.write_file(a, state_path, out)
+    try publish(a, out, mem, state_path, mem_path)
+}
+
+// The two files written under temporary names (PATH.tmp), each new
+// (kvm.create_file), and on the disk; then renamed into place, so that a
+// snapshot that fails leaves what was at the two paths as it was, and one
+// that succeeds leaves two whole files, readable by this user alone. Two
+// paths for one file are refused: their temporary names collide, or, both
+// there already, they are one file (kvm.same_file).
+fn publish(a: Allocator, out: Buf(u8), mem: kvm.GuestMemory, state_path: str, mem_path: str) !void {
+    const st = a.concat(state_path, ".tmp")
+    const state_tmp = a.leak(st)
+    a.free(st)
+    const mt = a.concat(mem_path, ".tmp")
+    const mem_tmp = a.leak(mt)
+    a.free(mt)
+    // Left by a snapshot that stopped short.
+    kvm.remove_path(a, state_tmp)
+    kvm.remove_path(a, mem_tmp)
+    errdefer kvm.remove_path(a, state_tmp)
+    errdefer kvm.remove_path(a, mem_tmp)
+    try kvm.write_memory(a, mem_tmp, mem)
+    try kvm.write_file(a, state_tmp, out)
+    if (kvm.same_file(a, state_path, mem_path)) {
+        return error.SamePathTwice
+    }
+    try kvm.rename_path(a, mem_tmp, mem_path)
+    try kvm.rename_path(a, state_tmp, state_path)
 }
 
 // A section of what KVM gave, the buffer freed after.

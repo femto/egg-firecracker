@@ -173,8 +173,13 @@ XSAVE, XCRs, local APIC, MP state, pending events, debug registers, MSRs,
 CPUID and TSC frequency; and each device's state, which the devices write
 field by field, as Egg has no reflection. `tools/snapinfo.egg` lists a
 state file. Ubuntu with 1 GiB snapshots in about 0.4 s, 120 MB of the
-memory file written, and the state file is 39 KB. The format is this
-VMM's own, not Firecracker's; loading a snapshot is next.
+memory file written, and the state file is 39 KB. Both files are
+written under temporary names, synced and renamed into place, so a
+snapshot that fails leaves the old ones. The format is this VMM's own, not
+Firecracker's; loading a snapshot is next. Two things are left out: XSAVE
+is the fixed 4 KiB form, without the AMX state of hosts that have it, and
+a packet from the TAP device still waiting for room in the guest's
+receive buffers is lost, as if dropped on the wire.
 
 `SendCtrlAltDel` presses Ctrl, Alt and Del on the keyboard behind the
 i8042 (`src/i8042.egg`, after Firecracker's): systemd takes it as a request

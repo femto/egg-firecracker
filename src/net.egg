@@ -102,15 +102,25 @@ const NetDevice = struct {
     }
 
     // Onto an interface made as the snapshot's was, its state as save
-    // wrote it. The TAP device is told the offloads anew (set_offload).
+    // wrote it. Its features stay the configured ones (a snapshot of an
+    // interface offered others is refused), and its TAP device is told the
+    // offloads the driver took, at once (set_offload).
     fn load(inout self: NetDevice, b: []u8, inout r: state.Cursor) void {
+        const features = self.t.features
         self.t = virtq.Transport.load(b, &r)
+        if (self.t.features != features) {
+            r.ok = false
+        }
+        self.t.features = features
         self.raise = r.boolean(b)
         _ = r.u64(b)
         self.offload = 0
         self.tx_frames = r.u64(b)
         self.rx_frames = r.u64(b)
         self.rx_dropped = r.u64(b)
+        if (r.ok) {
+            self.set_offload()
+        }
     }
 
     fn none() NetDevice {

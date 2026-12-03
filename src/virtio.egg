@@ -57,8 +57,16 @@ const Blk = struct {
     }
 
     // Onto a drive made as the snapshot's was, its state as save wrote it.
+    // Its features stay the configured ones; a snapshot of a drive offered
+    // others (read-only then, writable now, or the reverse) is refused, as
+    // its driver negotiated what this drive no longer offers.
     fn load(inout self: Blk, b: []u8, inout r: state.Cursor) void {
+        const features = self.t.features
         self.t = virtq.Transport.load(b, &r)
+        if (self.t.features != features) {
+            r.ok = false
+        }
+        self.t.features = features
         self.raised = r.boolean(b)
     }
 

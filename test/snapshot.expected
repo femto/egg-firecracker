@@ -4,6 +4,9 @@ i8042: 38 bytes, again the same true, read whole true
   irq on true, waiting 20 17 224 113
 drive: 171 bytes, again the same true, read whole true
   status 15, queue 0: 256 at 65536, next 7, line false
+  onto a read-only drive: read false, still offers RO true
+  index 0x10000: read false
+  ready queue of 6: read false
 network: read whole true, rx frames 12, offloads to tell the TAP again 0
 file: BLK_ 1 at 327, 38 bytes; NET_ 0 -1; UART 0 88
 cut short: BLK_ 1 -1; another file: UART 0 -1
