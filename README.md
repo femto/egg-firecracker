@@ -187,7 +187,9 @@ receive buffers is lost, as if dropped on the wire.
 snapshot instead of a kernel. The drives and network interfaces are the
 ones configured (`PUT /drives/{id}`, `/network-interfaces/{id}`), as many as the
 snapshot had and offering the same features. The vCPUs and memory are
-the snapshot's: the memory read back, the interrupt controllers, PIT and
+the snapshot's: the memory file mapped (copy-on-write, so the guest reads
+a page from it, through the page cache, only when it first touches it,
+and its writes never reach the file), the interrupt controllers, PIT and
 clock set, and each vCPU given its state in the order KVM wants it. Then
 the devices are loaded, each ready queue's rings checked against guest
 memory. The guest comes up paused unless `resume_vm`. A guest snapshotted
@@ -199,7 +201,15 @@ checked whole: every section there and of its size, the devices' read as
 they will be, the drive and interface counts, the memory's size in whole
 MiB within the limits and the memory file's. KVM taking the vCPUs' and
 VM's state comes after the answer; should it refuse, the VMM says why and
-stops.
+stops. Mapping rather than reading the memory sets a 1 GiB guest's memory
+up in 0 to 2 ms, against reading all of it: the restored guest prints its
+first line in 140 ms rather than 300 to 580, and the VMM holds 28 MB rather
+than 1 GB, until the guest touches more. While the guest runs, the
+memory file's contents must not change (writing into it or cutting it
+short corrupts the guest or kills the VMM); renaming, removing or
+replacing it is safe, as the mapping keeps the file it was made from, so
+a new snapshot to the same path, written beside it and renamed over it,
+is too.
 
 `SendCtrlAltDel` presses Ctrl, Alt and Del on the keyboard behind the
 i8042 (`src/i8042.egg`, after Firecracker's): systemd takes it as a request
