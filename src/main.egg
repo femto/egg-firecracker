@@ -285,8 +285,9 @@ fn guest_memory(a: Allocator, vm: kvm.Vm, size: i64, snap: Buf(u8), snap_mem: st
 // The guest from a snapshot (snapshot.egg): its memory mapped, the VM's
 // interrupt controllers, PIT and clock set, and each vCPU made and given
 // its state; no kernel loaded, as all of it is in the memory.
-fn restore_guest(io: Io, a: Allocator, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), snap: Buf(u8), snap_mem: str, vcpus: i64) !void {
-    const t0 = time.monotonic()
+// start: when run began, before the memory was mapped, so that the time it
+// says covers the whole restore.
+fn restore_guest(io: Io, a: Allocator, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), snap: Buf(u8), snap_mem: str, vcpus: i64, start: i64) !void {
     try snapshot.restore_vm(a, vm, snap[0..])
     var id = 0
     while (id < vcpus) {
@@ -301,7 +302,7 @@ fn restore_guest(io: Io, a: Allocator, vm: kvm.Vm, mem: kvm.GuestMemory, inout c
         try snapshot.restore_vcpu(a, cpus[id], snap[0..], @as(u64, id))
         id = id + 1
     }
-    io.eprint("[vmm] restored from a snapshot in ", (time.monotonic() - t0) / 1000000, " ms: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, memory mapped from ", snap_mem)
+    io.eprint("[vmm] restored from a snapshot in ", (time.monotonic() - start) / 1000000, " ms: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, memory mapped from ", snap_mem)
 }
 
 // The drives, then the network interfaces, in their slots.
@@ -473,7 +474,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     if (@len(snap) == 0) {
         try boot_guest(io, a, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vcpus, cmdline)
     } else {
-        try restore_guest(io, a, vm, mem, &cpus, snap, snap_mem, vcpus)
+        try restore_guest(io, a, vm, mem, &cpus, snap, snap_mem, vcpus, start)
     }
 
     // The input thread keeps its own copy of the terminal's settings, to

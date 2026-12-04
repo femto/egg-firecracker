@@ -204,9 +204,12 @@ VM's state comes after the answer; should it refuse, the VMM says why and
 stops. Mapping rather than reading the memory sets a 1 GiB guest's memory
 up in 0 to 2 ms, against reading all of it: the restored guest prints its
 first line in 140 ms rather than 300 to 580, and the VMM holds 28 MB rather
-than 1 GB, until the guest touches more. The memory file must stay as it
-is while the guest runs; a new snapshot to the same path is written
-beside it and renamed over it, which the mapping does not see.
+than 1 GB, until the guest touches more. While the guest runs, the
+memory file's contents must not change (writing into it or cutting it
+short corrupts the guest or kills the VMM); renaming, removing or
+replacing it is safe, as the mapping keeps the file it was made from, so
+a new snapshot to the same path, written beside it and renamed over it,
+is too.
 
 `SendCtrlAltDel` presses Ctrl, Alt and Del on the keyboard behind the
 i8042 (`src/i8042.egg`, after Firecracker's): systemd takes it as a request

@@ -1089,8 +1089,12 @@ const Vm = struct {
     // rather than read: copy-on-write (MAP_PRIVATE), so that a page comes
     // from the file, through the page cache, only when the guest first
     // touches it, the guest's writes go to its own copies, and the file is
-    // never changed. A restore of any size so starts at once; the file must
-    // stay where it is while the guest runs (its pages are read from it).
+    // never changed. However large the guest, its memory is ready at once.
+    // While the guest runs, the file's contents must not change: its pages
+    // are read from it as they are first touched, so writing into it or
+    // cutting it short corrupts the guest or kills the VMM (SIGBUS).
+    // Renaming, removing or replacing it (a new file renamed over it) is
+    // safe: the mapping keeps the file it was made from.
     fn add_memory_from_file(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64, path: str) !GuestMemory {
         const fd = try sys(open(a.cstr(path), O_RDONLY | O_CLOEXEC, 0))
         defer close_fd(fd)
