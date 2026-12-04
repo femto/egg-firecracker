@@ -10,3 +10,4 @@ drive: 171 bytes, again the same true, read whole true
 network: read whole true, rx frames 12, offloads to tell the TAP again 0
 file: BLK_ 1 at 327, 38 bytes; NET_ 0 -1; UART 0 88
 cut short: BLK_ 1 -1; another file: UART 0 -1
+shape of a whole file: 2; without vCPU 1's MSRS: 0; 40 vCPUs: 0

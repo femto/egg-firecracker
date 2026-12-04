@@ -90,6 +90,8 @@ PATCH /vm -> 204
 PATCH /vm Resumed: to carry out 2 (RESUME 2)
 PATCH /vm -> 400 {"fault_message": "state must be Paused or Resumed."}
   (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The microVM is already running."}
+  (0 bytes wait for more)
 PUT /snapshot/create -> 400 {"fault_message": "The microVM must be paused for a snapshot: PATCH /vm first."}
   (0 bytes wait for more)
 PUT /snapshot/create -> 400 {"fault_message": "snapshot_type must be Full: diff snapshots are not supported."}
@@ -105,6 +107,12 @@ PUT /boot-source -> 400 {"fault_message": "The requested operation is not suppor
 GET / -> 200 {"id": "anonymous-instance", "state": "Running", "vmm_version": "0.1.0", "app_name": "egg-firecracker"}
   (0 bytes wait for more)
 PUT /actions -> 400 {"fault_message": "Cannot start the microVM without a kernel: PUT /boot-source first."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "snapshot_path cannot be read."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is required."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "resume_vm must be a boolean."}
   (0 bytes wait for more)
 PUT /boot-source -> 204 
   (0 bytes wait for more)

@@ -133,3 +133,113 @@ fn section(a: Allocator, inout out: Buf(u8), tag: str, index: u64, sink body: Bu
     state.put_section(a, &out, tag, index, body)
     a.free(body)
 }
+
+// A snapshot's state file, read back: the machine it was (MACH), checked
+// whole before anything is made of it, so that PUT /snapshot/load can
+// refuse it there and then.
+const Shape = struct {
+    vcpus: i64
+    mem_size: i64
+    drives: i64
+    nets: i64
+}
+
+// The shape of the state file b, or a shape of 0 vCPUs when it is not one:
+// the magic, MACH, and every section restore wants, each there.
+fn shape(b: []u8) Shape {
+    const none = Shape{ .vcpus = 0, .mem_size = 0, .drives = 0, .nets = 0 }
+    const m = state.find(b, "MACH", 0)
+    if (m.len != 32) {
+        return none
+    }
+    var r = state.Cursor.init(m.at, m.at + m.len)
+    const s = Shape{ .vcpus = @as(i64, r.u64(b)), .mem_size = @as(i64, r.u64(b)), .drives = @as(i64, r.u64(b)), .nets = @as(i64, r.u64(b)) }
+    if (!r.ok or s.vcpus < 1 or s.vcpus > 32 or s.mem_size <= 0 or s.drives < 0 or s.nets < 0 or s.drives + s.nets > 19) {
+        return none
+    }
+    if (state.find(b, "CLCK", 0).len < 0 or state.find(b, "PIC0", 0).len < 0 or state.find(b, "PIC1", 0).len < 0 or state.find(b, "IOAP", 0).len < 0 or state.find(b, "PIT2", 0).len < 0 or state.find(b, "UART", 0).len < 0 or state.find(b, "KBD_", 0).len < 0) {
+        return none
+    }
+    var i: u64 = 0
+    while (i < @as(u64, s.vcpus)) {
+        if (!has_vcpu(b, i)) {
+            return none
+        }
+        i = i + 1
+    }
+    i = 0
+    while (i < @as(u64, s.drives)) {
+        if (state.find(b, "BLK_", i).len < 0) {
+            return none
+        }
+        i = i + 1
+    }
+    i = 0
+    while (i < @as(u64, s.nets)) {
+        if (state.find(b, "NET_", i).len < 0) {
+            return none
+        }
+        i = i + 1
+    }
+    return s
+}
+
+fn has_vcpu(b: []u8, i: u64) bool {
+    return state.find(b, "REGS", i).len >= 0 and state.find(b, "SREG", i).len >= 0 and state.find(b, "XSAV", i).len >= 0 and state.find(b, "XCRS", i).len >= 0 and state.find(b, "LAPC", i).len >= 0 and state.find(b, "MPST", i).len == 8 and state.find(b, "EVTS", i).len >= 0 and state.find(b, "DBGR", i).len >= 0 and state.find(b, "MSRS", i).len >= 0 and state.find(b, "CPID", i).len >= 0 and state.find(b, "TSCK", i).len == 8
+}
+
+// The section tag with index; its absence an error (shape has checked).
+fn need(b: []u8, tag: str, index: u64) !state.Span {
+    const s = state.find(b, tag, index)
+    if (s.len < 0) {
+        return error.BadState
+    }
+    return s
+}
+
+// The VM's interrupt controllers, PIT and clock, as Firecracker restores
+// them: the PIT and the clock first, then the two PICs and the IOAPIC.
+fn restore_vm(a: Allocator, vm: kvm.Vm, b: []u8) !void {
+    var s = try need(b, "PIT2", 0)
+    try vm.set_pit2(b[s.at..s.at + s.len])
+    s = try need(b, "CLCK", 0)
+    try vm.set_clock(a, b[s.at..s.at + s.len])
+    s = try need(b, "PIC0", 0)
+    try vm.set_irqchip(b[s.at..s.at + s.len])
+    s = try need(b, "PIC1", 0)
+    try vm.set_irqchip(b[s.at..s.at + s.len])
+    s = try need(b, "IOAP", 0)
+    try vm.set_irqchip(b[s.at..s.at + s.len])
+}
+
+// vCPU i's state, in the order KVM wants it (as Firecracker sets it):
+// CPUID, the TSC's frequency, MP state, registers, special registers,
+// XSAVE, XCRs, debug registers, the local APIC, MSRs, and the pending
+// events last; then the guest's kvmclock is told it was paused.
+fn restore_vcpu(a: Allocator, v: kvm.Vcpu, b: []u8, i: u64) !void {
+    var s = try need(b, "CPID", i)
+    try v.set_cpuid_bytes(b[s.at..s.at + s.len])
+    s = try need(b, "TSCK", i)
+    var r = state.Cursor.init(s.at, s.at + s.len)
+    try v.set_tsc_khz(r.u64(b))
+    s = try need(b, "MPST", i)
+    r = state.Cursor.init(s.at, s.at + s.len)
+    try v.set_mp_state(a, r.u64(b))
+    s = try need(b, "REGS", i)
+    try v.set_regs_bytes(b[s.at..s.at + s.len])
+    s = try need(b, "SREG", i)
+    try v.set_sregs_bytes(b[s.at..s.at + s.len])
+    s = try need(b, "XSAV", i)
+    try v.set_xsave(b[s.at..s.at + s.len])
+    s = try need(b, "XCRS", i)
+    try v.set_xcrs(b[s.at..s.at + s.len])
+    s = try need(b, "DBGR", i)
+    try v.set_debugregs(b[s.at..s.at + s.len])
+    s = try need(b, "LAPC", i)
+    try v.set_lapic_bytes(b[s.at..s.at + s.len])
+    s = try need(b, "MSRS", i)
+    try v.set_msrs(a, b[s.at..s.at + s.len])
+    s = try need(b, "EVTS", i)
+    try v.set_events(b[s.at..s.at + s.len])
+    v.clock_paused()
+}

@@ -450,6 +450,10 @@ const RxPort = owned struct {
     }
 
     fn deinit(sink self: RxPort, a: Allocator) void {
+        // Frames still waiting, freed: a channel is not closed on them.
+        while (self.frames.recv_timeout(0)) |f| {
+            a.free(f)
+        }
         self.frames.close()
         self.kick.close()
         a.free(self.pending)

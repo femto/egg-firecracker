@@ -161,6 +161,8 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &cfg, "PATCH", "/vm", "{\"state\": \"Resumed\"}")
     io.print("PATCH /vm Resumed: to carry out ", cfg.want, " (RESUME ", api.RESUME, ")")
     one(io, a, &cfg, "PATCH", "/vm", "{\"state\": \"Asleep\"}")
+    // A load: only before the start.
+    one(io, a, &cfg, "PUT", "/snapshot/load", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\"}")
     // A snapshot: of a paused guest only, full, into two files.
     one(io, a, &cfg, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\"}")
     one(io, a, &cfg, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\", \"snapshot_type\": \"Diff\"}")
@@ -174,6 +176,10 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     var bare = api.Config.init()
     defer bare.deinit(a)
     one(io, a, &bare, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    // A load before the start: the files must be there, and be a snapshot.
+    one(io, a, &bare, "PUT", "/snapshot/load", "{\"snapshot_path\": \"/no/such/state\", \"mem_file_path\": \"/no/such/mem\"}")
+    one(io, a, &bare, "PUT", "/snapshot/load", "{\"snapshot_path\": \"/s\"}")
+    one(io, a, &bare, "PUT", "/snapshot/load", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\", \"resume_vm\": 1}")
     one(io, a, &bare, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\", \"boot_args\": \"\"}")
     const empty = bare.cmdline(a)
     defer a.free(empty)

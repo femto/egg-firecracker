@@ -131,7 +131,8 @@ With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
 `/machine-config` and `/actions` with `InstanceStart` or `SendCtrlAltDel`,
-`PATCH /vm`, `PUT /snapshot/create`, and `GET /` and `/machine-config`,
+`PATCH /vm`, `PUT /snapshot/create`, `PUT /snapshot/load`, and `GET /`
+and `/machine-config`,
 answered 204, 200 or 400 with a `fault_message`. Drives and network interfaces, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
 While the guest runs the API still answers, and refuses configuration
@@ -176,10 +177,26 @@ state file. Ubuntu with 1 GiB snapshots in about 0.4 s, 120 MB of the
 memory file written, and the state file is 39 KB. Both files are
 written under temporary names, synced and renamed into place, so a
 snapshot that fails leaves the old ones. The format is this VMM's own, not
-Firecracker's; loading a snapshot is next. Two things are left out: XSAVE
+Firecracker's. Two things are left out: XSAVE
 is the fixed 4 KiB form, without the AMX state of hosts that have it, and
 a packet from the TAP device still waiting for room in the guest's
 receive buffers is lost, as if dropped on the wire.
+
+`PUT /snapshot/load` with `snapshot_path`, `mem_file_path` and
+`resume_vm`, in a new VMM before `InstanceStart`, starts the guest from a
+snapshot instead of a kernel. The drives and network interfaces are the
+ones configured (`PUT /drives`, `/network-interfaces`), as many as the
+snapshot had and offering the same features. The vCPUs and memory are
+the snapshot's: the memory read back, the interrupt controllers, PIT and
+clock set, and each vCPU given its state in the order KVM wants it. Then
+the devices are loaded, each ready queue's rings checked against guest
+memory. The guest comes up paused unless `resume_vm`. A guest snapshotted
+in one VMM, which is then killed, goes on in another from the instruction
+it stopped at: a shell loop printing a count every half second continues
+from the next number, its network answers, and a snapshot of the restored
+guest restores again. The state file is checked whole, with the drive and
+interface counts and the memory file's size, before the load is
+answered.
 
 `SendCtrlAltDel` presses Ctrl, Alt and Del on the keyboard behind the
 i8042 (`src/i8042.egg`, after Firecracker's): systemd takes it as a request
