@@ -120,6 +120,14 @@ const Devices = owned struct {
             }
             i = i + 1
         }
+        // What the restored UART and i8042 say for the input and API
+        // threads, which raise their interrupts only when these are set.
+        if (self.uart.rx_irq_on()) {
+            self.rx_on.store(1)
+        }
+        if (self.kbd.irq_on()) {
+            self.kbd_on.store(1)
+        }
     }
 
     fn deinit(sink self: Devices, a: Allocator) void {
@@ -135,8 +143,9 @@ const Devices = owned struct {
         }
         a.free(self.blks)
         a.free(self.nets)
-        // a.free ends each element: RxPort.deinit closes its channel and
-        // its Atomic, and frees a frame left waiting.
+        // a.free ends each element: RxPort.deinit frees the frames waiting
+        // in its channel and the one left pending, and closes the channel
+        // and its Atomic (see it for why that close cannot panic).
         a.free(self.ports)
         a.free(self.line)
         self.rx.close()
@@ -284,9 +293,14 @@ const Pausing = owned struct {
     acks: Sender(i64)
     resumes: Receiver(i64)
     paused: Atomic
+    // Made paused (a guest restored paused): the first token on resumes
+    // is its start. Fixed when the thread is made, not read from paused,
+    // which a resume may have cleared before the thread looks: its token
+    // would then be left, to end a later pause at once.
+    start_paused: bool
 
-    fn init(sink tids: Sender(i64), sink acks: Sender(i64), sink resumes: Receiver(i64), sink paused: Atomic) Pausing {
-        return Pausing{ .tids = tids, .acks = acks, .resumes = resumes, .paused = paused }
+    fn init(sink tids: Sender(i64), sink acks: Sender(i64), sink resumes: Receiver(i64), sink paused: Atomic, start_paused: bool) Pausing {
+        return Pausing{ .tids = tids, .acks = acks, .resumes = resumes, .paused = paused, .start_paused = start_paused }
     }
 
     fn deinit(sink self: Pausing, a: Allocator) void {
@@ -322,7 +336,7 @@ fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends:
         p.tids.send(-1)
     }
     // A guest restored paused: wait to be resumed before the first run.
-    if (p.paused.load() != 0) {
+    if (p.start_paused) {
         _ = p.resumes.recv() orelse {
             return
         }

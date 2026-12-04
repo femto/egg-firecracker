@@ -742,6 +742,9 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (shape.drives != @len(cfg.drives) or shape.nets != @len(cfg.ifaces)) {
         return fault(a, "The snapshot had another number of drives or network interfaces than are configured.")
     }
+    if (shape.mem_size < MEM_MIB_MIN * MIB or shape.mem_size > MEM_MIB_MAX * MIB) {
+        return fault(a, "The snapshot's memory is outside 128 to 3072 MiB.")
+    }
     if (kvm.file_size(a, a.leak(mem_path)) != shape.mem_size) {
         return fault(a, "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read.")
     }

@@ -185,7 +185,7 @@ receive buffers is lost, as if dropped on the wire.
 `PUT /snapshot/load` with `snapshot_path`, `mem_file_path` and
 `resume_vm`, in a new VMM before `InstanceStart`, starts the guest from a
 snapshot instead of a kernel. The drives and network interfaces are the
-ones configured (`PUT /drives`, `/network-interfaces`), as many as the
+ones configured (`PUT /drives/{id}`, `/network-interfaces/{id}`), as many as the
 snapshot had and offering the same features. The vCPUs and memory are
 the snapshot's: the memory read back, the interrupt controllers, PIT and
 clock set, and each vCPU given its state in the order KVM wants it. Then
@@ -194,9 +194,12 @@ memory. The guest comes up paused unless `resume_vm`. A guest snapshotted
 in one VMM, which is then killed, goes on in another from the instruction
 it stopped at: a shell loop printing a count every half second continues
 from the next number, its network answers, and a snapshot of the restored
-guest restores again. The state file is checked whole, with the drive and
-interface counts and the memory file's size, before the load is
-answered.
+guest restores again. Before the load is answered, the state file is
+checked whole: every section there and of its size, the devices' read as
+they will be, the drive and interface counts, the memory's size in whole
+MiB within the limits and the memory file's. KVM taking the vCPUs' and
+VM's state comes after the answer; should it refuse, the VMM says why and
+stops.
 
 `SendCtrlAltDel` presses Ctrl, Alt and Del on the keyboard behind the
 i8042 (`src/i8042.egg`, after Firecracker's): systemd takes it as a request

@@ -15,6 +15,9 @@ uses alloc, io, fs, thread
 const kvm = @import("kvm.egg")
 const state = @import("state.egg")
 const devices = @import("devices.egg")
+const virtq = @import("virtq.egg")
+const serial = @import("serial.egg")
+const i8042 = @import("i8042.egg")
 
 fn save(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.GuestMemory, d: devices.Devices, state_path: str, mem_path: str) !void {
     var out = Buf(u8).empty
@@ -145,7 +148,10 @@ const Shape = struct {
 }
 
 // The shape of the state file b, or a shape of 0 vCPUs when it is not one:
-// the magic, MACH, and every section restore wants, each there.
+// the magic, MACH, and every section restore wants, each there and each
+// of its size, the devices' read whole as they will be. What it cannot
+// check is KVM taking the vCPUs' and VM's state, which the restore finds
+// out after PUT /snapshot/load has answered.
 fn shape(b: []u8) Shape {
     const none = Shape{ .vcpus = 0, .mem_size = 0, .drives = 0, .nets = 0 }
     const m = state.find(b, "MACH", 0)
@@ -154,10 +160,13 @@ fn shape(b: []u8) Shape {
     }
     var r = state.Cursor.init(m.at, m.at + m.len)
     const s = Shape{ .vcpus = @as(i64, r.u64(b)), .mem_size = @as(i64, r.u64(b)), .drives = @as(i64, r.u64(b)), .nets = @as(i64, r.u64(b)) }
-    if (!r.ok or s.vcpus < 1 or s.vcpus > 32 or s.mem_size <= 0 or s.drives < 0 or s.nets < 0 or s.drives + s.nets > 19) {
+    if (!r.ok or s.vcpus < 1 or s.vcpus > 32 or s.mem_size <= 0 or s.mem_size % MIB != 0 or s.drives < 0 or s.nets < 0 or s.drives + s.nets > virtq.SLOTS) {
         return none
     }
-    if (state.find(b, "CLCK", 0).len < 0 or state.find(b, "PIC0", 0).len < 0 or state.find(b, "PIC1", 0).len < 0 or state.find(b, "IOAP", 0).len < 0 or state.find(b, "PIT2", 0).len < 0 or state.find(b, "UART", 0).len < 0 or state.find(b, "KBD_", 0).len < 0) {
+    if (!sized(b, "CLCK", 0, kvm.CLOCK_SIZE) or !sized(b, "PIC0", 0, kvm.IRQCHIP_SIZE) or !sized(b, "PIC1", 0, kvm.IRQCHIP_SIZE) or !sized(b, "IOAP", 0, kvm.IRQCHIP_SIZE) or !sized(b, "PIT2", 0, kvm.PIT2_SIZE)) {
+        return none
+    }
+    if (!devices_read(b, s)) {
         return none
     }
     var i: u64 = 0
@@ -167,25 +176,76 @@ fn shape(b: []u8) Shape {
         }
         i = i + 1
     }
-    i = 0
-    while (i < @as(u64, s.drives)) {
-        if (state.find(b, "BLK_", i).len < 0) {
-            return none
-        }
-        i = i + 1
-    }
-    i = 0
-    while (i < @as(u64, s.nets)) {
-        if (state.find(b, "NET_", i).len < 0) {
-            return none
-        }
-        i = i + 1
-    }
     return s
 }
 
+const MIB = 1048576
+
+// Whether the section is there and of n bytes.
+fn sized(b: []u8, tag: str, index: u64, n: i64) bool {
+    return state.find(b, tag, index).len == n
+}
+
+// vCPU i's sections, each of the size KVM's struct has; MSRS whole
+// (index, value) pairs; CPID a kvm_cpuid2 whose entries are all there.
 fn has_vcpu(b: []u8, i: u64) bool {
-    return state.find(b, "REGS", i).len >= 0 and state.find(b, "SREG", i).len >= 0 and state.find(b, "XSAV", i).len >= 0 and state.find(b, "XCRS", i).len >= 0 and state.find(b, "LAPC", i).len >= 0 and state.find(b, "MPST", i).len == 8 and state.find(b, "EVTS", i).len >= 0 and state.find(b, "DBGR", i).len >= 0 and state.find(b, "MSRS", i).len >= 0 and state.find(b, "CPID", i).len >= 0 and state.find(b, "TSCK", i).len == 8
+    if (!sized(b, "REGS", i, kvm.REGS_SIZE) or !sized(b, "SREG", i, kvm.SREGS_SIZE) or !sized(b, "XSAV", i, kvm.XSAVE_SIZE) or !sized(b, "XCRS", i, kvm.XCRS_SIZE) or !sized(b, "LAPC", i, kvm.LAPIC_SIZE) or !sized(b, "EVTS", i, kvm.EVENTS_SIZE) or !sized(b, "DBGR", i, kvm.DEBUGREGS_SIZE) or !sized(b, "MPST", i, 8) or !sized(b, "TSCK", i, 8)) {
+        return false
+    }
+    const msrs = state.find(b, "MSRS", i)
+    if (msrs.len < 0 or msrs.len % 16 != 0) {
+        return false
+    }
+    const c = state.find(b, "CPID", i)
+    if (c.len < 8) {
+        return false
+    }
+    var r = state.Cursor.init(c.at, c.at + 4)
+    const nent = @as(i64, r.u64(b) & 0xffffffff)
+    return nent <= (c.len - 8) / kvm.CPUID_ENTRY_SIZE
+}
+
+// The devices' sections, each read as restore will read it, to its end:
+// the UART, the i8042, each drive's (one queue) and each interface's (two).
+fn devices_read(b: []u8, s: Shape) bool {
+    var sec = state.find(b, "UART", 0)
+    var r = state.Cursor.init(sec.at, sec.at + sec.len)
+    _ = serial.Serial.load(b, &r)
+    if (sec.len < 0 or !r.ok or r.pos != sec.at + sec.len) {
+        return false
+    }
+    sec = state.find(b, "KBD_", 0)
+    r = state.Cursor.init(sec.at, sec.at + sec.len)
+    _ = i8042.I8042.load(b, &r)
+    if (sec.len < 0 or !r.ok or r.pos != sec.at + sec.len) {
+        return false
+    }
+    var i: u64 = 0
+    while (i < @as(u64, s.drives + s.nets)) {
+        const drive = i < @as(u64, s.drives)
+        if (drive) {
+            sec = state.find(b, "BLK_", i)
+        } else {
+            sec = state.find(b, "NET_", i - @as(u64, s.drives))
+        }
+        r = state.Cursor.init(sec.at, sec.at + sec.len)
+        const t = virtq.Transport.load(b, &r)
+        // Blk: its line; NetDevice: its edge, then offload and 3 counters.
+        _ = r.boolean(b)
+        var want: u64 = 1
+        if (!drive) {
+            _ = r.u64(b)
+            _ = r.u64(b)
+            _ = r.u64(b)
+            _ = r.u64(b)
+            want = 2
+        }
+        if (sec.len < 0 or !r.ok or r.pos != sec.at + sec.len or t.nq != want) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
 }
 
 // The section tag with index; its absence an error (shape has checked).

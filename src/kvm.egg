@@ -1281,7 +1281,8 @@ const Vcpu = struct {
     // A snapshot's state back into the vCPU (snapshot.restore_vcpu), each
     // the struct its get_ gave.
     fn set_cpuid_bytes(self: Vcpu, b: []u8) !void {
-        if (@len(b) < 8) {
+        // struct kvm_cpuid2: nent entries after the header, all in b.
+        if (@len(b) < 8 or le(b, 0, 4) > @as(u64, (@len(b) - 8) / CPUID_ENTRY_SIZE)) {
             return error.BadState
         }
         _ = try sys(ioctl(self.fd, KVM_SET_CPUID2, @as(u64, @intFromPtr(@strPtr(b)))))

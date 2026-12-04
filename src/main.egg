@@ -483,7 +483,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     while (t < @len(opened.nets)) {
         const frames = threads.channel(Buf(u8), RX_FRAMES)
         const kick = threads.atomic(0)
-        threads.spawn(vnet.rx_loop, frames.sender(), kick.clone(), a, vm, opened.nets[t].tap, opened.nets[t].irq).detach()
+        threads.spawn(vnet.rx_loop, frames.sender(), frames.clone(), kick.clone(), a, vm, opened.nets[t].tap, opened.nets[t].irq).detach()
         a.push(&ports, vnet.RxPort.init(frames, kick))
         t = t + 1
     }
@@ -537,7 +537,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     defer paused.close()
     var i = 0
     while (i < @len(cpus)) {
-        const p = devices.Pausing.init(tids.sender(), acks.sender(), resumes.clone(), paused.clone())
+        const p = devices.Pausing.init(tids.sender(), acks.sender(), resumes.clone(), paused.clone(), stopped == 1)
         threads.spawn(devices.run_vcpu, turns.clone(), turns.sender(), ends.sender(), p, io, a, cpus[i], start).detach()
         i = i + 1
     }
