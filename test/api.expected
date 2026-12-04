@@ -53,7 +53,7 @@ GET /machine-config -> 200 {"vcpu_count": 4, "mem_size_mib": 1024, "smt": false}
   (0 bytes wait for more)
 DELETE /drives/rootfs -> 400 {"fault_message": "Invalid request method and/or path: DELETE /drives/rootfs"}
   (0 bytes wait for more)
-PUT /snapshot/create -> 400 {"fault_message": "Invalid request method and/or path: PUT /snapshot/create"}
+PUT /snapshot/create -> 400 {"fault_message": "snapshot_path is required."}
   (0 bytes wait for more)
 PUT /drives/ -> 400 {"fault_message": "Invalid request method and/or path: PUT /drives/"}
   (0 bytes wait for more)
@@ -89,6 +89,14 @@ PATCH /vm -> 204
   (0 bytes wait for more)
 PATCH /vm Resumed: to carry out 2 (RESUME 2)
 PATCH /vm -> 400 {"fault_message": "state must be Paused or Resumed."}
+  (0 bytes wait for more)
+PUT /snapshot/create -> 400 {"fault_message": "The microVM must be paused for a snapshot: PATCH /vm first."}
+  (0 bytes wait for more)
+PUT /snapshot/create -> 400 {"fault_message": "snapshot_type must be Full: diff snapshots are not supported."}
+  (0 bytes wait for more)
+PUT /snapshot/create -> 400 {"fault_message": "snapshot_path and mem_file_path must be two files."}
+  (0 bytes wait for more)
+PUT /snapshot/create -> 400 {"fault_message": "mem_file_path is required."}
   (0 bytes wait for more)
 PATCH /vm -> 400 {"fault_message": "state must be a string."}
   (0 bytes wait for more)
@@ -163,5 +171,7 @@ Content-Length: 102
 
 {"id": "anonymous-instance", "state": "Paused", "vmm_version": "0.1.0", "app_name": "egg-firecracker"}
 PATCH /vm the main thread could not do: HTTP/1.1 400, still paused true
+  the main thread is asked for a snapshot to /tmp/s.state and /tmp/s.mem
+snapshot: the main thread got 3 (SNAPSHOT 3) before the answer, still paused true
 client gone: started false, and this process is still here
 stalled client: let go, started false

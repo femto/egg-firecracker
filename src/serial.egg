@@ -5,6 +5,9 @@
 // received wait in a FIFO, with the received-data interrupt raised while
 // there are any.
 
+uses alloc
+const state = @import("state.egg")
+
 const BASE = 0x3f8
 const PORTS = 8
 
@@ -54,6 +57,49 @@ const Serial = struct {
 
     fn init() Serial {
         return Serial{ .ier = 0, .lcr = 0x03, .mcr = 0x08, .scr = 0, .dll = 0x0c, .dlh = 0, .thre = false, .raise = false, .rx = @splat(0), .rx_head = 0, .rx_len = 0 }
+    }
+
+    // Its registers and received bytes, for a snapshot (state.egg).
+    fn save(self: Serial, a: Allocator, inout out: Buf(u8)) void {
+        a.push(&out, self.ier)
+        a.push(&out, self.lcr)
+        a.push(&out, self.mcr)
+        a.push(&out, self.scr)
+        a.push(&out, self.dll)
+        a.push(&out, self.dlh)
+        state.put_bool(a, &out, self.thre)
+        state.put_bool(a, &out, self.raise)
+        a.append_str(&out, self.rx[0..])
+        state.put_u64(a, &out, @as(u64, self.rx_head))
+        state.put_u64(a, &out, @as(u64, self.rx_len))
+    }
+
+    // As save wrote it; when r.ok is false after, the bytes were not a
+    // UART's, and what came back is to be dropped.
+    fn load(b: []u8, inout r: state.Cursor) Serial {
+        var u = Serial.init()
+        u.ier = r.u8(b)
+        u.lcr = r.u8(b)
+        u.mcr = r.u8(b)
+        u.scr = r.u8(b)
+        u.dll = r.u8(b)
+        u.dlh = r.u8(b)
+        u.thre = r.boolean(b)
+        u.raise = r.boolean(b)
+        var i = 0
+        while (i < FIFO_SIZE) {
+            u.rx[i] = r.u8(b)
+            i = i + 1
+        }
+        const head = @as(i64, r.u64(b))
+        const len = @as(i64, r.u64(b))
+        if (head >= 0 and head < FIFO_SIZE and len >= 0 and len <= FIFO_SIZE) {
+            u.rx_head = head
+            u.rx_len = len
+        } else {
+            r.ok = false
+        }
+        return u
     }
 
     // Room in the receive FIFO for input. Input waits outside until the

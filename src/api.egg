@@ -10,6 +10,8 @@
 //     PUT /actions                     action_type: InstanceStart,
 //                                      SendCtrlAltDel
 //     PATCH /vm                        state: Paused, Resumed
+//     PUT /snapshot/create             snapshot_path, mem_file_path,
+//                                      snapshot_type: Full (paused)
 //     GET /, GET /machine-config
 //
 // Drives and network interfaces, at most 19 together (virtq.SLOTS), one
@@ -83,13 +85,16 @@ const Config = owned struct {
     started: bool
     // A SendCtrlAltDel to pass on (serve_running).
     ctrl_alt_del: bool
-    // The vCPUs paused; a PATCH /vm to carry out (PAUSE, RESUME), by
-    // serve_conn before it answers.
+    // The vCPUs paused; a PATCH /vm or snapshot to carry out (PAUSE,
+    // RESUME, SNAPSHOT), by serve_conn before it answers, and the
+    // snapshot's files.
     paused: bool
     want: i64
+    snap_state: Buf(u8)
+    snap_mem: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0 }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -100,6 +105,8 @@ const Config = owned struct {
         // TAP names.
         a.free(self.drives)
         a.free(self.ifaces)
+        a.free(self.snap_state)
+        a.free(self.snap_mem)
         @forget(self)
     }
 
@@ -209,17 +216,36 @@ const Config = owned struct {
     }
 }
 
-// What PATCH /vm asks of the main thread, on Control.
+// What PATCH /vm and PUT /snapshot/create ask of the main thread.
 const PAUSE = 1
 const RESUME = 2
+const SNAPSHOT = 3
 
-// The way to the main thread, which pauses and resumes the vCPUs: a
-// command on ctl, answered on replies once done.
+// One of them, with a snapshot's files.
+const Command = owned struct {
+    kind: i64
+    state_path: Buf(u8)
+    mem_path: Buf(u8)
+
+    fn init(a: Allocator, kind: i64, state_path: []u8, mem_path: []u8) Command {
+        return Command{ .kind = kind, .state_path = a.concat(state_path, ""), .mem_path = a.concat(mem_path, "") }
+    }
+
+    fn deinit(sink self: Command, a: Allocator) void {
+        a.free(self.state_path)
+        a.free(self.mem_path)
+        @forget(self)
+    }
+}
+
+// The way to the main thread, which pauses, resumes and snapshots: a
+// command on ctl, answered on replies once done, with nothing, or with
+// why it could not be.
 const Control = owned struct {
-    ctl: Sender(i64)
-    replies: Receiver(i64)
+    ctl: Sender(Command)
+    replies: Receiver(Buf(u8))
 
-    fn init(sink ctl: Sender(i64), sink replies: Receiver(i64)) Control {
+    fn init(sink ctl: Sender(Command), sink replies: Receiver(Buf(u8))) Control {
         return Control{ .ctl = ctl, .replies = replies }
     }
 
@@ -229,11 +255,10 @@ const Control = owned struct {
         @forget(self)
     }
 
-    // Has it done, and waits for it: whether it was.
-    fn apply(self: Control, cmd: i64) bool {
+    // Has it done, and waits for it: why it could not be, or nothing.
+    fn apply(self: Control, a: Allocator, sink cmd: Command) Buf(u8) {
         self.ctl.send(cmd)
-        const r = self.replies.recv() orelse 0
-        return r == cmd
+        return self.replies.recv() orelse a.concat("The VMM is stopping.", "")
     }
 }
 
@@ -407,6 +432,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     }
     if (m == "PATCH" and p == "/vm") {
         return vm_state(a, &cfg, req.body)
+    }
+    if (m == "PUT" and p == "/snapshot/create") {
+        return snapshot_create(a, &cfg, req.body)
     }
     if (m != "PUT") {
         return unknown(a, req)
@@ -634,6 +662,41 @@ fn vm_state(a: Allocator, inout cfg: Config, body: []u8) Reply {
     return done()
 }
 
+// PUT /snapshot/create: the guest's memory and state into two files, as
+// Firecracker takes it, once it is paused; a full snapshot, the only kind.
+// Done by serve_conn, through Control, before it answers.
+fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    const state_path = (json.string(a, body, "snapshot_path") catch {
+        return fault(a, "snapshot_path must be a string.")
+    }) orelse {
+        return fault(a, "snapshot_path is required.")
+    }
+    defer a.free(state_path)
+    const mem_path = (json.string(a, body, "mem_file_path") catch {
+        return fault(a, "mem_file_path must be a string.")
+    }) orelse {
+        return fault(a, "mem_file_path is required.")
+    }
+    defer a.free(mem_path)
+    const kind = (json.string(a, body, "snapshot_type") catch {
+        return fault(a, "snapshot_type must be a string.")
+    }) orelse a.concat("Full", "")
+    defer a.free(kind)
+    if (kind != "Full") {
+        return fault(a, "snapshot_type must be Full: diff snapshots are not supported.")
+    }
+    if (@len(state_path) == 0 or @len(mem_path) == 0 or state_path == mem_path) {
+        return fault(a, "snapshot_path and mem_file_path must be two files.")
+    }
+    if (!cfg.paused) {
+        return fault(a, "The microVM must be paused for a snapshot: PATCH /vm first.")
+    }
+    set(a, &cfg.snap_state, state_path)
+    set(a, &cfg.snap_mem, mem_path)
+    cfg.want = SNAPSHOT
+    return done()
+}
+
 fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
     const kind = (json.string(a, body, "action_type") catch {
         return fault(a, "action_type must be a string.")
@@ -777,11 +840,13 @@ fn serve_conn(a: Allocator, conn: i32, inout cfg: Config, control: Control) bool
             var r = handle(a, &cfg, req)
             defer r.deinit(a)
             if (cfg.want != 0) {
-                if (control.apply(cfg.want)) {
-                    cfg.paused = cfg.want == PAUSE
-                } else {
+                const why = control.apply(a, Command.init(a, cfg.want, cfg.snap_state, cfg.snap_mem))
+                defer a.free(why)
+                if (@len(why) > 0) {
                     r.deinit(a)
-                    r = fault(a, "The microVM could not be paused or resumed.")
+                    r = fault(a, why)
+                } else if (cfg.want != SNAPSHOT) {
+                    cfg.paused = cfg.want == PAUSE
                 }
                 cfg.want = 0
             }

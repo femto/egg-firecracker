@@ -32,6 +32,7 @@ const virtq = @import("virtq.egg")
 const api = @import("api.egg")
 const i8042 = @import("i8042.egg")
 const devices = @import("devices.egg")
+const snapshot = @import("snapshot.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
 const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]\n       firecracker --api-sock PATH"
@@ -122,33 +123,41 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     }
 }
 
-// The main thread while the guest runs (steer): it pauses and resumes the vCPUs
-// as PATCH /vm asks, until one ends the machine; what ended it. To pause,
-// paused is set and each vCPU thread kicked out of KVM_RUN (kvm.kick); the
-// reply waits until every one has said on acks that it has stopped, so
-// the guest is still once PATCH /vm answers. To resume, a token each on
-// wake.
-fn steer(a: Allocator, cmds: Receiver(i64), replies: Sender(i64), ends: Receiver(i64), acks: Receiver(i64), wake: Sender(i64), paused: Atomic, ids: Buf(i64)) i64 {
+// The main thread while the guest runs (steer): it pauses, resumes and
+// snapshots as the API asks (api.Control), until a vCPU ends the machine;
+// what ended it. To pause, paused is set and each vCPU thread kicked out of
+// KVM_RUN (kvm.kick); the reply waits until every one has said on acks that
+// it has stopped, so the guest is still once PATCH /vm answers. To resume,
+// a token each on wake. A snapshot, paused, takes the devices from turns,
+// where no vCPU thread can want them, and gives them back on back.
+fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.GuestMemory, turns: Receiver(devices.Devices), back: Sender(devices.Devices), cmds: Receiver(api.Command), replies: Sender(Buf(u8)), ends: Receiver(i64), acks: Receiver(i64), wake: Sender(i64), paused: Atomic, ids: Buf(i64)) i64 {
     var stopped = false
     while (true) {
-        var cmd: i64 = 0
+        var kind: i64 = 0
+        var state_path = Buf(u8).empty
+        defer a.free(state_path)
+        var mem_path = Buf(u8).empty
+        defer a.free(mem_path)
         select {
             ends => |e| {
                 return e
             }
             cmds => |c| {
-                cmd = c
+                kind = c.kind
+                a.append_str(&state_path, c.state_path)
+                a.append_str(&mem_path, c.mem_path)
+                c.deinit(a)
             }
             closed => {
                 return devices.FAILED
             }
         }
-        var done = cmd
-        if (cmd == api.PAUSE and !stopped and !pausable(ids)) {
+        var why = Buf(u8).empty
+        if (kind == api.PAUSE and !stopped and !pausable(ids)) {
             // A vCPU no kick reaches (KVM_SET_SIGNAL_MASK failed): it would
             // never stop.
-            done = 0
-        } else if (cmd == api.PAUSE and !stopped) {
+            a.append_str(&why, "The microVM cannot be paused: a vCPU cannot be stopped.")
+        } else if (kind == api.PAUSE and !stopped) {
             paused.store(1)
             var i = 0
             while (i < @len(ids)) {
@@ -159,18 +168,20 @@ fn steer(a: Allocator, cmds: Receiver(i64), replies: Sender(i64), ends: Receiver
             while (n < @len(ids)) {
                 select {
                     ends => |e| {
+                        a.free(why)
                         return e
                     }
                     acks => {
                         n = n + 1
                     }
                     closed => {
+                        a.free(why)
                         return devices.FAILED
                     }
                 }
             }
             stopped = true
-        } else if (cmd == api.RESUME and stopped) {
+        } else if (kind == api.RESUME and stopped) {
             paused.store(0)
             var i = 0
             while (i < @len(ids)) {
@@ -178,8 +189,20 @@ fn steer(a: Allocator, cmds: Receiver(i64), replies: Sender(i64), ends: Receiver
                 i = i + 1
             }
             stopped = false
+        } else if (kind == api.SNAPSHOT and !stopped) {
+            a.append_str(&why, "The microVM must be paused for a snapshot.")
+        } else if (kind == api.SNAPSHOT) {
+            const d = turns.recv() orelse {
+                a.free(why)
+                return devices.FAILED
+            }
+            snapshot.save(a, k, vm, cpus, mem, d, a.leak(state_path), a.leak(mem_path)) catch |e| {
+                a.append_str(&why, "The snapshot failed: ")
+                a.append_str(&why, @errorName(e))
+            }
+            back.send(d)
         }
-        replies.send(done)
+        replies.send(why)
     }
     return devices.FAILED
 }
@@ -281,9 +304,9 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     io.eprint("[vmm] API on ", path)
     // PATCH /vm's way to this thread, which pauses and resumes the vCPUs
     // (run): commands, and their replies.
-    const cmds = threads.channel(i64, 1)
+    const cmds = threads.channel(api.Command, 1)
     defer cmds.close()
-    const replies = threads.channel(i64, 1)
+    const replies = threads.channel(Buf(u8), 1)
     defer replies.close()
     const control = api.Control.init(cmds.sender(), replies.clone())
     var cfg = api.Config.init()
@@ -325,9 +348,9 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     defer keys.close()
     const kbd_on = threads.atomic(0)
     defer kbd_on.close()
-    const cmds = threads.channel(i64, 1)
+    const cmds = threads.channel(api.Command, 1)
     defer cmds.close()
-    const replies = threads.channel(i64, 1)
+    const replies = threads.channel(Buf(u8), 1)
     defer replies.close()
     const answer = replies.sender()
     defer answer.close()
@@ -336,12 +359,12 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
 // by the vCPU threads: whether the guest has the keyboard interrupt on.
-// cmds: PATCH /vm's pauses and resumes (api.PAUSE, api.RESUME), each
-// answered on replies once done.
+// cmds: the API's pauses, resumes and snapshots (api.Command), each
+// answered on replies once done (steer).
 // drives: the disk images, the root's first, and whether each is
 // read-only; taps and macs: the network interfaces' TAP devices and MACs.
 // They take the slots in that order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(i64), replies: Sender(i64), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vcpus: i64, mem_size: i64, cmdline: str) !void {
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vcpus: i64, mem_size: i64, cmdline: str) !void {
     const start = time.monotonic()
     const mem = try vm.add_memory(a, 0, 0, mem_size)
 
@@ -430,9 +453,10 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     defer turns.close()
     const ends = threads.channel(i64, vcpus)
     defer ends.close()
+    // Kept open: steer takes the devices for a snapshot and gives them back.
     const give = turns.sender()
+    defer give.close()
     give.send(devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, live, rx, rx_on, keys.clone(), kbd_on.clone()))
-    give.close()
     // Pausing: each vCPU thread tells its thread id on tids, says on acks
     // that it has stopped, and waits for a token on resumes.
     const tids = threads.channel(i64, vcpus)
@@ -459,7 +483,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     }
     const wake = resumes.sender()
     defer wake.close()
-    const end = steer(a, cmds, replies, ends, acks, wake, paused, ids)
+    const end = steer(a, k, vm, cpus, mem, turns, give, cmds, replies, ends, acks, wake, paused, ids)
     if (end == devices.TRIPLE_FAULT) {
         return error.TripleFault
     }

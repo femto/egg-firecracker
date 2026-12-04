@@ -27,6 +27,7 @@
 uses io, fs, alloc, thread
 const kvm = @import("kvm.egg")
 const virtq = @import("virtq.egg")
+const state = @import("state.egg")
 
 const DEVICE_NET: u64 = 1
 const F_CSUM: u64 = 1 << 0
@@ -87,6 +88,39 @@ const NetDevice = struct {
     // The device at slot (virtq.slot_base, virtq.slot_irq).
     fn init(tap: i32, mac: u64, slot: i64) NetDevice {
         return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0 }
+    }
+
+    // Its transport and what it has done, for a snapshot (state.egg):
+    // the TAP device, the MAC and its place come from the configuration.
+    fn save(self: NetDevice, a: Allocator, inout out: Buf(u8)) void {
+        self.t.save(a, &out)
+        state.put_bool(a, &out, self.raise)
+        state.put_u64(a, &out, self.offload)
+        state.put_u64(a, &out, self.tx_frames)
+        state.put_u64(a, &out, self.rx_frames)
+        state.put_u64(a, &out, self.rx_dropped)
+    }
+
+    // Onto an interface made as the snapshot's was, its state as save
+    // wrote it. Its features stay the configured ones (a snapshot of an
+    // interface offered others is refused), and its TAP device is told the
+    // offloads the driver took, at once (set_offload).
+    fn load(inout self: NetDevice, b: []u8, inout r: state.Cursor) void {
+        const features = self.t.features
+        self.t = virtq.Transport.load(b, &r)
+        if (self.t.features != features) {
+            r.ok = false
+        }
+        self.t.features = features
+        self.raise = r.boolean(b)
+        _ = r.u64(b)
+        self.offload = 0
+        self.tx_frames = r.u64(b)
+        self.rx_frames = r.u64(b)
+        self.rx_dropped = r.u64(b)
+        if (r.ok) {
+            self.set_offload()
+        }
     }
 
     fn none() NetDevice {

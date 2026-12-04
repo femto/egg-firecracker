@@ -1,0 +1,50 @@
+// Lists a snapshot's state file (state.egg): each section's tag, index and
+// size, and a few values: the machine's shape, and each vCPU's RIP.
+//
+//     eggc run tools/snapinfo.egg --pkg firecracker=src -- STATE_FILE
+uses io, alloc, args, fs
+const kvm = @import("firecracker/kvm")
+const state = @import("firecracker/state")
+
+fn main(io: Io, a: Allocator, args: Args) !void {
+    if (args.len() != 2) {
+        io.eprint("usage: snapinfo STATE_FILE")
+        return
+    }
+    const b = try kvm.read_file(a, args.get(1))
+    defer a.free(b)
+    if (@len(b) < 8 or b[0..8] != state.MAGIC) {
+        io.eprint("snapinfo: not a state file")
+        return
+    }
+    var r = state.Cursor.init(8, @len(b))
+    var count = 0
+    while (r.pos < @len(b)) {
+        const t = r.skip(4)
+        const i = r.u64(b)
+        const n = @as(i64, r.u64(b))
+        _ = r.skip(n)
+        if (!r.ok) {
+            io.eprint("snapinfo: cut short after ", count, " sections")
+            return
+        }
+        io.print(b[t..t + 4], " ", i, ": ", n, " bytes")
+        count = count + 1
+    }
+    const mach = state.find(b, "MACH", 0)
+    if (mach.len >= 32) {
+        var m = state.Cursor.init(mach.at, mach.at + mach.len)
+        io.print("vCPUs ", m.u64(b), ", memory ", m.u64(b), " bytes, drives ", m.u64(b), ", interfaces ", m.u64(b))
+    }
+    var v: u64 = 0
+    while (true) {
+        const regs = state.find(b, "REGS", v)
+        if (regs.len < 144) {
+            break
+        }
+        // struct kvm_regs: rip is the 17th u64.
+        var c = state.Cursor.init(regs.at + 128, regs.at + 136)
+        io.print("vCPU ", v, " rip ", c.u64(b))
+        v = v + 1
+    }
+}

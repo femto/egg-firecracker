@@ -51,11 +51,18 @@ fn one(io: Io, a: Allocator, inout cfg: api.Config, method: str, path: []u8, bod
 // once it has looked for an answer at the client (a second, at most) and
 // found none: the API must wait for it. Says on early what it got, or -2
 // when the client had an answer too soon.
-fn stand_in(sink cmds: Receiver(i64), sink replies: Sender(i64), sink early: Sender(i64), a: Allocator, client: i32) void {
+fn stand_in(sink cmds: Receiver(api.Command), sink replies: Sender(Buf(u8)), sink early: Sender(i64), io: Io, a: Allocator, client: i32) void {
     defer cmds.close()
     defer replies.close()
     defer early.close()
-    const cmd = cmds.recv() orelse 0
+    var cmd: i64 = 0
+    if (cmds.recv()) |c| {
+        cmd = c.kind
+        if (c.kind == api.SNAPSHOT) {
+            io.print("  the main thread is asked for a snapshot to ", c.state_path, " and ", c.mem_path)
+        }
+        c.deinit(a)
+    }
     kvm.recv_timeout(a, client, 1)
     const peek = a.alloc(16, @as(u8, 0))
     defer a.free(peek)
@@ -64,7 +71,7 @@ fn stand_in(sink cmds: Receiver(i64), sink replies: Sender(i64), sink early: Sen
     } else {
         early.send(cmd)
     }
-    replies.send(cmd)
+    replies.send(Buf(u8).empty)
 }
 
 // The drives as they go to the guest, the root's first, and the network
@@ -154,6 +161,11 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &cfg, "PATCH", "/vm", "{\"state\": \"Resumed\"}")
     io.print("PATCH /vm Resumed: to carry out ", cfg.want, " (RESUME ", api.RESUME, ")")
     one(io, a, &cfg, "PATCH", "/vm", "{\"state\": \"Asleep\"}")
+    // A snapshot: of a paused guest only, full, into two files.
+    one(io, a, &cfg, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\"}")
+    one(io, a, &cfg, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\", \"snapshot_type\": \"Diff\"}")
+    one(io, a, &cfg, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/s\"}")
+    one(io, a, &cfg, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\"}")
     one(io, a, &cfg, "PATCH", "/vm", "{\"state\": 1}")
     one(io, a, &cfg, "PUT", "/boot-source", "{\"kernel_image_path\": \"/other\"}")
     one(io, a, &cfg, "GET", "/", "")
@@ -280,9 +292,9 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     _ = kvm.send_all(a, client, out)
     // The main thread's side of PATCH /vm: commands come on cmds, replies
     // go on replies (stand_in, below, for the PATCH).
-    const cmds = threads.channel(i64, 4)
+    const cmds = threads.channel(api.Command, 4)
     defer cmds.close()
-    const replies = threads.channel(i64, 4)
+    const replies = threads.channel(Buf(u8), 4)
     defer replies.close()
     const control = api.Control.init(cmds.sender(), replies.clone())
     defer control.deinit(a)
@@ -325,7 +337,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     _ = kvm.send_all(a, pauser, patch)
     const early = threads.channel(i64, 1)
     defer early.close()
-    const t = threads.spawn(stand_in, cmds.clone(), replies.sender(), early.sender(), a, pauser)
+    const t = threads.spawn(stand_in, cmds.clone(), replies.sender(), early.sender(), io, a, pauser)
     const c0 = kvm.accept_conn(sock)
     _ = api.serve_conn(a, c0, &served, control)
     kvm.close_file(c0)
@@ -339,12 +351,14 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     request(a, &again, "PATCH", "/vm", "{\"state\": \"Resumed\"}")
     _ = kvm.send_all(a, refuser, again)
     const no = replies.sender()
-    no.send(0)
+    no.send(a.concat("The microVM cannot be paused: a vCPU cannot be stopped.", ""))
     no.close()
     const c3 = kvm.accept_conn(sock)
     _ = api.serve_conn(a, c3, &served, control)
     kvm.close_file(c3)
-    _ = cmds.recv_timeout(0)
+    if (cmds.recv_timeout(0)) |c| {
+        c.deinit(a)
+    }
     var refused = Buf(u8).empty
     defer a.free(refused)
     // Read until the server closes: the answer may come in pieces.
@@ -377,6 +391,22 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
         status = 12
     }
     io.print("PATCH /vm the main thread could not do: ", refused[0..status], ", still paused ", served.paused)
+
+    // Paused, a snapshot: the command, with its files, to the main thread.
+    const snapper = try kvm.connect_unix(a, path)
+    defer kvm.close_file(snapper)
+    var snap = Buf(u8).empty
+    defer a.free(snap)
+    request(a, &snap, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/tmp/s.state\", \"mem_file_path\": \"/tmp/s.mem\"}")
+    _ = kvm.send_all(a, snapper, snap)
+    const early2 = threads.channel(i64, 1)
+    defer early2.close()
+    const t2 = threads.spawn(stand_in, cmds.clone(), replies.sender(), early2.sender(), io, a, snapper)
+    const c4 = kvm.accept_conn(sock)
+    _ = api.serve_conn(a, c4, &served, control)
+    kvm.close_file(c4)
+    t2.join()
+    io.print("snapshot: the main thread got ", early2.recv_timeout(0) orelse -1, " (SNAPSHOT ", api.SNAPSHOT, ") before the answer, still paused ", served.paused)
 
     // A client gone before its reply: the write fails (EPIPE), raising no
     // SIGPIPE, and this process goes on.

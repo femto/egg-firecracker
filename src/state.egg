@@ -1,0 +1,117 @@
+// A snapshot's state file, written and read: little-endian values, and
+// sections, each a 4-byte tag, an index (which vCPU, which drive), a
+// length and that many bytes. The devices put their fields in it one by
+// one (their save methods), as Egg has no reflection to do it for them.
+uses alloc
+
+// The file's first 8 bytes, its format's version in the last.
+const MAGIC = "EGGSNAP1"
+
+fn put_u64(a: Allocator, inout out: Buf(u8), v: u64) void {
+    var x = v
+    var i = 0
+    while (i < 8) {
+        a.push(&out, @as(u8, x & 0xff))
+        x = x >> 8
+        i = i + 1
+    }
+}
+
+fn put_bool(a: Allocator, inout out: Buf(u8), v: bool) void {
+    if (v) {
+        a.push(&out, 1)
+    } else {
+        a.push(&out, 0)
+    }
+}
+
+// A section: tag (4 bytes), index, length, then body.
+fn put_section(a: Allocator, inout out: Buf(u8), tag: str, index: u64, body: []u8) void {
+    a.append_str(&out, tag)
+    put_u64(a, &out, index)
+    put_u64(a, &out, @as(u64, @len(body)))
+    a.append_str(&out, body)
+}
+
+// Reading back: a position in the bytes, and whether every read so far
+// was within them; a read past the end gives 0 and sets ok false, for the
+// caller to check once at the end.
+const Cursor = struct {
+    pos: i64
+    end: i64
+    ok: bool
+
+    fn init(lo: i64, hi: i64) Cursor {
+        return Cursor{ .pos = lo, .end = hi, .ok = true }
+    }
+
+    fn u64(inout self: Cursor, b: []u8) u64 {
+        if (self.pos < 0 or self.pos > self.end - 8 or self.end > @len(b)) {
+            self.ok = false
+            return 0
+        }
+        var v: u64 = 0
+        var i = 7
+        while (i >= 0) {
+            v = (v << 8) | @as(u64, b[self.pos + i])
+            i = i - 1
+        }
+        self.pos = self.pos + 8
+        return v
+    }
+
+    fn u8(inout self: Cursor, b: []u8) u8 {
+        if (self.pos < 0 or self.pos >= self.end or self.end > @len(b)) {
+            self.ok = false
+            return 0
+        }
+        const v = b[self.pos]
+        self.pos = self.pos + 1
+        return v
+    }
+
+    fn boolean(inout self: Cursor, b: []u8) bool {
+        return self.u8(b) != 0
+    }
+
+    // Where the next n bytes start, skipped; -1 when there are not n.
+    fn skip(inout self: Cursor, n: i64) i64 {
+        if (n < 0 or self.pos < 0 or self.pos > self.end - n) {
+            self.ok = false
+            return -1
+        }
+        const at = self.pos
+        self.pos = self.pos + n
+        return at
+    }
+}
+
+// Where a section's body is in a state file: at, len bytes; len -1 when
+// there is none.
+const Span = struct {
+    at: i64
+    len: i64
+}
+
+// The section tag (4 bytes) with index in b, a whole state file (MAGIC
+// first); a span of -1 when it is not there or the file is cut short.
+fn find(b: []u8, tag: str, index: u64) Span {
+    const none = Span{ .at = 0, .len = -1 }
+    if (@len(b) < 8 or b[0..8] != MAGIC) {
+        return none
+    }
+    var r = Cursor.init(8, @len(b))
+    while (r.pos < @len(b)) {
+        const t = r.skip(4)
+        const i = r.u64(b)
+        const n = @as(i64, r.u64(b))
+        const at = r.skip(n)
+        if (!r.ok or t < 0 or at < 0) {
+            return none
+        }
+        if (b[t..t + 4] == tag and i == index) {
+            return Span{ .at = at, .len = n }
+        }
+    }
+    return none
+}

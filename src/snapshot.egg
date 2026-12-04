@@ -1,0 +1,135 @@
+// A snapshot of a paused guest (PUT /snapshot/create): its memory, as a
+// sparse file of its size, and the rest in a state file (state.egg): the
+// VM's interrupt controllers, PIT and clock as KVM keeps them; for each
+// vCPU what KVM keeps for it (registers, special registers, XSAVE, XCRs,
+// local APIC, MP state, pending events, debug registers, MSRs, CPUID, TSC
+// frequency); and the devices' state. Taken by the main thread while every
+// vCPU thread is parked out of KVM_RUN and the devices are in its hands.
+//
+// Sections, in order:
+//     MACH  vCPUs, memory size, drives, network interfaces
+//     CLCK PIC0 PIC1 IOAP PIT2
+//     per vCPU (index i): REGS SREG XSAV XCRS LAPC MPST EVTS DBGR MSRS CPID TSCK
+//     UART KBD_, per drive BLK_, per interface NET_
+uses alloc, io, fs, thread
+const kvm = @import("kvm.egg")
+const state = @import("state.egg")
+const devices = @import("devices.egg")
+
+fn save(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.GuestMemory, d: devices.Devices, state_path: str, mem_path: str) !void {
+    var out = Buf(u8).empty
+    defer a.free(out)
+    a.append_str(&out, state.MAGIC)
+
+    var mach = Buf(u8).empty
+    defer a.free(mach)
+    state.put_u64(a, &mach, @as(u64, @len(cpus)))
+    state.put_u64(a, &mach, @as(u64, mem.size))
+    state.put_u64(a, &mach, @as(u64, @len(d.blks)))
+    state.put_u64(a, &mach, @as(u64, @len(d.nets)))
+    state.put_section(a, &out, "MACH", 0, mach)
+
+    try section(a, &out, "CLCK", 0, try vm.get_clock(a))
+    try section(a, &out, "PIC0", 0, try vm.get_irqchip(a, kvm.CHIP_PIC_MASTER))
+    try section(a, &out, "PIC1", 0, try vm.get_irqchip(a, kvm.CHIP_PIC_SLAVE))
+    try section(a, &out, "IOAP", 0, try vm.get_irqchip(a, kvm.CHIP_IOAPIC))
+    try section(a, &out, "PIT2", 0, try vm.get_pit2(a))
+
+    const msrs = try k.msr_indexes(a)
+    defer a.free(msrs)
+    var i = 0
+    while (i < @len(cpus)) {
+        const v = cpus[i]
+        const n = @as(u64, i)
+        try section(a, &out, "REGS", n, try v.get_regs(a))
+        try section(a, &out, "SREG", n, try v.get_sregs(a))
+        try section(a, &out, "XSAV", n, try v.get_xsave(a))
+        try section(a, &out, "XCRS", n, try v.get_xcrs(a))
+        try section(a, &out, "LAPC", n, try v.get_lapic(a))
+        var mp = Buf(u8).empty
+        defer a.free(mp)
+        state.put_u64(a, &mp, try v.mp_state(a))
+        state.put_section(a, &out, "MPST", n, mp)
+        try section(a, &out, "EVTS", n, try v.get_events(a))
+        try section(a, &out, "DBGR", n, try v.get_debugregs(a))
+        const pairs = try v.get_msrs(a, msrs)
+        defer a.free(pairs)
+        var m = Buf(u8).empty
+        defer a.free(m)
+        var j = 0
+        while (j < @len(pairs)) {
+            state.put_u64(a, &m, pairs[j])
+            j = j + 1
+        }
+        state.put_section(a, &out, "MSRS", n, m)
+        try section(a, &out, "CPID", n, try v.get_cpuid(a))
+        var tsc = Buf(u8).empty
+        defer a.free(tsc)
+        state.put_u64(a, &tsc, try v.tsc_khz())
+        state.put_section(a, &out, "TSCK", n, tsc)
+        i = i + 1
+    }
+
+    var u = Buf(u8).empty
+    defer a.free(u)
+    d.uart.save(a, &u)
+    state.put_section(a, &out, "UART", 0, u)
+    var kb = Buf(u8).empty
+    defer a.free(kb)
+    d.kbd.save(a, &kb)
+    state.put_section(a, &out, "KBD_", 0, kb)
+    i = 0
+    while (i < @len(d.blks)) {
+        var b = Buf(u8).empty
+        defer a.free(b)
+        d.blks[i].save(a, &b)
+        state.put_section(a, &out, "BLK_", @as(u64, i), b)
+        i = i + 1
+    }
+    i = 0
+    while (i < @len(d.nets)) {
+        var b = Buf(u8).empty
+        defer a.free(b)
+        d.nets[i].save(a, &b)
+        state.put_section(a, &out, "NET_", @as(u64, i), b)
+        i = i + 1
+    }
+
+    try publish(a, out, mem, state_path, mem_path)
+}
+
+// The two files written under temporary names (PATH.tmp), each new
+// (kvm.create_file), and on the disk; then renamed into place, so that a
+// snapshot that fails leaves what was at the two paths as it was, and one
+// that succeeds leaves two whole files, readable by this user alone. Two
+// paths for one file are refused: their temporary names collide, or, both
+// there already, they are one file (kvm.same_file); so is a final path that
+// is the other file's temporary.
+fn publish(a: Allocator, out: Buf(u8), mem: kvm.GuestMemory, state_path: str, mem_path: str) !void {
+    const st = a.concat(state_path, ".tmp")
+    const state_tmp = a.leak(st)
+    a.free(st)
+    const mt = a.concat(mem_path, ".tmp")
+    const mem_tmp = a.leak(mt)
+    a.free(mt)
+    // Left by a snapshot that stopped short.
+    kvm.remove_path(a, state_tmp)
+    kvm.remove_path(a, mem_tmp)
+    errdefer kvm.remove_path(a, state_tmp)
+    errdefer kvm.remove_path(a, mem_tmp)
+    try kvm.write_memory(a, mem_tmp, mem)
+    try kvm.write_file(a, state_tmp, out)
+    // A final path that is the other file's temporary (s and s.tmp, by
+    // any spelling) would have the first rename overwrite it.
+    if (kvm.same_file(a, state_path, mem_path) or kvm.same_file(a, mem_path, state_tmp) or kvm.same_file(a, state_path, mem_tmp)) {
+        return error.SamePathTwice
+    }
+    try kvm.rename_path(a, mem_tmp, mem_path)
+    try kvm.rename_path(a, state_tmp, state_path)
+}
+
+// A section of what KVM gave, the buffer freed after.
+fn section(a: Allocator, inout out: Buf(u8), tag: str, index: u64, sink body: Buf(u8)) !void {
+    state.put_section(a, &out, tag, index, body)
+    a.free(body)
+}

@@ -1,0 +1,124 @@
+// A snapshot's state file without KVM: each device saved, loaded into a
+// fresh one and saved again, the same bytes both times, with state of its
+// own in it (bytes waiting in the UART and the i8042, queues set up), and
+// refused onto a device configured otherwise or with indexes no driver
+// could have set; the
+// sections found by tag and index; and a cut-short or foreign file read
+// as one with nothing in it.
+uses io, alloc, fs, thread
+const kvm = @import("firecracker/kvm")
+const state = @import("firecracker/state")
+const serial = @import("firecracker/serial")
+const i8042 = @import("firecracker/i8042")
+const virtio = @import("firecracker/virtio")
+const vnet = @import("firecracker/net")
+
+fn same(io: Io, what: str, x: Buf(u8), y: Buf(u8), ok: bool) void {
+    io.print(what, ": ", @len(x), " bytes, again the same ", x == y, ", read whole ", ok)
+}
+
+fn main(io: Io, a: Allocator) !void {
+    // The UART: IER and LCR written, two bytes received.
+    var u = serial.Serial.init()
+    _ = u.write(0x3f9, 0x05)
+    _ = u.write(0x3fb, 0x03)
+    _ = u.receive('h')
+    _ = u.receive('i')
+    var b1 = Buf(u8).empty
+    defer a.free(b1)
+    u.save(a, &b1)
+    var r = state.Cursor.init(0, @len(b1))
+    var u2 = serial.Serial.load(b1[0..], &r)
+    var b2 = Buf(u8).empty
+    defer a.free(b2)
+    u2.save(a, &b2)
+    same(io, "uart", b1, b2, r.ok and r.pos == @len(b1))
+    io.print("  ier ", u2.read(0x3f9), ", received ", u2.read(0x3f8), " ", u2.read(0x3f8))
+
+    // The i8042: its control register written, Ctrl-Alt-Del waiting.
+    var k = i8042.I8042.init()
+    _ = k.write(0x64, 0x60)
+    _ = k.write(0x60, 0x45)
+    _ = k.ctrl_alt_del()
+    var c1 = Buf(u8).empty
+    defer a.free(c1)
+    k.save(a, &c1)
+    r = state.Cursor.init(0, @len(c1))
+    var k2 = i8042.I8042.load(c1[0..], &r)
+    var c2 = Buf(u8).empty
+    defer a.free(c2)
+    k2.save(a, &c2)
+    same(io, "i8042", c1, c2, r.ok and r.pos == @len(c1))
+    io.print("  irq on ", k2.irq_on(), ", waiting ", k2.read(0x60), " ", k2.read(0x60), " ", k2.read(0x60), " ", k2.read(0x60))
+
+    // A drive: its transport as a driver left it, queue 0 set up.
+    const disk = try kvm.Disk.temp(a, 4096)
+    defer disk.close()
+    var blk = virtio.Blk.init(disk, 0, false)
+    blk.t.status = 15
+    blk.t.driver_features = 0x100000200
+    blk.t.qs[0].num = 256
+    blk.t.qs[0].ready = true
+    blk.t.qs[0].desc = 0x10000
+    blk.t.qs[0].last_avail = 7
+    blk.raised = true
+    var d1 = Buf(u8).empty
+    defer a.free(d1)
+    blk.save(a, &d1)
+    r = state.Cursor.init(0, @len(d1))
+    var blk2 = virtio.Blk.init(disk, 0, false)
+    blk2.load(d1[0..], &r)
+    var d2 = Buf(u8).empty
+    defer a.free(d2)
+    blk2.save(a, &d2)
+    same(io, "drive", d1, d2, r.ok and r.pos == @len(d1))
+    io.print("  status ", blk2.t.status, ", queue 0: ", blk2.t.qs[0].num, " at ", blk2.t.qs[0].desc, ", next ", blk2.t.qs[0].last_avail, ", line ", blk2.line())
+    // Saved writable, loaded onto a read-only drive: refused, and the
+    // drive keeps offering read-only.
+    r = state.Cursor.init(0, @len(d1))
+    var ro = virtio.Blk.init(disk, 0, true)
+    ro.load(d1[0..], &r)
+    io.print("  onto a read-only drive: read ", r.ok, ", still offers RO ", ro.t.features & 0x20 != 0)
+    // An index past 16 bits, and a ready queue of 6: refused.
+    blk.t.qs[0].last_avail = 0x10000
+    var d3 = Buf(u8).empty
+    defer a.free(d3)
+    blk.save(a, &d3)
+    r = state.Cursor.init(0, @len(d3))
+    var bad = virtio.Blk.init(disk, 0, false)
+    bad.load(d3[0..], &r)
+    io.print("  index 0x10000: read ", r.ok)
+    blk.t.qs[0].last_avail = 7
+    blk.t.qs[0].num = 6
+    var d4 = Buf(u8).empty
+    defer a.free(d4)
+    blk.save(a, &d4)
+    r = state.Cursor.init(0, @len(d4))
+    bad.load(d4[0..], &r)
+    io.print("  ready queue of 6: read ", r.ok)
+
+    // A network interface: counters, and offloads to tell the TAP anew.
+    var n = vnet.NetDevice.init(-1, vnet.DEFAULT_MAC, 1)
+    n.t.status = 15
+    n.rx_frames = 12
+    n.offload = 3
+    var e1 = Buf(u8).empty
+    defer a.free(e1)
+    n.save(a, &e1)
+    r = state.Cursor.init(0, @len(e1))
+    var n2 = vnet.NetDevice.init(-1, vnet.DEFAULT_MAC, 1)
+    n2.load(e1[0..], &r)
+    io.print("network: read whole ", r.ok and r.pos == @len(e1), ", rx frames ", n2.rx_frames, ", offloads to tell the TAP again ", n2.offload)
+
+    // The file: sections found by tag and index.
+    var f = Buf(u8).empty
+    defer a.free(f)
+    a.append_str(&f, state.MAGIC)
+    state.put_section(a, &f, "UART", 0, b1)
+    state.put_section(a, &f, "BLK_", 0, d1)
+    state.put_section(a, &f, "BLK_", 1, c1)
+    const s0 = state.find(f[0..], "BLK_", 1)
+    io.print("file: BLK_ 1 at ", s0.at, ", ", s0.len, " bytes; NET_ 0 ", state.find(f[0..], "NET_", 0).len, "; UART 0 ", state.find(f[0..], "UART", 0).len)
+    // Cut short, or not a state file: nothing found.
+    io.print("cut short: BLK_ 1 ", state.find(f[0..@len(f) - 1], "BLK_", 1).len, "; another file: UART 0 ", state.find(b1[0..], "UART", 0).len)
+}

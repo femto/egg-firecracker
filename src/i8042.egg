@@ -9,7 +9,8 @@
 // with the keyboard interrupt on: before that, early in boot, an interrupt
 // can reach a CPU not ready for it (as IRQ 4 once did, as vector 4).
 
-uses thread
+uses thread, alloc
+const state = @import("state.egg")
 
 const DATA = 0x60
 const STATUS = 0x64      // and commands, written
@@ -65,6 +66,45 @@ const I8042 = struct {
 
     fn init() I8042 {
         return I8042{ .status = SB_KBD_ENABLED, .control = CB_POST_OK | CB_KBD_INT, .outp = 0, .cmd = 0, .buf = @splat(0), .head = 0, .len = 0, .ctr_written = false, .raise = false }
+    }
+
+    // Its registers and buffer, for a snapshot (state.egg).
+    fn save(self: I8042, a: Allocator, inout out: Buf(u8)) void {
+        a.push(&out, self.status)
+        a.push(&out, self.control)
+        a.push(&out, self.outp)
+        a.push(&out, self.cmd)
+        a.append_str(&out, self.buf[0..])
+        state.put_u64(a, &out, @as(u64, self.head))
+        state.put_u64(a, &out, @as(u64, self.len))
+        state.put_bool(a, &out, self.ctr_written)
+        state.put_bool(a, &out, self.raise)
+    }
+
+    // As save wrote it; when r.ok is false after, the bytes were not a
+    // controller's, and what came back is to be dropped.
+    fn load(b: []u8, inout r: state.Cursor) I8042 {
+        var k = I8042.init()
+        k.status = r.u8(b)
+        k.control = r.u8(b)
+        k.outp = r.u8(b)
+        k.cmd = r.u8(b)
+        var i = 0
+        while (i < BUF_SIZE) {
+            k.buf[i] = r.u8(b)
+            i = i + 1
+        }
+        const head = @as(i64, r.u64(b))
+        const len = @as(i64, r.u64(b))
+        if (head >= 0 and head < BUF_SIZE and len >= 0 and len <= BUF_SIZE) {
+            k.head = head
+            k.len = len
+        } else {
+            r.ok = false
+        }
+        k.ctr_written = r.boolean(b)
+        k.raise = r.boolean(b)
+        return k
     }
 
     fn owns(port: i64) bool {
