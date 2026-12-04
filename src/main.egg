@@ -272,11 +272,21 @@ fn boot_guest(io: Io, a: Allocator, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory
 
 }
 
-// The guest from a snapshot (snapshot.egg): its memory read back, the VM's
+// The guest's memory: from a snapshot, its memory file mapped (see
+// kvm.Vm.add_memory_from_file); for a boot, anonymous memory the kernel is
+// loaded into.
+fn guest_memory(a: Allocator, vm: kvm.Vm, size: i64, snap: Buf(u8), snap_mem: str) !kvm.GuestMemory {
+    if (@len(snap) > 0) {
+        return vm.add_memory_from_file(a, 0, 0, size, snap_mem)
+    }
+    return vm.add_memory(a, 0, 0, size)
+}
+
+// The guest from a snapshot (snapshot.egg): its memory mapped, the VM's
 // interrupt controllers, PIT and clock set, and each vCPU made and given
 // its state; no kernel loaded, as all of it is in the memory.
 fn restore_guest(io: Io, a: Allocator, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), snap: Buf(u8), snap_mem: str, vcpus: i64) !void {
-    try kvm.read_memory(a, snap_mem, mem)
+    const t0 = time.monotonic()
     try snapshot.restore_vm(a, vm, snap[0..])
     var id = 0
     while (id < vcpus) {
@@ -291,7 +301,7 @@ fn restore_guest(io: Io, a: Allocator, vm: kvm.Vm, mem: kvm.GuestMemory, inout c
         try snapshot.restore_vcpu(a, cpus[id], snap[0..], @as(u64, id))
         id = id + 1
     }
-    io.eprint("[vmm] restored from a snapshot: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, memory from ", snap_mem)
+    io.eprint("[vmm] restored from a snapshot in ", (time.monotonic() - t0) / 1000000, " ms: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, memory mapped from ", snap_mem)
 }
 
 // The drives, then the network interfaces, in their slots.
@@ -456,7 +466,7 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // They take the slots in that order (virtq.slot_base).
 fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
     const start = time.monotonic()
-    const mem = try vm.add_memory(a, 0, 0, mem_size)
+    const mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
 
     var cpus = Buf(kvm.Vcpu).empty
     defer a.free(cpus)

@@ -747,27 +747,6 @@ fn file_size(a: Allocator, path: str) i64 {
     return lseek(fd, 0, SEEK_END_)
 }
 
-// A snapshot's memory file into guest memory: of its size, all of it.
-fn read_memory(a: Allocator, path: str, mem: GuestMemory) !void {
-    const fd = try sys(open(a.cstr(path), O_RDONLY | O_CLOEXEC, 0))
-    defer close_fd(fd)
-    if (lseek(fd, 0, SEEK_END_) != mem.size) {
-        return error.MemorySizeDiffers
-    }
-    var done = 0
-    while (done < mem.size) {
-        var n = mem.size - done
-        if (n > 1073741824) {
-            n = 1073741824
-        }
-        const got = pread(fd, @ptrAdd(mem.base, done), @as(usize, n), done)
-        if (got <= 0) {
-            return error.ReadFailed
-        }
-        done = done + got
-    }
-}
-
 // The bytes of b into a new file at path (create_file), on the disk
 // before it returns.
 fn write_file(a: Allocator, path: str, b: Buf(u8)) !void {
@@ -1103,6 +1082,27 @@ const Vm = struct {
     // Anonymous memory of size bytes, seen by the guest at gpa.
     fn add_memory(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64) !GuestMemory {
         const p = try map(size, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1)
+        return self.register(a, slot, gpa, size, p)
+    }
+
+    // Guest memory that is a snapshot's memory file (snapshot.egg), mapped
+    // rather than read: copy-on-write (MAP_PRIVATE), so that a page comes
+    // from the file, through the page cache, only when the guest first
+    // touches it, the guest's writes go to its own copies, and the file is
+    // never changed. A restore of any size so starts at once; the file must
+    // stay where it is while the guest runs (its pages are read from it).
+    fn add_memory_from_file(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64, path: str) !GuestMemory {
+        const fd = try sys(open(a.cstr(path), O_RDONLY | O_CLOEXEC, 0))
+        defer close_fd(fd)
+        if (lseek(fd, 0, SEEK_END_) != size) {
+            return error.MemorySizeDiffers
+        }
+        const p = try map(size, PROT_RW, MAP_PRIVATE | MAP_NORESERVE, fd)
+        return self.register(a, slot, gpa, size, p)
+    }
+
+    // size bytes at p, made the guest's memory at gpa.
+    fn register(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64, p: *u8) !GuestMemory {
         // struct kvm_userspace_memory_region: slot, flags, gpa, size, host address
         var region = a.alloc(32, @as(u8, 0))
         defer a.free(region)
