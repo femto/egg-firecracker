@@ -103,7 +103,8 @@ fn save(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gues
 // snapshot that fails leaves what was at the two paths as it was, and one
 // that succeeds leaves two whole files, readable by this user alone. Two
 // paths for one file are refused: their temporary names collide, or, both
-// there already, they are one file (kvm.same_file).
+// there already, they are one file (kvm.same_file); so is a final path that
+// is the other file's temporary.
 fn publish(a: Allocator, out: Buf(u8), mem: kvm.GuestMemory, state_path: str, mem_path: str) !void {
     const st = a.concat(state_path, ".tmp")
     const state_tmp = a.leak(st)
@@ -118,7 +119,9 @@ fn publish(a: Allocator, out: Buf(u8), mem: kvm.GuestMemory, state_path: str, me
     errdefer kvm.remove_path(a, mem_tmp)
     try kvm.write_memory(a, mem_tmp, mem)
     try kvm.write_file(a, state_tmp, out)
-    if (kvm.same_file(a, state_path, mem_path)) {
+    // A final path that is the other file's temporary (s and s.tmp, by
+    // any spelling) would have the first rename overwrite it.
+    if (kvm.same_file(a, state_path, mem_path) or kvm.same_file(a, mem_path, state_tmp) or kvm.same_file(a, state_path, mem_tmp)) {
         return error.SamePathTwice
     }
     try kvm.rename_path(a, mem_tmp, mem_path)
