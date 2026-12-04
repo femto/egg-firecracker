@@ -8,5 +8,7 @@ drive: 171 bytes, again the same true, read whole true
   index 0x10000: read false
   ready queue of 6: read false
 network: read whole true, rx frames 12, offloads to tell the TAP again 0
+  one queue: read false, still two 2
 file: BLK_ 1 at 327, 38 bytes; NET_ 0 -1; UART 0 88
 cut short: BLK_ 1 -1; another file: UART 0 -1
+shape of a whole file: 2; without vCPU 1's REGS: 0; vCPU 1's MSRS not whole pairs: 0; 40 vCPUs: 0

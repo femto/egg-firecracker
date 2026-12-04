@@ -175,6 +175,18 @@ const KVM_GET_TSC_KHZ: u64 = 0xAEA3
 const KVM_GET_IRQCHIP: u64 = 0xC208AE62
 const KVM_GET_PIT2: u64 = 0x8070AE9F
 const KVM_GET_CLOCK: u64 = 0x8030AE7C
+// And to restore it.
+const KVM_SET_XSAVE: u64 = 0x5000AEA5
+const KVM_SET_XCRS: u64 = 0x4188AEA7
+const KVM_SET_MP_STATE: u64 = 0x4004AE99
+const KVM_SET_VCPU_EVENTS: u64 = 0x4040AEA0
+const KVM_SET_DEBUGREGS: u64 = 0x4080AEA2
+const KVM_SET_MSRS: u64 = 0x4008AE89
+const KVM_SET_TSC_KHZ: u64 = 0xAEA2
+const KVM_SET_IRQCHIP: u64 = 0x8208AE63
+const KVM_SET_PIT2: u64 = 0x4070AEA0
+const KVM_SET_CLOCK: u64 = 0x4030AE7B
+const KVM_KVMCLOCK_CTRL: u64 = 0xAEAD
 const XSAVE_SIZE = 4096     // struct kvm_xsave (no AMX state)
 const XCRS_SIZE = 392
 const EVENTS_SIZE = 64
@@ -331,6 +343,15 @@ fn get_struct(a: Allocator, fd: i32, req: u64, size: i64) !Buf(u8) {
     errdefer a.free(b)
     _ = try ioctl_buf(fd, req, b)
     return b
+}
+
+// The size bytes of b, a struct an ioctl writes into KVM; b of another
+// size is not one.
+fn set_struct(fd: i32, req: u64, b: []u8, size: i64) !void {
+    if (@len(b) != size) {
+        return error.BadState
+    }
+    _ = try sys(ioctl(fd, req, @as(u64, @intFromPtr(@strPtr(b)))))
 }
 
 fn close_fd(fd: i32) void {
@@ -716,6 +737,37 @@ fn same_file(a: Allocator, p: str, q: str) bool {
     return le(x[0..], 0, 8) == le(y[0..], 0, 8) and le(x[0..], 8, 8) == le(y[0..], 8, 8)
 }
 
+// The size of the file at path, or -1 when it cannot be opened.
+fn file_size(a: Allocator, path: str) i64 {
+    const fd = open(a.cstr(path), O_RDONLY | O_CLOEXEC, 0)
+    if (fd < 0) {
+        return -1
+    }
+    defer close_fd(fd)
+    return lseek(fd, 0, SEEK_END_)
+}
+
+// A snapshot's memory file into guest memory: of its size, all of it.
+fn read_memory(a: Allocator, path: str, mem: GuestMemory) !void {
+    const fd = try sys(open(a.cstr(path), O_RDONLY | O_CLOEXEC, 0))
+    defer close_fd(fd)
+    if (lseek(fd, 0, SEEK_END_) != mem.size) {
+        return error.MemorySizeDiffers
+    }
+    var done = 0
+    while (done < mem.size) {
+        var n = mem.size - done
+        if (n > 1073741824) {
+            n = 1073741824
+        }
+        const got = pread(fd, @ptrAdd(mem.base, done), @as(usize, n), done)
+        if (got <= 0) {
+            return error.ReadFailed
+        }
+        done = done + got
+    }
+}
+
 // The bytes of b into a new file at path (create_file), on the disk
 // before it returns.
 fn write_file(a: Allocator, path: str, b: Buf(u8)) !void {
@@ -1002,6 +1054,27 @@ const Vm = struct {
         return b
     }
 
+    // A snapshot's state back into KVM: each the struct its get_ gave.
+    fn set_irqchip(self: Vm, b: []u8) !void {
+        try set_struct(self.fd, KVM_SET_IRQCHIP, b, IRQCHIP_SIZE)
+    }
+
+    fn set_pit2(self: Vm, b: []u8) !void {
+        try set_struct(self.fd, KVM_SET_PIT2, b, PIT2_SIZE)
+    }
+
+    // kvmclock's time, its flags cleared: KVM takes none of those
+    // KVM_GET_CLOCK reports.
+    fn set_clock(self: Vm, a: Allocator, b: []u8) !void {
+        if (@len(b) != CLOCK_SIZE) {
+            return error.BadState
+        }
+        var c = a.concat(b, "")
+        defer a.free(c)
+        put_le(&c[0..], 8, 4, 0)
+        _ = try ioctl_buf(self.fd, KVM_SET_CLOCK, c)
+    }
+
     fn get_pit2(self: Vm, a: Allocator) !Buf(u8) {
         return get_struct(a, self.fd, KVM_GET_PIT2, PIT2_SIZE)
     }
@@ -1203,6 +1276,89 @@ const Vcpu = struct {
         put_le(&b[0..], 0, 4, @as(u64, CPUID_MAX_ENTRIES))
         _ = try ioctl_buf(self.fd, KVM_GET_CPUID2, b)
         return b
+    }
+
+    // A snapshot's state back into the vCPU (snapshot.restore_vcpu), each
+    // the struct its get_ gave.
+    fn set_cpuid_bytes(self: Vcpu, b: []u8) !void {
+        // struct kvm_cpuid2: nent entries after the header, all in b.
+        if (@len(b) < 8 or le(b, 0, 4) > @as(u64, (@len(b) - 8) / CPUID_ENTRY_SIZE)) {
+            return error.BadState
+        }
+        _ = try sys(ioctl(self.fd, KVM_SET_CPUID2, @as(u64, @intFromPtr(@strPtr(b)))))
+    }
+
+    fn set_regs_bytes(self: Vcpu, b: []u8) !void {
+        try set_struct(self.fd, KVM_SET_REGS, b, REGS_SIZE)
+    }
+
+    fn set_sregs_bytes(self: Vcpu, b: []u8) !void {
+        try set_struct(self.fd, KVM_SET_SREGS, b, SREGS_SIZE)
+    }
+
+    fn set_xsave(self: Vcpu, b: []u8) !void {
+        try set_struct(self.fd, KVM_SET_XSAVE, b, XSAVE_SIZE)
+    }
+
+    fn set_xcrs(self: Vcpu, b: []u8) !void {
+        try set_struct(self.fd, KVM_SET_XCRS, b, XCRS_SIZE)
+    }
+
+    fn set_lapic_bytes(self: Vcpu, b: []u8) !void {
+        try set_struct(self.fd, KVM_SET_LAPIC, b, LAPIC_SIZE)
+    }
+
+    fn set_events(self: Vcpu, b: []u8) !void {
+        try set_struct(self.fd, KVM_SET_VCPU_EVENTS, b, EVENTS_SIZE)
+    }
+
+    fn set_debugregs(self: Vcpu, b: []u8) !void {
+        try set_struct(self.fd, KVM_SET_DEBUGREGS, b, DEBUGREGS_SIZE)
+    }
+
+    fn set_mp_state(self: Vcpu, a: Allocator, state: u64) !void {
+        var b = a.alloc(4, @as(u8, 0))
+        defer a.free(b)
+        put_le(&b[0..], 0, 4, state)
+        _ = try ioctl_buf(self.fd, KVM_SET_MP_STATE, b)
+    }
+
+    // The TSC's frequency, where the host can scale it; the same as the
+    // host's is set as it is.
+    fn set_tsc_khz(self: Vcpu, khz: u64) !void {
+        if (khz == try self.tsc_khz()) {
+            return
+        }
+        _ = try sys(ioctl(self.fd, KVM_SET_TSC_KHZ, khz))
+    }
+
+    // MSRs as (index, value) pairs (get_msrs), all at once: KVM sets them
+    // in order and stops at the first it refuses, which is an error here.
+    fn set_msrs(self: Vcpu, a: Allocator, pairs: []u8) !void {
+        if (@len(pairs) % 16 != 0) {
+            return error.BadState
+        }
+        const n = @len(pairs) / 16
+        // struct kvm_msrs: nmsrs, pad, then entries (index, pad, data).
+        var b = a.alloc(8 + n * 16, @as(u8, 0))
+        defer a.free(b)
+        put_le(&b[0..], 0, 4, @as(u64, n))
+        var i = 0
+        while (i < n) {
+            put_le(&b[0..], 8 + i * 16, 4, le(pairs, i * 16, 8))
+            put_le(&b[0..], 8 + i * 16 + 8, 8, le(pairs, i * 16 + 8, 8))
+            i = i + 1
+        }
+        const set = try ioctl_buf(self.fd, KVM_SET_MSRS, b)
+        if (@as(i64, set) != n) {
+            return error.MsrRefused
+        }
+    }
+
+    // Tells the guest's kvmclock it was paused, so that it does not take
+    // the time it was stopped for a soft lockup.
+    fn clock_paused(self: Vcpu) void {
+        _ = ioctl(self.fd, KVM_KVMCLOCK_CTRL, 0)
     }
 
     fn tsc_khz(self: Vcpu) !u64 {

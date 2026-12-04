@@ -12,6 +12,8 @@
 //     PATCH /vm                        state: Paused, Resumed
 //     PUT /snapshot/create             snapshot_path, mem_file_path,
 //                                      snapshot_type: Full (paused)
+//     PUT /snapshot/load               snapshot_path, mem_file_path,
+//                                      resume_vm (before the start)
 //     GET /, GET /machine-config
 //
 // Drives and network interfaces, at most 19 together (virtq.SLOTS), one
@@ -23,6 +25,8 @@ const json = @import("json.egg")
 const boot = @import("boot.egg")
 const vnet = @import("net.egg")
 const virtq = @import("virtq.egg")
+const snapshot = @import("snapshot.egg")
+const virtio = @import("virtio.egg")
 
 // A request, head and body, is no longer than this.
 const MAX_REQUEST = 65536
@@ -92,9 +96,11 @@ const Config = owned struct {
     want: i64
     snap_state: Buf(u8)
     snap_mem: Buf(u8)
+    // Started from a snapshot (PUT /snapshot/load): its files.
+    restoring: bool
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -436,6 +442,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     if (m == "PUT" and p == "/snapshot/create") {
         return snapshot_create(a, &cfg, req.body)
     }
+    if (m == "PUT" and p == "/snapshot/load") {
+        return snapshot_load(a, &cfg, req.body)
+    }
     if (m != "PUT") {
         return unknown(a, req)
     }
@@ -694,6 +703,79 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
     set(a, &cfg.snap_state, state_path)
     set(a, &cfg.snap_mem, mem_path)
     cfg.want = SNAPSHOT
+    return done()
+}
+
+// PUT /snapshot/load: the guest started from a snapshot rather than a
+// kernel, before InstanceStart. Its drives and interfaces are the ones
+// configured (PUT /drives, /network-interfaces), as many as the snapshot
+// had; its vCPUs and memory are the snapshot's. Checked here, the state
+// file whole and the memory file's size, so that a bad one is refused
+// before the guest is made; paused unless resume_vm.
+fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    if (cfg.started) {
+        return fault(a, "The microVM is already running.")
+    }
+    const state_path = (json.string(a, body, "snapshot_path") catch {
+        return fault(a, "snapshot_path must be a string.")
+    }) orelse {
+        return fault(a, "snapshot_path is required.")
+    }
+    defer a.free(state_path)
+    const mem_path = (json.string(a, body, "mem_file_path") catch {
+        return fault(a, "mem_file_path must be a string.")
+    }) orelse {
+        return fault(a, "mem_file_path is required.")
+    }
+    defer a.free(mem_path)
+    const resume = (json.boolean(body, "resume_vm") catch {
+        return fault(a, "resume_vm must be a boolean.")
+    }) orelse false
+    const sp = a.leak(state_path)
+    const bytes = kvm.read_file(a, sp) catch {
+        return fault(a, "snapshot_path cannot be read.")
+    }
+    defer a.free(bytes)
+    const shape = snapshot.shape(bytes[0..])
+    if (shape.vcpus == 0) {
+        return fault(a, "snapshot_path is not a whole snapshot state file.")
+    }
+    if (shape.drives != @len(cfg.drives) or shape.nets != @len(cfg.ifaces)) {
+        return fault(a, "The snapshot had another number of drives or network interfaces than are configured.")
+    }
+    // Each device offering what the configured one does: a drive read-only
+    // then and writable now, or the reverse, would have its driver expect
+    // what this one does not offer.
+    const order = cfg.drive_order(a)
+    defer a.free(order)
+    var i = 0
+    while (i < @len(order)) {
+        const like = virtio.Blk.init(kvm.Disk{ .fd = -1, .size = 0 }, 0, cfg.drives[order[i]].read_only)
+        if (snapshot.features(bytes[0..], "BLK_", @as(u64, i)) != @as(i64, like.t.features)) {
+            return fault(a, "A drive is read-only in the snapshot and not as configured, or the reverse.")
+        }
+        i = i + 1
+    }
+    i = 0
+    while (i < @len(cfg.ifaces)) {
+        if (snapshot.features(bytes[0..], "NET_", @as(u64, i)) != @as(i64, vnet.NetDevice.none().t.features)) {
+            return fault(a, "A network interface in the snapshot offered other features than this VMM's.")
+        }
+        i = i + 1
+    }
+    if (shape.mem_size < MEM_MIB_MIN * MIB or shape.mem_size > MEM_MIB_MAX * MIB) {
+        return fault(a, "The snapshot's memory is outside 128 to 3072 MiB.")
+    }
+    if (kvm.file_size(a, a.leak(mem_path)) != shape.mem_size) {
+        return fault(a, "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read.")
+    }
+    set(a, &cfg.snap_state, state_path)
+    set(a, &cfg.snap_mem, mem_path)
+    cfg.vcpus = shape.vcpus
+    cfg.mem_mib = shape.mem_size / MIB
+    cfg.restoring = true
+    cfg.paused = !resume
+    cfg.started = true
     return done()
 }
 

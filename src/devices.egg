@@ -15,6 +15,8 @@ const input = @import("input.egg")
 const virtio = @import("virtio.egg")
 const vnet = @import("net.egg")
 const i8042 = @import("i8042.egg")
+const virtq = @import("virtq.egg")
+const state = @import("state.egg")
 
 const CMOS_DATA = 0x71
 
@@ -73,6 +75,61 @@ const Devices = owned struct {
         return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
     }
 
+    // A snapshot's device state (state.egg) onto these devices, made as the
+    // snapshot's were: the UART, the i8042, each drive and interface. A
+    // section that does not read whole, a queue whose rings are not in
+    // guest memory, or another number of devices, refuses it. A drive whose
+    // line was up has it raised again, as KVM's line levels are not in the
+    // interrupt controllers' state.
+    fn restore(inout self: Devices, a: Allocator, b: []u8) !void {
+        var s = state.find(b, "UART", 0)
+        var r = state.Cursor.init(s.at, s.at + s.len)
+        self.uart = serial.Serial.load(b, &r)
+        if (s.len < 0 or !r.ok or r.pos != s.at + s.len) {
+            return error.BadState
+        }
+        s = state.find(b, "KBD_", 0)
+        r = state.Cursor.init(s.at, s.at + s.len)
+        self.kbd = i8042.I8042.load(b, &r)
+        if (s.len < 0 or !r.ok or r.pos != s.at + s.len) {
+            return error.BadState
+        }
+        if (state.find(b, "BLK_", @as(u64, @len(self.blks))).len >= 0 or state.find(b, "NET_", @as(u64, @len(self.nets))).len >= 0) {
+            return error.DevicesDiffer
+        }
+        var i = 0
+        while (i < @len(self.blks)) {
+            s = state.find(b, "BLK_", @as(u64, i))
+            r = state.Cursor.init(s.at, s.at + s.len)
+            self.blks[i].load(b, &r)
+            if (s.len < 0 or !r.ok or r.pos != s.at + s.len or !rings_ok(self.blks[i].t, self.mem)) {
+                return error.BadState
+            }
+            if (self.blks[i].raised) {
+                try self.vm.irq_line(a, self.blks[i].irq, 1)
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(self.nets)) {
+            s = state.find(b, "NET_", @as(u64, i))
+            r = state.Cursor.init(s.at, s.at + s.len)
+            self.nets[i].load(b, &r)
+            if (s.len < 0 or !r.ok or r.pos != s.at + s.len or !rings_ok(self.nets[i].t, self.mem)) {
+                return error.BadState
+            }
+            i = i + 1
+        }
+        // What the restored UART and i8042 say for the input and API
+        // threads, which raise their interrupts only when these are set.
+        if (self.uart.rx_irq_on()) {
+            self.rx_on.store(1)
+        }
+        if (self.kbd.irq_on()) {
+            self.kbd_on.store(1)
+        }
+    }
+
     fn deinit(sink self: Devices, a: Allocator) void {
         var i = 0
         while (i < @len(self.blks)) {
@@ -86,8 +143,9 @@ const Devices = owned struct {
         }
         a.free(self.blks)
         a.free(self.nets)
-        // a.free ends each element: RxPort.deinit closes its channel and
-        // its Atomic, and frees a frame left waiting.
+        // a.free ends each element: RxPort.deinit frees the frames waiting
+        // in its channel and the one left pending, and closes the channel
+        // and its Atomic (see it for why that close cannot panic).
         a.free(self.ports)
         a.free(self.line)
         self.rx.close()
@@ -235,9 +293,14 @@ const Pausing = owned struct {
     acks: Sender(i64)
     resumes: Receiver(i64)
     paused: Atomic
+    // Made paused (a guest restored paused): the first token on resumes
+    // is its start. Fixed when the thread is made, not read from paused,
+    // which a resume may have cleared before the thread looks: its token
+    // would then be left, to end a later pause at once.
+    start_paused: bool
 
-    fn init(sink tids: Sender(i64), sink acks: Sender(i64), sink resumes: Receiver(i64), sink paused: Atomic) Pausing {
-        return Pausing{ .tids = tids, .acks = acks, .resumes = resumes, .paused = paused }
+    fn init(sink tids: Sender(i64), sink acks: Sender(i64), sink resumes: Receiver(i64), sink paused: Atomic, start_paused: bool) Pausing {
+        return Pausing{ .tids = tids, .acks = acks, .resumes = resumes, .paused = paused, .start_paused = start_paused }
     }
 
     fn deinit(sink self: Pausing, a: Allocator) void {
@@ -271,6 +334,12 @@ fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends:
         p.tids.send(tid)
     } else {
         p.tids.send(-1)
+    }
+    // A guest restored paused: wait to be resumed before the first run.
+    if (p.start_paused) {
+        _ = p.resumes.recv() orelse {
+            return
+        }
     }
     // Until it first runs: a vCPU other than 0 waits in KVM_RUN for an
     // INIT, and KVM_RUN returns EAGAIN once one has come, with the vCPU
@@ -339,18 +408,18 @@ fn run_once(vcpu: kvm.Vcpu) kvm.Exit {
 }
 
 fn uninitialized(a: Allocator, vcpu: kvm.Vcpu) bool {
-    const state = vcpu.mp_state(a) catch {
+    const mp = vcpu.mp_state(a) catch {
         return false
     }
-    return state == kvm.MP_STATE_UNINITIALIZED
+    return mp == kvm.MP_STATE_UNINITIALIZED
 }
 
 // Whether the vCPU is known to be past UNINITIALIZED: an INIT has come.
 fn moved_on(a: Allocator, vcpu: kvm.Vcpu) bool {
-    const state = vcpu.mp_state(a) catch {
+    const mp = vcpu.mp_state(a) catch {
         return false
     }
-    return state != kvm.MP_STATE_UNINITIALIZED
+    return mp != kvm.MP_STATE_UNINITIALIZED
 }
 
 fn handle(inout d: Devices, io: Io, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit) i64 {
@@ -358,4 +427,17 @@ fn handle(inout d: Devices, io: Io, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit
         io.eprint("[vmm] exit ", exit.reason, " at port ", exit.port, " addr ", exit.addr, ": ", @errorName(e))
         return FAILED
     }
+}
+
+// Whether each ready queue's rings lie in guest memory, as QUEUE_READY
+// checks them when the driver sets them up.
+fn rings_ok(t: virtq.Transport, mem: kvm.GuestMemory) bool {
+    var q = 0
+    while (q < @as(i64, t.nq)) {
+        if (t.qs[q].ready and !t.qs[q].ok(mem)) {
+            return false
+        }
+        q = q + 1
+    }
+    return true
 }

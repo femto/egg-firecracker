@@ -4,7 +4,8 @@
 // refused onto a device configured otherwise or with indexes no driver
 // could have set; the
 // sections found by tag and index; and a cut-short or foreign file read
-// as one with nothing in it.
+// as one with nothing in it; and a file's shape, checked whole before a
+// restore (snapshot.shape), refused with a section missing.
 uses io, alloc, fs, thread
 const kvm = @import("firecracker/kvm")
 const state = @import("firecracker/state")
@@ -12,6 +13,7 @@ const serial = @import("firecracker/serial")
 const i8042 = @import("firecracker/i8042")
 const virtio = @import("firecracker/virtio")
 const vnet = @import("firecracker/net")
+const snapshot = @import("firecracker/snapshot")
 
 fn same(io: Io, what: str, x: Buf(u8), y: Buf(u8), ok: bool) void {
     io.print(what, ": ", @len(x), " bytes, again the same ", x == y, ", read whole ", ok)
@@ -109,6 +111,15 @@ fn main(io: Io, a: Allocator) !void {
     var n2 = vnet.NetDevice.init(-1, vnet.DEFAULT_MAC, 1)
     n2.load(e1[0..], &r)
     io.print("network: read whole ", r.ok and r.pos == @len(e1), ", rx frames ", n2.rx_frames, ", offloads to tell the TAP again ", n2.offload)
+    // An interface's transport with one queue: refused, its TX queue gone.
+    n.t.nq = 1
+    var e2 = Buf(u8).empty
+    defer a.free(e2)
+    n.save(a, &e2)
+    r = state.Cursor.init(0, @len(e2))
+    var n3 = vnet.NetDevice.init(-1, vnet.DEFAULT_MAC, 1)
+    n3.load(e2[0..], &r)
+    io.print("  one queue: read ", r.ok, ", still two ", n3.t.nq)
 
     // The file: sections found by tag and index.
     var f = Buf(u8).empty
@@ -121,4 +132,70 @@ fn main(io: Io, a: Allocator) !void {
     io.print("file: BLK_ 1 at ", s0.at, ", ", s0.len, " bytes; NET_ 0 ", state.find(f[0..], "NET_", 0).len, "; UART 0 ", state.find(f[0..], "UART", 0).len)
     // Cut short, or not a state file: nothing found.
     io.print("cut short: BLK_ 1 ", state.find(f[0..@len(f) - 1], "BLK_", 1).len, "; another file: UART 0 ", state.find(b1[0..], "UART", 0).len)
+
+    // A whole file for 2 vCPUs, a drive and no interface: its shape; then
+    // the same with vCPU 1's MSRS left out, and with 40 vCPUs.
+    io.print("shape of a whole file: ", shaped(a, 2, ""), "; without vCPU 1's REGS: ", shaped(a, 2, "REGS"), "; vCPU 1's MSRS not whole pairs: ", shaped(a, 2, "MSRS"), "; 40 vCPUs: ", shaped(a, 40, ""))
+}
+
+// A state file with every section a restore wants, each of its size
+// (zeros for KVM's, the devices' as they save), but skip for vCPU 1: how
+// many vCPUs shape finds.
+fn shaped(a: Allocator, vcpus: u64, skip: str) i64 {
+    var f = Buf(u8).empty
+    defer a.free(f)
+    a.append_str(&f, state.MAGIC)
+    var m = Buf(u8).empty
+    defer a.free(m)
+    state.put_u64(a, &m, vcpus)
+    state.put_u64(a, &m, 0x20000000)
+    state.put_u64(a, &m, 1)
+    state.put_u64(a, &m, 0)
+    state.put_section(a, &f, "MACH", 0, m)
+    zeros(a, &f, "CLCK", 0, kvm.CLOCK_SIZE)
+    zeros(a, &f, "PIC0", 0, kvm.IRQCHIP_SIZE)
+    zeros(a, &f, "PIC1", 0, kvm.IRQCHIP_SIZE)
+    zeros(a, &f, "IOAP", 0, kvm.IRQCHIP_SIZE)
+    zeros(a, &f, "PIT2", 0, kvm.PIT2_SIZE)
+    var u = Buf(u8).empty
+    defer a.free(u)
+    serial.Serial.init().save(a, &u)
+    state.put_section(a, &f, "UART", 0, u)
+    var k = Buf(u8).empty
+    defer a.free(k)
+    i8042.I8042.init().save(a, &k)
+    state.put_section(a, &f, "KBD_", 0, k)
+    var d = Buf(u8).empty
+    defer a.free(d)
+    virtio.Blk.none().save(a, &d)
+    state.put_section(a, &f, "BLK_", 0, d)
+    var v: u64 = 0
+    while (v < vcpus) {
+        if (!(v == 1 and skip == "REGS")) {
+            zeros(a, &f, "REGS", v, kvm.REGS_SIZE)
+        }
+        zeros(a, &f, "SREG", v, kvm.SREGS_SIZE)
+        zeros(a, &f, "XSAV", v, kvm.XSAVE_SIZE)
+        zeros(a, &f, "XCRS", v, kvm.XCRS_SIZE)
+        zeros(a, &f, "LAPC", v, kvm.LAPIC_SIZE)
+        zeros(a, &f, "EVTS", v, kvm.EVENTS_SIZE)
+        zeros(a, &f, "DBGR", v, kvm.DEBUGREGS_SIZE)
+        zeros(a, &f, "MPST", v, 8)
+        zeros(a, &f, "TSCK", v, 8)
+        if (v == 1 and skip == "MSRS") {
+            zeros(a, &f, "MSRS", v, 15)
+        } else {
+            zeros(a, &f, "MSRS", v, 32)
+        }
+        zeros(a, &f, "CPID", v, 8)
+        v = v + 1
+    }
+    return snapshot.shape(f[0..]).vcpus
+}
+
+// A section of n zero bytes.
+fn zeros(a: Allocator, inout f: Buf(u8), tag: str, index: u64, n: i64) void {
+    const z = a.alloc(n, @as(u8, 0))
+    defer a.free(z)
+    state.put_section(a, &f, tag, index, z)
 }

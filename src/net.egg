@@ -102,16 +102,19 @@ const NetDevice = struct {
     }
 
     // Onto an interface made as the snapshot's was, its state as save
-    // wrote it. Its features stay the configured ones (a snapshot of an
-    // interface offered others is refused), and its TAP device is told the
+    // wrote it. Its features, device type and queue count stay the
+    // configured ones (a snapshot of an interface that had others is
+    // refused), and its TAP device is told the
     // offloads the driver took, at once (set_offload).
     fn load(inout self: NetDevice, b: []u8, inout r: state.Cursor) void {
-        const features = self.t.features
+        const want = self.t
         self.t = virtq.Transport.load(b, &r)
-        if (self.t.features != features) {
+        if (self.t.features != want.features or self.t.device_id != want.device_id or self.t.nq != want.nq) {
             r.ok = false
         }
-        self.t.features = features
+        self.t.features = want.features
+        self.t.device_id = want.device_id
+        self.t.nq = want.nq
         self.raise = r.boolean(b)
         _ = r.u64(b)
         self.offload = 0
@@ -438,22 +441,45 @@ const NetDevice = struct {
 }
 
 // A network interface's link to its receive thread (rx_loop): the frames
-// from its TAP device, whether that thread may wake the guest, and a frame
-// that waits for room in the guest's buffers.
+// from its TAP device, whether that thread may wake the guest, a frame
+// that waits for room in the guest's buffers, and gone, set as the port
+// ends, for rx_loop to know the frames left are its to free.
 const RxPort = owned struct {
     frames: Receiver(Buf(u8))
     kick: Atomic
+    gone: Atomic
     pending: Buf(u8)
 
-    fn init(sink frames: Receiver(Buf(u8)), sink kick: Atomic) RxPort {
-        return RxPort{ .frames = frames, .kick = kick, .pending = Buf(u8).empty }
+    fn init(sink frames: Receiver(Buf(u8)), sink kick: Atomic, sink gone: Atomic) RxPort {
+        return RxPort{ .frames = frames, .kick = kick, .gone = gone, .pending = Buf(u8).empty }
     }
 
+    // Frames waiting are freed; rx_loop may send more after, but its own
+    // receiver keeps the channel open on them (rx_loop), so this close is
+    // not the one Egg panics at, a channel closed with values left.
     fn deinit(sink self: RxPort, a: Allocator) void {
+        self.gone.store(1)
+        drain(a, self.frames)
         self.frames.close()
+        self.gone.close()
         self.kick.close()
         a.free(self.pending)
         @forget(self)
+    }
+}
+
+// rx_loop stopping: the frames left freed when its port is gone (it then
+// closes own last); left for the port when it is not.
+fn drain_if_gone(a: Allocator, own: Receiver(Buf(u8)), gone: Atomic) void {
+    if (gone.load() != 0) {
+        drain(a, own)
+    }
+}
+
+// The frames waiting in a channel, taken and freed.
+fn drain(a: Allocator, frames: Receiver(Buf(u8))) void {
+    while (frames.recv_timeout(0)) |f| {
+        a.free(f)
     }
 }
 
@@ -471,9 +497,20 @@ fn set_kick(kick: Atomic, on: bool) void {
 // buffers for them and no edge is out already: the vCPU thread sets it,
 // this thread takes it. A frame that waits is picked up the next time the
 // guest touches the device.
-fn rx_loop(sink tx: Sender(Buf(u8)), sink kick: Atomic, a: Allocator, vm: kvm.Vm, tap: i32, irq: u64) void {
-    defer tx.close()
+// own is a receiver of the same channel, never read while it runs: the
+// port's end (RxPort) is then never the last to close on frames this
+// thread may still send, which Egg would panic at (a channel closed with
+// values left). When this thread stops (a read from the TAP fails), it
+// closes its sender; then, if the port is gone, it frees what is left
+// before own closes last; if not, the frames stay for the guest, and the
+// port's own drain, with nothing more to come, empties the channel before
+// it closes.
+fn rx_loop(sink tx: Sender(Buf(u8)), sink own: Receiver(Buf(u8)), sink kick: Atomic, sink gone: Atomic, a: Allocator, vm: kvm.Vm, tap: i32, irq: u64) void {
     defer kick.close()
+    defer gone.close()
+    defer own.close()
+    defer drain_if_gone(a, own, gone)
+    defer tx.close()
     while (true) {
         // Read into a buffer of its own, the packet's size once read: sent
         // on as it is, no copy.
