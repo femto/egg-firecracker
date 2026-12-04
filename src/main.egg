@@ -483,8 +483,9 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     while (t < @len(opened.nets)) {
         const frames = threads.channel(Buf(u8), RX_FRAMES)
         const kick = threads.atomic(0)
-        threads.spawn(vnet.rx_loop, frames.sender(), frames.clone(), kick.clone(), a, vm, opened.nets[t].tap, opened.nets[t].irq).detach()
-        a.push(&ports, vnet.RxPort.init(frames, kick))
+        const gone = threads.atomic(0)
+        threads.spawn(vnet.rx_loop, frames.sender(), frames.clone(), kick.clone(), gone.clone(), a, vm, opened.nets[t].tap, opened.nets[t].irq).detach()
+        a.push(&ports, vnet.RxPort.init(frames, kick, gone))
         t = t + 1
     }
     const rx = threads.channel(u8, 4096)

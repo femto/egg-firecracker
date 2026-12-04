@@ -26,6 +26,7 @@ const boot = @import("boot.egg")
 const vnet = @import("net.egg")
 const virtq = @import("virtq.egg")
 const snapshot = @import("snapshot.egg")
+const virtio = @import("virtio.egg")
 
 // A request, head and body, is no longer than this.
 const MAX_REQUEST = 65536
@@ -741,6 +742,26 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     }
     if (shape.drives != @len(cfg.drives) or shape.nets != @len(cfg.ifaces)) {
         return fault(a, "The snapshot had another number of drives or network interfaces than are configured.")
+    }
+    // Each device offering what the configured one does: a drive read-only
+    // then and writable now, or the reverse, would have its driver expect
+    // what this one does not offer.
+    const order = cfg.drive_order(a)
+    defer a.free(order)
+    var i = 0
+    while (i < @len(order)) {
+        const like = virtio.Blk.init(kvm.Disk{ .fd = -1, .size = 0 }, 0, cfg.drives[order[i]].read_only)
+        if (snapshot.features(bytes[0..], "BLK_", @as(u64, i)) != @as(i64, like.t.features)) {
+            return fault(a, "A drive is read-only in the snapshot and not as configured, or the reverse.")
+        }
+        i = i + 1
+    }
+    i = 0
+    while (i < @len(cfg.ifaces)) {
+        if (snapshot.features(bytes[0..], "NET_", @as(u64, i)) != @as(i64, vnet.NetDevice.none().t.features)) {
+            return fault(a, "A network interface in the snapshot offered other features than this VMM's.")
+        }
+        i = i + 1
     }
     if (shape.mem_size < MEM_MIB_MIN * MIB or shape.mem_size > MEM_MIB_MAX * MIB) {
         return fault(a, "The snapshot's memory is outside 128 to 3072 MiB.")

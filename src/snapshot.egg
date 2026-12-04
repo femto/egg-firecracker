@@ -181,6 +181,22 @@ fn shape(b: []u8) Shape {
 
 const MIB = 1048576
 
+// The features device section tag index offered (its transport's), for
+// the API to hold against those the configured device offers; -1 when
+// there is no such section.
+fn features(b: []u8, tag: str, index: u64) i64 {
+    const s = state.find(b, tag, index)
+    if (s.len < 0) {
+        return -1
+    }
+    var r = state.Cursor.init(s.at, s.at + s.len)
+    const t = virtq.Transport.load(b, &r)
+    if (!r.ok) {
+        return -1
+    }
+    return @as(i64, t.features)
+}
+
 // Whether the section is there and of n bytes.
 fn sized(b: []u8, tag: str, index: u64, n: i64) bool {
     return state.find(b, tag, index).len == n
@@ -233,14 +249,16 @@ fn devices_read(b: []u8, s: Shape) bool {
         // Blk: its line; NetDevice: its edge, then offload and 3 counters.
         _ = r.boolean(b)
         var want: u64 = 1
+        var kind: u64 = 2       // virtio's block device
         if (!drive) {
+            kind = 1            // and network device
             _ = r.u64(b)
             _ = r.u64(b)
             _ = r.u64(b)
             _ = r.u64(b)
             want = 2
         }
-        if (sec.len < 0 or !r.ok or r.pos != sec.at + sec.len or t.nq != want) {
+        if (sec.len < 0 or !r.ok or r.pos != sec.at + sec.len or t.nq != want or t.device_id != kind) {
             return false
         }
         i = i + 1

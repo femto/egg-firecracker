@@ -107,7 +107,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     const frames = threads.channel(Buf(u8), 8)
     const tx = frames.sender()
     defer tx.close()
-    var port = vnet.RxPort.init(frames, threads.atomic(0))
+    var port = vnet.RxPort.init(frames, threads.atomic(0), threads.atomic(0))
     defer port.deinit(a)
     var n = vnet.NetDevice.init(pipe.w, vnet.DEFAULT_MAC, 1)
 
