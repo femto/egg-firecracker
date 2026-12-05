@@ -47,6 +47,9 @@ fn main(io: Io) void {
     var both = limiter.Limiter.init(limiter.Rates{ .bandwidth = b(100, 0, 1000), .ops = b(2, 0, 1000) }, 0)
     io.print("100 B and 2 ops per second: 60 B ", both.admit(60, 0), ", 60 B ", both.admit(60, 0), " (wait ", both.left_ms(0), " ms), 40 B ", both.admit(40, 0), ", 0 B ", both.admit(0, 0), " (ops spent, wait ", both.left_ms(0), " ms)")
 
+    // A device waiting two ways is woken at the earlier; one way, at that.
+    io.print("woken at the earliest: ", limiter.earliest(5, 3), " ", limiter.earliest(0, 7), " ", limiter.earliest(4, 0), " ", limiter.earliest(0, 0), "; due while waiting only: ", both.due(0) > 0, " ", both.due(both.until))
+
     var none = limiter.Limiter.init(limiter.no_rates(), 0)
     io.print("no limits: ", count(&none, 0) >= 1000, ", limits ", limiter.limits(limiter.no_rates()), "; size 5, refill 0: limits ", limiter.limits(limiter.Rates{ .bandwidth = b(5, 0, 0), .ops = limiter.no_bucket() }))
 }

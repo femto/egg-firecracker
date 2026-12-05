@@ -255,8 +255,9 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     io.print("  num_buffers ", try mem.read_le(0x40000 + 10, 2), ", frame first ", try mem.read_le(0x40000 + 12, 1), ", last ", try mem.read_le(0x40000 + 12 + 29999, 1), ", rx frames ", n.rx_frames)
 
     // Rate limiters, one frame an hour each way: the second frame to send
-    // left on the ring, the second to receive left in the port, and a
-    // wait asked for; both go once the hour has passed.
+    // left on the ring, the second to receive left in the port, the device
+    // to be woken when the first of them may go; both go once the hour
+    // has passed.
     const hourly = limiter.Rates{ .bandwidth = limiter.no_bucket(), .ops = limiter.Bucket{ .size = 1, .burst = 0, .refill_ms = 3600000 } }
     const t0 = time.monotonic()
     n.set_rates(mem, a, &port, true, hourly, true, hourly, t0)
@@ -268,8 +269,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     n.transmit_at(mem, a, t0)
     try used(io, mem, TX_USED, "limited transmit of two")
     sent(io, a, pipe, "  frame")
-    const tx_wait = n.take_wake()
-    io.print("  a wait of ", (tx_wait + 59999) / 60000, " min; tx frames ", n.tx_frames)
+    io.print("  to be woken in ", (n.wake_at(t0) - t0) / 60000000000, " min; tx frames ", n.tx_frames)
     n.transmit_at(mem, a, t0 + 3601000000000)
     try used(io, mem, TX_USED, "  an hour on")
     sent(io, a, pipe, "  frame")
@@ -281,7 +281,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     tx.send(packet(a, 98, 50))
     const before = n.rx_frames
     n.receive_at(mem, a, &port, t0)
-    io.print("limited receive of two: ", n.rx_frames - before, " in, ", @len(port.pending), " bytes waiting, a wait of ", (n.take_wake() + 59999) / 60000, " min")
+    io.print("limited receive of two: ", n.rx_frames - before, " in, ", @len(port.pending), " bytes waiting, to be woken in ", (n.wake_at(t0) - t0) / 60000000000, " min (both ways the same hour)")
     n.receive_at(mem, a, &port, t0 + 3601000000000)
     io.print("  an hour on: ", n.rx_frames - before, " in, the second's first byte ", try mem.read_le(RX_BUF + 0x1000 + 12, 1), ", waiting ", @len(port.pending))
     n.set_rates(mem, a, &port, true, limiter.no_rates(), true, limiter.no_rates(), t0)

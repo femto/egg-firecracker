@@ -397,6 +397,22 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &rl, "PATCH", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"tx_rate_limiter\": {\"bandwidth\": {\"size\": 125000, \"refill_time\": 1000}}}")
     io.print("PATCH /network-interfaces/eth0: target ", rl.rates_target, " index ", rl.rates_index, ", receive given ", rl.rates_set_rx, ", transmit given ", rl.rates_set_tx, " bandwidth ", rl.rates_tx.bandwidth.size)
     one(io, a, &rl, "PATCH", "/network-interfaces/eth9", "{\"iface_id\": \"eth9\"}")
+    // A PATCH keeps what it leaves out: ops alone over bandwidth and ops;
+    // a bucket null, none; the limiter null, none at all; no limiter,
+    // nothing to do. Unknown fields, and a size past 2^32, refused.
+    one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"bandwidth\": {\"size\": 4096, \"refill_time\": 10}}}")
+    one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"ops\": {\"size\": 20, \"refill_time\": 1000}}}")
+    io.print("  ops alone: bandwidth kept ", rl.rates_rx.bandwidth.size, ", ops ", rl.rates_rx.ops.size)
+    one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"bandwidth\": null}}")
+    io.print("  bandwidth null: bandwidth ", rl.rates_rx.bandwidth.size, ", ops kept ", rl.rates_rx.ops.size)
+    one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": null}")
+    io.print("  limiter null: limits ", limiter.limits(rl.rates_rx))
+    one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\"}")
+    one(io, a, &rl, "PATCH", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"rx_rate_limiter\": {\"bandwidth\": {\"size\": 1000, \"refill_time\": 1000}}}")
+    io.print("  eth0 receive: ops kept ", rl.rates_rx.ops.size, ", bandwidth ", rl.rates_rx.bandwidth.size, "; transmit given ", rl.rates_set_tx)
+    one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"bandwith\": {\"size\": 1, \"refill_time\": 1}}}")
+    one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"ops\": {\"size\": 1, \"refill_time\": 1, \"refil_time\": 2}}}")
+    one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"bandwidth\": {\"size\": 4294967297, \"refill_time\": 1}}}")
 
     // boot_args too long; and long enough that the root drive's
     // root=/dev/vda rw takes the line past the boot protocol's 2048:

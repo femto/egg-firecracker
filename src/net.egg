@@ -91,15 +91,13 @@ const NetDevice = struct {
     tx_frames: u64
     rx_frames: u64
     rx_dropped: u64
-    // Rate limiters, each way; the ms to wait one asked for, for the timer
-    // (take_wake), 0 for none.
+    // Rate limiters, each way.
     rx_lim: limiter.Limiter
     tx_lim: limiter.Limiter
-    wake_ms: i64
 
     // The device at slot (virtq.slot_base, virtq.slot_irq).
     fn init(tap: i32, mac: u64, slot: i64) NetDevice {
-        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0, .rx_lim = limiter.Limiter.none(), .tx_lim = limiter.Limiter.none(), .wake_ms = 0 }
+        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0, .rx_lim = limiter.Limiter.none(), .tx_lim = limiter.Limiter.none() }
     }
 
     // Its transport and what it has done, for a snapshot (state.egg):
@@ -268,18 +266,11 @@ const NetDevice = struct {
         }
     }
 
-    // The wait a limiter asked for, taken.
-    fn take_wake(inout self: NetDevice) i64 {
-        const w = self.wake_ms
-        self.wake_ms = 0
-        return w
-    }
-
-    // A wait asked for: the longer of two at once is the one kept.
-    fn ask_wake(inout self: NetDevice, ms: i64) void {
-        if (ms > self.wake_ms) {
-            self.wake_ms = ms
-        }
+    // When its timer is to wake it (limiter.Timer.want): the earlier of
+    // the times the two directions waiting at now may go on; 0 when
+    // neither waits.
+    fn wake_at(self: NetDevice, now: i64) i64 {
+        return limiter.earliest(self.rx_lim.due(now), self.tx_lim.due(now))
     }
 
     // Every frame the guest has made available on the transmit queue, to
@@ -304,7 +295,6 @@ const NetDevice = struct {
             }
             if (!self.tx_lim.admit(bytes, now)) {
                 self.t.qs[TXQ].rewind(1)
-                self.ask_wake(self.tx_lim.left_ms(now))
                 break
             }
             if (self.send(mem, a, @as(u64, head))) {
@@ -378,7 +368,6 @@ const NetDevice = struct {
             if (!paid and !self.rx_lim.admit(bytes, now)) {
                 a.free(@replace(&port.pending, frame))
                 port.paid = false
-                self.ask_wake(self.rx_lim.left_ms(now))
                 break
             }
             const r = self.deliver(mem, a, frame[0..])

@@ -314,15 +314,21 @@ A drive's `rate_limiter`, and an interface's `rx_rate_limiter` and
 `tx_rate_limiter`, hold it to Firecracker's two token buckets
 (`src/limiter.egg`): `bandwidth` in bytes and `ops` in requests or
 frames, each with a `size`, a `refill_time` in ms to fill it from empty,
-and a `one_time_burst` spent first. A request a bucket cannot pay for
+and a `one_time_burst` spent first (`size` up to 2^32, unknown fields
+refused). A request a bucket cannot pay for
 stops the queue there, left on the ring (a frame from the TAP device
-waits in its port); a timer thread for the device raises its interrupt
-once the tokens should be there, and the access that brings takes up
-where it stopped. A request larger than the bucket goes once it is full,
-leaving it in debt. `PATCH /drives/{id}` and `PATCH
-/network-interfaces/{id}` replace a running device's limiters, through
-the main thread as a snapshot goes. Requests a limiter held when a
-snapshot was taken are served once the guest is restored. On Omarchy, a
+waits in its port); the device's timer thread raises its interrupt at
+the earliest time one of its queues may go on, and the access that
+brings takes up where it stopped. A request larger than the bucket goes
+once it is full, leaving it in debt. `PATCH /drives/{id}` and `PATCH
+/network-interfaces/{id}` change a running device's limiters: the
+buckets given replace its own, `null` turns one or the whole limiter
+off, and what is left out stays. The API thread hands the change to the
+main thread, which sets it on the devices between exits before the PATCH
+is answered. Drive requests and transmitted frames a limiter held on a
+ring when a snapshot was taken are served once the guest is restored; a
+received frame it held is not in the snapshot, and is lost as one
+dropped on the wire. On Omarchy, a
 drive at 10 MiB/s reads 40 MiB in 3.0 s (the first 10 MiB at once), PATCHed to
 20 MiB/s 60 MiB in 2.0 s, and at 100 operations per second 300 reads of 4
 KiB in 2.0 s; a snapshot taken mid-read under a limit of 1 MiB/s, restored

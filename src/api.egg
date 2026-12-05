@@ -794,11 +794,17 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
 
 // A rate limiter, as Firecracker takes it, at key in body: an object of
 // two token buckets, bandwidth (bytes) and ops, each {size, refill_time
-// (ms), one_time_burst}, either left out for none. Into out; what is wrong
-// with it, or "" when nothing is. Absent or null: out left as it is.
+// (ms), one_time_burst}, no other fields. Onto out, which a PUT starts with
+// none and a PATCH with what the device has: a bucket left out stays as
+// it is, a null one is none; a null limiter is none at all. What is wrong
+// with it, or "" when nothing is.
 fn parse_rates(body: []u8, key: str, inout out: limiter.Rates) str {
     const at = json.find(body, key)
-    if (at == -1 or (at >= 0 and json.word(body, at, "null"))) {
+    if (at == -1) {
+        return ""
+    }
+    if (at >= 0 and json.word(body, at, "null")) {
+        out = limiter.no_rates()
         return ""
     }
     if (at < 0 or body[at] != '{') {
@@ -809,6 +815,9 @@ fn parse_rates(body: []u8, key: str, inout out: limiter.Rates) str {
         return "A rate limiter must be an object of bandwidth and ops."
     }
     const obj = body[at..end]
+    if (!json.only(obj, "bandwidth ops")) {
+        return "A rate limiter has bandwidth and ops, and no other fields."
+    }
     const b = parse_bucket(obj, "bandwidth", &out.bandwidth)
     if (@len(b) > 0) {
         return b
@@ -818,7 +827,11 @@ fn parse_rates(body: []u8, key: str, inout out: limiter.Rates) str {
 
 fn parse_bucket(obj: []u8, key: str, inout out: limiter.Bucket) str {
     const at = json.find(obj, key)
-    if (at == -1 or (at >= 0 and json.word(obj, at, "null"))) {
+    if (at == -1) {
+        return ""
+    }
+    if (at >= 0 and json.word(obj, at, "null")) {
+        out = limiter.no_bucket()
         return ""
     }
     const shape = "A token bucket must be an object of size, refill_time and one_time_burst, integers."
@@ -830,6 +843,9 @@ fn parse_bucket(obj: []u8, key: str, inout out: limiter.Bucket) str {
         return shape
     }
     const b = obj[at..end]
+    if (!json.only(b, "size refill_time one_time_burst")) {
+        return "A token bucket has size, refill_time and one_time_burst, and no other fields."
+    }
     const size = (json.int(b, "size") catch {
         return shape
     }) orelse {
@@ -843,8 +859,11 @@ fn parse_bucket(obj: []u8, key: str, inout out: limiter.Bucket) str {
     const burst = (json.int(b, "one_time_burst") catch {
         return shape
     }) orelse 0
-    if (size < 0 or size > limiter.SIZE_MAX or burst < 0 or burst > limiter.SIZE_MAX) {
-        return "A token bucket's size and one_time_burst must be from 0 to 2^40."
+    if (size < 0 or size > limiter.SIZE_MAX) {
+        return "A token bucket's size must be from 0 to 2^32."
+    }
+    if (burst < 0 or burst > limiter.BURST_MAX) {
+        return "A token bucket's one_time_burst must be from 0 to 2^40."
     }
     if (refill < 0 or refill > limiter.REFILL_MS_MAX) {
         return "A token bucket's refill_time must be from 0 to 3600000 ms."
@@ -853,9 +872,9 @@ fn parse_bucket(obj: []u8, key: str, inout out: limiter.Bucket) str {
     return ""
 }
 
-// PATCH /drives/{id}: a running drive's rate limiter replaced (absent:
-// none); done by the main thread (RATES) before the answer. Its image
-// cannot change here.
+// PATCH /drives/{id}: a running drive's rate limiter changed, the buckets
+// given (parse_rates); done by the main thread (RATES) before the answer.
+// Its image cannot change here.
 fn patch_drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     if (!json.check(body)) {
         return fault(a, "The request body is not one JSON object.")
@@ -875,16 +894,20 @@ fn patch_drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     if (json.has(body, "path_on_host")) {
         return fault(a, "Changing path_on_host is not supported.")
     }
-    var rates = limiter.no_rates()
-    const bad = parse_rates(body, "rate_limiter", &rates)
-    if (@len(bad) > 0) {
-        return fault(a, bad)
-    }
     const order = cfg.drive_order(a)
     defer a.free(order)
     var k = 0
     while (k < @len(order)) {
         if (cfg.drives[order[k]].id == drive_id) {
+            if (!json.has(body, "rate_limiter")) {
+                return done()
+            }
+            // What it has, with what the PATCH gives over it.
+            var rates = cfg.drives[order[k]].rates
+            const bad = parse_rates(body, "rate_limiter", &rates)
+            if (@len(bad) > 0) {
+                return fault(a, bad)
+            }
             cfg.drives[order[k]].rates = rates
             cfg.rates_target = RATES_DRIVE
             cfg.rates_index = k
@@ -900,7 +923,7 @@ fn patch_drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
 }
 
 // PATCH /network-interfaces/{id}: a running interface's rate limiters
-// replaced, each one given (null or {} for none); done by the main
+// changed, the buckets given each way (parse_rates); done by the main
 // thread (RATES) before the answer.
 fn patch_interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     if (!json.check(body)) {
@@ -918,19 +941,19 @@ fn patch_interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply 
     if (iface_id != id) {
         return fault(a, "The iface_id in the body must be the one in the path.")
     }
-    var rx = limiter.no_rates()
-    var tx = limiter.no_rates()
-    const bad_rx = parse_rates(body, "rx_rate_limiter", &rx)
-    if (@len(bad_rx) > 0) {
-        return fault(a, bad_rx)
-    }
-    const bad_tx = parse_rates(body, "tx_rate_limiter", &tx)
-    if (@len(bad_tx) > 0) {
-        return fault(a, bad_tx)
-    }
     var k = 0
     while (k < @len(cfg.ifaces)) {
         if (cfg.ifaces[k].id == iface_id) {
+            var rx = cfg.ifaces[k].rx
+            var tx = cfg.ifaces[k].tx
+            const bad_rx = parse_rates(body, "rx_rate_limiter", &rx)
+            if (@len(bad_rx) > 0) {
+                return fault(a, bad_rx)
+            }
+            const bad_tx = parse_rates(body, "tx_rate_limiter", &tx)
+            if (@len(bad_tx) > 0) {
+                return fault(a, bad_tx)
+            }
             cfg.rates_set_rx = json.has(body, "rx_rate_limiter")
             cfg.rates_set_tx = json.has(body, "tx_rate_limiter")
             if (cfg.rates_set_rx) {

@@ -6,17 +6,20 @@
 // refill_time of 0) does not limit.
 //
 // A request takes its tokens from both buckets, or waits: the device
-// stops serving that queue, and a timer thread of its own (timer_loop)
-// raises its interrupt once there should be enough; the guest's
-// interrupt handler then touches the device, which takes up where it
-// stopped. A request larger than a bucket goes once the bucket is full,
+// stops serving that queue, and asks its timer to wake it at the
+// earliest time any of its queues may go on (Timer.want); a thread of
+// its own (timer_loop) raises its interrupt then, and the guest's
+// interrupt handler touches the device, which takes up where it stopped. A request larger than a bucket goes once the bucket is full,
 // leaving it in debt, so that it waits as long as its size calls for.
 uses alloc, thread, fs
+const time = @import("std/time")
 const kvm = @import("kvm.egg")
 
 // The most a bucket may hold, and the longest refill: so that size times
-// the time since the last refill, in microseconds, fits in a u64.
-const SIZE_MAX: i64 = 1099511627776       // 2^40
+// a refill period in microseconds (refill) fits in a u64. A burst is
+// never multiplied, and may be larger.
+const SIZE_MAX: i64 = 4294967296          // 2^32
+const BURST_MAX: i64 = 1099511627776      // 2^40
 const REFILL_MS_MAX: i64 = 3600000        // an hour
 
 // A bucket's configuration, as the API takes it (rate_limiter's
@@ -206,43 +209,94 @@ const Limiter = struct {
         }
         return ms
     }
+
+    // When to be woken, while it waits at now; 0 when it does not.
+    fn due(self: Limiter, now: i64) i64 {
+        if (self.until > now) {
+            return self.until
+        }
+        return 0
+    }
 }
 
-// A device's wake-up: ms to wait sent to its timer thread, which then
-// raises its interrupt (timer_loop); woken set once it has, for a device
-// whose line is a level (a drive) to know the line is up.
+// The earlier of two wake-up times, 0 for none.
+fn earliest(x: i64, y: i64) i64 {
+    if (x == 0 or (y != 0 and y < x)) {
+        return y
+    }
+    return x
+}
+
+// A device's wake-up: deadline, when its timer thread is to raise its
+// interrupt (ns, monotonic; 0 for none), set by the device to the
+// earliest time one of its queues may go on, and cleared by the thread as
+// it fires; a byte on tx when it changes, for the thread to look again.
+// woken, set once it has fired, for a device whose line is a level (a
+// drive) to know the line is up.
 const Timer = owned struct {
     tx: Sender(i64)
     woken: Atomic
+    deadline: Atomic
 
-    fn init(sink tx: Sender(i64), sink woken: Atomic) Timer {
-        return Timer{ .tx = tx, .woken = woken }
+    fn init(sink tx: Sender(i64), sink woken: Atomic, sink deadline: Atomic) Timer {
+        return Timer{ .tx = tx, .woken = woken, .deadline = deadline }
     }
 
+    // The thread stops, firing nothing more: the deadline -1, then its
+    // sender closed, so that a wait it sleeps in ends at once.
     fn deinit(sink self: Timer, a: Allocator) void {
+        self.deadline.store(-1)
         self.tx.close()
         self.woken.close()
+        self.deadline.close()
         @forget(self)
     }
 
-    fn after(self: Timer, ms: i64) void {
-        self.tx.send(ms)
+    // To be woken at at (0: not at all). A wait asked again, or one a new
+    // rate limiter replaced, moves the deadline, earlier or later; the
+    // thread is told without waiting, its channel holding at most the one
+    // byte it has yet to see.
+    fn want(self: Timer, at: i64) void {
+        if (self.deadline.swap(at) == at) {
+            return
+        }
+        select {
+            self.tx.send(1) => {}
+            timeout(0) => {}
+        }
     }
 }
 
-// A timer thread: for each wait sent, the interrupt raised once it has
-// passed: an edge, or for a level (a drive) the line up and then woken
-// set, in that order, so that the device's next access, which lowers a
-// line with nothing to say, comes after it. Ends when its sender closes.
-fn timer_loop(sink rx: Receiver(i64), sink woken: Atomic, a: Allocator, threads: Threads, vm: kvm.Vm, irq: u64, level: bool) void {
+// A timer thread: its interrupt raised when the deadline passes, an edge,
+// or for a level (a drive) the line up and then woken set, in that order,
+// so that the device's next access, which lowers a line with nothing to
+// say, comes after it. A change of deadline wakes it to look again; a
+// deadline of -1 (the devices gone, Timer.deinit) stops it, whatever it
+// waited for. A wait that ends a little early is only looked at again.
+fn timer_loop(sink rx: Receiver(i64), sink woken: Atomic, sink deadline: Atomic, a: Allocator, vm: kvm.Vm, irq: u64, level: bool) void {
     defer rx.close()
     defer woken.close()
-    const clock = threads.channel(i64, 1)
-    defer clock.close()
-    const hold = clock.sender()
-    defer hold.close()
-    while (rx.recv()) |ms| {
-        _ = clock.recv_timeout(ms)
+    defer deadline.close()
+    while (true) {
+        const d = deadline.load()
+        if (d < 0) {
+            return
+        }
+        if (d == 0) {
+            _ = rx.recv() orelse {
+                return
+            }
+            continue
+        }
+        const now = time.monotonic()
+        if (now < d) {
+            const ms = (d - now + 999999) / 1000000
+            _ = rx.recv_timeout(ms)
+            continue
+        }
+        if (deadline.compare_swap(d, 0) != d) {
+            continue
+        }
         if (level) {
             vm.irq_line(a, irq, 1) catch {
                 return

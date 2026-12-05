@@ -128,10 +128,7 @@ const Devices = owned struct {
             // was taken: served now, as no notify will come for them.
             if (self.blks[i].t.driver_ok()) {
                 self.blks[i].serve(self.mem, time.monotonic())
-                const wait = self.blks[i].take_wake()
-                if (wait > 0) {
-                    self.timers[i].after(wait)
-                }
+                self.timers[i].want(self.blks[i].wake_at(time.monotonic()))
                 try self.blk_line(a, i)
             }
             i = i + 1
@@ -147,10 +144,7 @@ const Devices = owned struct {
             // Frames its transmit limiter held on the ring, likewise.
             if (self.nets[i].t.driver_ok()) {
                 self.nets[i].transmit_at(self.mem, a, time.monotonic())
-                const wait = self.nets[i].take_wake()
-                if (wait > 0) {
-                    self.timers[@len(self.blks) + i].after(wait)
-                }
+                self.timers[@len(self.blks) + i].want(self.nets[i].wake_at(time.monotonic()))
                 if (self.nets[i].take_irq()) {
                     try self.vm.irq_pulse(a, self.nets[i].irq)
                 }
@@ -342,10 +336,7 @@ const Devices = owned struct {
         } else {
             try vcpu.complete_read(exit, self.blks[i].read(exit.addr, exit.size))
         }
-        const wait = self.blks[i].take_wake()
-        if (wait > 0) {
-            self.timers[i].after(wait)
-        }
+        self.timers[i].want(self.blks[i].wake_at(time.monotonic()))
         try self.blk_line(a, i)
     }
 
@@ -368,10 +359,7 @@ const Devices = owned struct {
         if (!exit.write) {
             try vcpu.complete_read(exit, v)
         }
-        const wait = self.nets[i].take_wake()
-        if (wait > 0) {
-            self.timers[@len(self.blks) + i].after(wait)
-        }
+        self.timers[@len(self.blks) + i].want(self.nets[i].wake_at(time.monotonic()))
         if (self.nets[i].take_irq()) {
             try self.vm.irq_pulse(a, self.nets[i].irq)
         }
@@ -385,17 +373,11 @@ const Devices = owned struct {
         const now = time.monotonic()
         if (target == DRIVE and index >= 0 and index < @len(self.blks)) {
             self.blks[index].set_rates(self.mem, rx, now)
-            const wait = self.blks[index].take_wake()
-            if (wait > 0) {
-                self.timers[index].after(wait)
-            }
+            self.timers[index].want(self.blks[index].wake_at(now))
             try self.blk_line(a, index)
         } else if (target == IFACE and index >= 0 and index < @len(self.nets)) {
             self.nets[index].set_rates(self.mem, a, &self.ports[index], set_rx, rx, set_tx, tx, now)
-            const wait = self.nets[index].take_wake()
-            if (wait > 0) {
-                self.timers[@len(self.blks) + index].after(wait)
-            }
+            self.timers[@len(self.blks) + index].want(self.nets[index].wake_at(now))
             if (self.nets[index].take_irq()) {
                 try self.vm.irq_pulse(a, self.nets[index].irq)
             }

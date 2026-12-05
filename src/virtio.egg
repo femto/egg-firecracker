@@ -43,10 +43,8 @@ const Blk = struct {
     raised: bool
     // Offered as read-only (VIRTIO_BLK_F_RO), and writes refused.
     read_only: bool
-    // Its rate limiter; the ms to wait it asked for, for the timer
-    // (take_wake), 0 for none.
+    // Its rate limiter.
     lim: limiter.Limiter
-    wake_ms: i64
 
     // The device at slot (virtq.slot_base, virtq.slot_irq).
     fn init(disk: kvm.Disk, slot: i64, read_only: bool) Blk {
@@ -54,7 +52,7 @@ const Blk = struct {
         if (read_only) {
             features = features | F_BLK_RO
         }
-        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, features, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false, .read_only = read_only, .lim = limiter.Limiter.none(), .wake_ms = 0 }
+        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, features, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false, .read_only = read_only, .lim = limiter.Limiter.none() }
     }
 
     // Its transport and line, for a snapshot (state.egg): the disk, its
@@ -154,17 +152,15 @@ const Blk = struct {
         }
     }
 
-    // The wait the limiter asked for, taken.
-    fn take_wake(inout self: Blk) i64 {
-        const w = self.wake_ms
-        self.wake_ms = 0
-        return w
+    // When its timer is to wake it (limiter.Timer.want): while requests
+    // wait on the limiter at now, when they may go; 0 otherwise.
+    fn wake_at(self: Blk, now: i64) i64 {
+        return self.lim.due(now)
     }
 
     // Every request the guest has made available, each answered in the
     // used ring, while the rate limiter admits them; the interrupt status
-    // then says so. One it does not is left on the ring, and the wait asked
-    // for.
+    // then says so. One it does not is left on the ring, till wake_at.
     fn serve(inout self: Blk, mem: kvm.GuestMemory, now: i64) void {
         var served = false
         while (!self.lim.waiting(now)) {
@@ -174,7 +170,6 @@ const Blk = struct {
             }
             if (!self.lim.admit(self.data_len(mem, @as(u64, head)), now)) {
                 self.t.qs[0].rewind(1)
-                self.wake_ms = self.lim.left_ms(now)
                 break
             }
             const written = self.request(mem, @as(u64, head))

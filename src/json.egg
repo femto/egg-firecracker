@@ -167,6 +167,56 @@ fn find(s: []u8, key: str) i64 {
     return -1
 }
 
+// Whether every top-level member of the object s is named in names (keys
+// separated by spaces), as Firecracker refuses fields it does not know
+// where it does; false for no well-formed object.
+fn only(s: []u8, names: str) bool {
+    if (!check(s)) {
+        return false
+    }
+    var i = skip_blank(s, 0) + 1
+    i = skip_blank(s, i)
+    if (s[i] == '}') {
+        return true
+    }
+    while (true) {
+        const k_end = skip_string(s, i)
+        if (!named(names, s, i + 1, k_end - 1)) {
+            return false
+        }
+        var v = skip_blank(s, k_end)
+        v = skip_blank(s, v + 1)
+        i = skip_blank(s, skip_value(s, v, 0))
+        if (s[i] == '}') {
+            return true
+        }
+        i = skip_blank(s, i + 1)
+    }
+    return true
+}
+
+// Whether s[from..to] is one of the space-separated names.
+fn named(names: str, s: []u8, from: i64, to: i64) bool {
+    var start = 0
+    var i = 0
+    while (i <= @len(names)) {
+        if (i == @len(names) or names[i] == ' ') {
+            if (i - start == to - from) {
+                var j = 0
+                while (j < to - from and names[start + j] == s[from + j]) {
+                    j = j + 1
+                }
+                if (j == to - from) {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return false
+}
+
 fn same_bytes(s: []u8, at: i64, key: str) bool {
     var j = 0
     while (j < @len(key)) {
