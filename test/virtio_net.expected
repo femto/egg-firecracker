@@ -36,6 +36,7 @@ limited transmit of two: used 6 id 0 len 0
   frame: 72 bytes to the TAP; header flags 1, gso 1, gso_size 1448; frame first 3, last 62
 limited receive of two: 1 in, 110 bytes waiting, to be woken in 60 min (both ways the same hour)
   an hour on: 2 in, the second's first byte 50, waiting 0
+metrics: rx bytes 31808, packets 5; tx bytes 4694, packets 5; throttled rx 1, tx 1; dropped rx 2, tx 2
 before DRIVER_OK: rx used 0, kick 0
 a driver taking VERSION_1 alone: offload wanted 0
 DRIVER_OK brings the waiting frame in: used 1 id 0 len 72

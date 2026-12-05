@@ -82,7 +82,13 @@ const SUN_PATH_BSD = 104
 const MSG_NOSIGNAL_LINUX: i32 = 0x4000
 const MSG_DONTWAIT_LINUX: i32 = 0x40
 const F_SETFL: i32 = 4
+const F_GETPIPE_SZ: i32 = 1032
+const FIONREAD: u64 = 0x541B
 const O_NONBLOCK_LINUX: i32 = 0x800
+const O_NONBLOCK_BSD: i32 = 0x4
+const O_APPEND_LINUX: i32 = 0x400
+const O_APPEND_BSD: i32 = 0x8
+const SYS_DUP2 = 33
 const SYS_MADVISE = 28
 const MADV_DONTNEED = 4
 const SYS_POLL = 7
@@ -610,6 +616,66 @@ fn poll_fds(fds: Buf(u8), n: i64) i64 {
 // b to fd in one write, as a TAP device takes one frame per write.
 fn write_frame(fd: i32, b: Buf(u8)) bool {
     return write(fd, @bufPtr(b), @as(usize, @len(b))) == @len(b)
+}
+
+// A file or FIFO that is there already, opened to add lines to, as
+// Firecracker opens its log and metrics files: for reading too, as a FIFO
+// with no reader refuses an open for writing alone, and without blocking,
+// so that a full FIFO loses a line rather than stops the VMM.
+fn open_append(a: Allocator, path: str) !i32 {
+    var flags = O_RDWR | O_APPEND_LINUX | O_NONBLOCK_LINUX | O_CLOEXEC
+    if (!on_linux(a)) {
+        flags = O_RDWR | O_APPEND_BSD | O_NONBLOCK_BSD | O_CLOEXEC_BSD
+    }
+    return sys(open(a.cstr(path), flags, 0))
+}
+
+// Standard error made fd (dup2), for the VMM's messages to go to a log
+// file; whether it was. Linux only: elsewhere (the tests) it is not.
+fn redirect_stderr(a: Allocator, fd: i32) bool {
+    if (!on_linux(a)) {
+        return false
+    }
+    return syscall(SYS_DUP2, @as(i64, fd), 2, 0, 0) == 2
+}
+
+// A line to fd, opened without blocking (open_append), whole or not at
+// all, and never waiting: to a pipe (a FIFO), only when its free room
+// (its size, F_GETPIPE_SZ, less what waits in it, FIONREAD) holds the
+// line, so that a reader gone or stalled loses lines rather than stops
+// the VMM, and none is cut short; to a file, all of it, as a file never
+// makes a write wait. Whether the line went. Linux only.
+fn write_line(a: Allocator, fd: i32, b: []u8) bool {
+    if (!on_linux(a)) {
+        return false
+    }
+    const size = fcntl(fd, F_GETPIPE_SZ, 0)
+    if (size > 0) {
+        const queued = a.alloc(4, @as(u8, 0))
+        defer a.free(queued)
+        if (ioctl(fd, FIONREAD, @as(u64, @intFromPtr(@bufPtr(queued)))) < 0) {
+            return false
+        }
+        if (@len(b) > @as(i64, size) - @as(i64, le(queued[0..], 0, 4))) {
+            return false
+        }
+        return write(fd, @strPtr(b), @as(usize, @len(b))) == @len(b)
+    }
+    // A file never waits: a short write is only taken up again.
+    return write_text(fd, b)
+}
+
+// Text to fd, all of it or as much as it takes; whether all went.
+fn write_text(fd: i32, b: []u8) bool {
+    var done = 0
+    while (done < @len(b)) {
+        const n = write(fd, @ptrAdd(@strPtr(b), done), @as(usize, @len(b) - done))
+        if (n <= 0) {
+            return false
+        }
+        done = done + n
+    }
+    return true
 }
 
 fn close_file(fd: i32) void {

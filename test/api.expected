@@ -61,7 +61,7 @@ PUT /actions -> 400 {"fault_message": "SendCtrlAltDel needs the microVM running.
   (0 bytes wait for more)
 PATCH /vm -> 400 {"fault_message": "The microVM is not running."}
   (0 bytes wait for more)
-PUT /actions -> 400 {"fault_message": "action_type must be InstanceStart or SendCtrlAltDel."}
+PUT /actions -> 400 {"fault_message": "action_type must be InstanceStart, SendCtrlAltDel or FlushMetrics."}
   (0 bytes wait for more)
   drive 0: /fc/u.ext4, read-only false
   drive 1: /fc/data.ext4, read-only true
@@ -286,6 +286,40 @@ PATCH /drives/a -> 400 {"fault_message": "A token bucket's size must be from 0 t
 PATCH /drives/a -> 400 {"fault_message": "A rate limiter has bandwidth and ops, each at most once, and no other fields."}
   (0 bytes wait for more)
 PATCH /drives/a -> 400 {"fault_message": "A token bucket has size, refill_time and one_time_burst, each at most once, and no other fields."}
+  (0 bytes wait for more)
+PUT /actions -> 400 {"fault_message": "No metrics file is configured: PUT /metrics first."}
+  (0 bytes wait for more)
+PUT /logger -> 400 {"fault_message": "log_path is required."}
+  (0 bytes wait for more)
+PUT /logger -> 400 {"fault_message": "log_path cannot be opened: it must be a file or FIFO that is there."}
+  (0 bytes wait for more)
+PUT /logger -> 400 {"fault_message": "level must be Off, Error, Warning, Info, Debug or Trace."}
+  (0 bytes wait for more)
+PUT /logger -> 400 {"fault_message": "show_log_origin is not supported."}
+  (0 bytes wait for more)
+PUT /logger -> 400 {"fault_message": "Filtering the log by module is not supported."}
+  (0 bytes wait for more)
+PUT /logger -> 400 {"fault_message": "The logger takes log_path, level, show_level, show_log_origin and module, each once."}
+  (0 bytes wait for more)
+PUT /logger -> 204 
+  (0 bytes wait for more)
+logger: to apply true, level 2 (WARN 2), show_level true; until then the log's level 3 (INFO 3)
+PUT /metrics -> 400 {"fault_message": "metrics_path is required."}
+  (0 bytes wait for more)
+PUT /metrics -> 400 {"fault_message": "metrics_path cannot be opened: it must be a file or FIFO that is there."}
+  (0 bytes wait for more)
+PUT /metrics -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 400 {"fault_message": "FlushMetrics needs the microVM running."}
+  (0 bytes wait for more)
+PUT /boot-source -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 204 
+  (0 bytes wait for more)
+FlushMetrics: to carry out 5 (FLUSH 5)
+PUT /metrics -> 400 {"fault_message": "The requested operation is not supported after starting the microVM."}
   (0 bytes wait for more)
 PUT /boot-source -> 400 {"fault_message": "boot_args is too long: it must be shorter than 2048 bytes."}
   (0 bytes wait for more)

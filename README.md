@@ -130,7 +130,7 @@ From the host, `ssh -i ubuntu-24.04.id_rsa root@172.16.0.2` logs in.
 With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
-`/machine-config`, `/vsock`, `/balloon` and `/actions` with `InstanceStart` or `SendCtrlAltDel`,
+`/machine-config`, `/vsock`, `/balloon`, `/logger`, `/metrics` and `/actions` with `InstanceStart`, `SendCtrlAltDel` or `FlushMetrics`,
 `PATCH /vm`, `/balloon`, `/balloon/statistics`, `/drives/{id}` and
 `/network-interfaces/{id}`, `PUT /snapshot/create`,
 `PUT /snapshot/load`, and `GET /`, `/machine-config`, `/balloon` and
@@ -334,6 +334,23 @@ drive at 10 MiB/s reads 40 MiB in 3.0 s (the first 10 MiB at once), PATCHed to
 KiB in 2.0 s; a snapshot taken mid-read under a limit of 1 MiB/s, restored
 in another VMM with none, finishes the read.
 
+`PUT /logger` (`log_path`, `level`, `show_level`) and `PUT /metrics`
+(`metrics_path`) set up Firecracker's log and metrics, each a file or
+FIFO that must be there already. From the logger's answer on, the VMM's
+own messages go to its log, those within its level (Off, Error,
+Warning, Info, Debug, Trace), with `[INFO]` and the like before them when
+`show_level`; the guest's console stays on standard output.
+(`show_log_origin` and `module` are refused when set: this log has
+neither.) The metrics file gets a line of JSON every minute and at
+`PUT /actions` `FlushMetrics` (`src/metrics.egg`), with Firecracker's
+names: the time, then each counter since the line before, the drives'
+together (`block`) and each by its id (`block_rootfs`), the network
+interfaces' the same way (`net`, `net_eth0`), the vCPUs' exits, vsock's
+and the balloon's. The devices count as they go; the main thread takes
+them between exits to write the line and clear the counters, as it does
+for a snapshot. On Omarchy, a FlushMetrics after the guest read 20 MiB
+from a second drive gives `block_data` 20971520 `read_bytes`.
+
 ## Running
 
 Needs x86_64 Linux with KVM (`/dev/kvm` readable and writable) and a C
@@ -351,7 +368,7 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg` and `test/api.egg` need no KVM (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg` and `test/api.egg` need no KVM (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
 device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.

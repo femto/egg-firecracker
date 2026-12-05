@@ -1,0 +1,101 @@
+// Metrics, as Firecracker writes them (PUT /metrics): one JSON object per
+// line on the metrics file, every minute and at each FlushMetrics, each
+// counter what happened since the line before. A device keeps its
+// counters in a Counters, by index; the main thread, holding the devices
+// between exits, writes them out by the names of the device's kind and
+// clears them (devices.Devices.metrics).
+uses alloc
+const json = @import("json.egg")
+
+const SLOTS = 8
+
+// Counters by index, each a count since the last flush.
+const Counters = struct {
+    v: [8]u64
+
+    fn add(inout self: Counters, i: i64, n: u64) void {
+        self.v[i] = self.v[i] + n
+    }
+}
+
+fn zero() Counters {
+    return Counters{ .v = [8]u64{ 0, 0, 0, 0, 0, 0, 0, 0 } }
+}
+
+// The sum of two, as a group's total over its devices.
+fn sum(x: Counters, y: Counters) Counters {
+    var s = zero()
+    var i = 0
+    while (i < SLOTS) {
+        s.v[i] = x.v[i] + y.v[i]
+        i = i + 1
+    }
+    return s
+}
+
+// Each kind's counters, by index, as Firecracker names them; the names
+// separated by spaces.
+const BLOCK_READ = 0
+const BLOCK_WRITE = 1
+const BLOCK_READ_BYTES = 2
+const BLOCK_WRITE_BYTES = 3
+const BLOCK_FLUSH = 4
+const BLOCK_INVALID = 5
+const BLOCK_THROTTLED = 6
+const BLOCK_NAMES = "read_count write_count read_bytes write_bytes flush_count invalid_reqs_count rate_limiter_throttled_events"
+
+const NET_RX_BYTES = 0
+const NET_RX_PACKETS = 1
+const NET_TX_BYTES = 2
+const NET_TX_PACKETS = 3
+const NET_RX_THROTTLED = 4
+const NET_TX_THROTTLED = 5
+const NET_RX_DROPPED = 6
+const NET_TX_DROPPED = 7
+const NET_NAMES = "rx_bytes_count rx_packets_count tx_bytes_count tx_packets_count rx_rate_limiter_throttled tx_rate_limiter_throttled rx_dropped_count tx_dropped_count"
+
+const VCPU_IO_IN = 0
+const VCPU_IO_OUT = 1
+const VCPU_MMIO_READ = 2
+const VCPU_MMIO_WRITE = 3
+const VCPU_NAMES = "exit_io_in exit_io_out exit_mmio_read exit_mmio_write"
+
+const VSOCK_RX_PACKETS = 0
+const VSOCK_TX_PACKETS = 1
+const VSOCK_RX_BYTES = 2
+const VSOCK_TX_BYTES = 3
+const VSOCK_CONNS_ADDED = 4
+const VSOCK_CONNS_REMOVED = 5
+const VSOCK_NAMES = "rx_packets_count tx_packets_count rx_bytes_count tx_bytes_count conns_added conns_removed"
+
+const BALLOON_INFLATE = 0
+const BALLOON_DEFLATE = 1
+const BALLOON_STATS = 2
+const BALLOON_NAMES = "inflate_count deflate_count stats_updates_count"
+
+// "name": {"counter": n, ...} at the end of out, after a comma; names
+// gives the counters' names in order. name, which holds a drive's or
+// interface's id as configured, is written as a JSON string, escaped.
+fn group(a: Allocator, inout out: Buf(u8), name: []u8, names: str, c: Counters) void {
+    a.append_str(&out, ", ")
+    json.quote(a, &out, name)
+    a.append_str(&out, ": {")
+    var i = 0
+    var start = 0
+    var k = 0
+    while (k <= @len(names)) {
+        if (k == @len(names) or names[k] == ' ') {
+            if (i > 0) {
+                a.append_str(&out, ", ")
+            }
+            a.append_str(&out, "\"")
+            a.append_str(&out, names[start..k])
+            a.append_str(&out, "\": ")
+            a.append_int(&out, @as(i64, c.v[i]))
+            i = i + 1
+            start = k + 1
+        }
+        k = k + 1
+    }
+    a.append_str(&out, "}")
+}

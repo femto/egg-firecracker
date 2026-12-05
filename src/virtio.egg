@@ -12,6 +12,7 @@ uses fs, alloc
 const time = @import("std/time")
 const kvm = @import("kvm.egg")
 const limiter = @import("limiter.egg")
+const metrics = @import("metrics.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
 
@@ -45,6 +46,8 @@ const Blk = struct {
     read_only: bool
     // Its rate limiter.
     lim: limiter.Limiter
+    // What it did since the metrics were last written (metrics.BLOCK_*).
+    m: metrics.Counters
 
     // The device at slot (virtq.slot_base, virtq.slot_irq).
     fn init(disk: kvm.Disk, slot: i64, read_only: bool) Blk {
@@ -52,7 +55,7 @@ const Blk = struct {
         if (read_only) {
             features = features | F_BLK_RO
         }
-        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, features, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false, .read_only = read_only, .lim = limiter.Limiter.none() }
+        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, features, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false, .read_only = read_only, .lim = limiter.Limiter.none(), .m = metrics.zero() }
     }
 
     // Its transport and line, for a snapshot (state.egg): the disk, its
@@ -168,11 +171,15 @@ const Blk = struct {
             if (head < 0) {
                 break
             }
-            if (!self.lim.admit(self.data_len(mem, @as(u64, head)), now)) {
+            const bytes = self.data_len(mem, @as(u64, head))
+            if (!self.lim.admit(bytes, now)) {
                 self.t.qs[0].rewind(1)
+                self.m.add(metrics.BLOCK_THROTTLED, 1)
                 break
             }
-            const written = self.request(mem, @as(u64, head))
+            const done = self.request(mem, @as(u64, head))
+            self.count(mem, @as(u64, head), bytes, done.status)
+            const written = done.written
             if (!self.t.qs[0].push_used(mem, @as(u64, head), written)) {
                 return
             }
@@ -180,6 +187,25 @@ const Blk = struct {
         }
         if (served) {
             self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+        }
+    }
+
+    // A request done, counted by its kind once it went (metrics.BLOCK_*);
+    // one that failed, or was refused, as invalid, its bytes not counted.
+    fn count(inout self: Blk, mem: kvm.GuestMemory, head: u64, bytes: i64, status: u64) void {
+        const q = self.t.qs[0]
+        const c = q.chain(mem, head)
+        const kind = stream_le(q, mem, head, c.count, 0, 4) catch 0xffffffff
+        if (status != BLK_S_OK) {
+            self.m.add(metrics.BLOCK_INVALID, 1)
+        } else if (kind == T_IN) {
+            self.m.add(metrics.BLOCK_READ, 1)
+            self.m.add(metrics.BLOCK_READ_BYTES, @as(u64, bytes))
+        } else if (kind == T_OUT) {
+            self.m.add(metrics.BLOCK_WRITE, 1)
+            self.m.add(metrics.BLOCK_WRITE_BYTES, @as(u64, bytes))
+        } else if (kind == T_FLUSH) {
+            self.m.add(metrics.BLOCK_FLUSH, 1)
         }
     }
 
@@ -198,33 +224,35 @@ const Blk = struct {
         return @as(i64, n)
     }
 
-    // One request, from the descriptor chain at head; the number of bytes
-    // written into the guest's buffers. The chain is two byte streams,
-    // device-readable first, then device-writable: the readable stream
-    // holds the 16-byte header and, for a write, the data; the writable
-    // one the data of a read or the id, and the status byte last. However
-    // the driver cuts them into descriptors.
-    fn request(self: Blk, mem: kvm.GuestMemory, head: u64) u64 {
+    // One request, from the descriptor chain at head: how it went
+    // (status), and the number of bytes written into the guest's buffers
+    // (written, the used length; 0 with nowhere to put the status). The
+    // chain is two byte streams, device-readable first, then
+    // device-writable: the readable stream holds the 16-byte header and,
+    // for a write, the data; the writable one the data of a read or the
+    // id, and the status byte last. However the driver cuts them into
+    // descriptors.
+    fn request(self: Blk, mem: kvm.GuestMemory, head: u64) Outcome {
         const q = self.t.qs[0]
         const c = q.chain(mem, head)
         // Without a writable byte there is nowhere to say how it went.
         if (!c.ok or c.writable == 0) {
-            return 0
+            return Outcome.status_only(BLK_S_IOERR)
         }
         // Where the status goes, checked before any disk I/O: a request
         // done but never reported would be done again.
         const status_addr = q.stream_addr(mem, head, c.count, true, c.writable - 1)
         if (mem.offset(status_addr, 1) < 0) {
-            return 0
+            return Outcome.status_only(BLK_S_IOERR)
         }
         var result = Outcome.status_only(BLK_S_IOERR)
         if (c.ordered and c.readable >= REQ_HEADER) {
             result = self.handle(mem, head, c.count, c.readable, c.writable - 1)
         }
         mem.write_le(status_addr, 1, result.status) catch {
-            return 0
+            return Outcome.status_only(BLK_S_IOERR)
         }
-        return result.written + 1
+        return Outcome{ .status = result.status, .written = result.written + 1 }
     }
 
     // The request: its header from the readable stream; the data after

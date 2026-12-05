@@ -1,0 +1,5 @@
+{"utc_timestamp_ms": 1, "block": {"read_count": 3, "write_count": 3, "read_bytes": 8192, "write_bytes": 0, "flush_count": 0, "invalid_reqs_count": 0, "rate_limiter_throttled_events": 1}, "block_rootfs": {"read_count": 2, "write_count": 0, "read_bytes": 8192, "write_bytes": 0, "flush_count": 0, "invalid_reqs_count": 0, "rate_limiter_throttled_events": 0}, "balloon": {"inflate_count": 0, "deflate_count": 0, "stats_updates_count": 0}}
+an id needing escapes:, "block_a\"b\\c": {"read_count": 0, "write_count": 0, "read_bytes": 0, "write_bytes": 0, "flush_count": 0, "invalid_reqs_count": 0, "rate_limiter_throttled_events": 0}
+levels: 0 1 2 3 4 5; Verbose -1, empty -1
+at Warning: error true, warning true, info false; tags [[ERROR] ] [[INFO] ]
+Off: error false; the default: info true, debug false, tag []

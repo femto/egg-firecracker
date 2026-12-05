@@ -1,0 +1,36 @@
+// Metrics and the log, without a VMM: counters added and summed, a group
+// written as Firecracker's JSON names it; log levels by Firecracker's
+// names in any case, what each level lets through, and the level shown
+// before a message. Needs no KVM.
+uses io, alloc
+const metrics = @import("firecracker/metrics")
+const log = @import("firecracker/log")
+
+fn main(io: Io, a: Allocator) void {
+    var x = metrics.zero()
+    x.add(metrics.BLOCK_READ, 2)
+    x.add(metrics.BLOCK_READ_BYTES, 8192)
+    var y = metrics.zero()
+    y.add(metrics.BLOCK_READ, 1)
+    y.add(metrics.BLOCK_WRITE, 3)
+    y.add(metrics.BLOCK_THROTTLED, 1)
+    var out = a.concat("{\"utc_timestamp_ms\": 1", "")
+    defer a.free(out)
+    metrics.group(a, &out, "block", metrics.BLOCK_NAMES, metrics.sum(x, y))
+    metrics.group(a, &out, "block_rootfs", metrics.BLOCK_NAMES, x)
+    metrics.group(a, &out, "balloon", metrics.BALLOON_NAMES, metrics.zero())
+    a.append_str(&out, "}")
+    io.print(out)
+    // A drive whose id has a quote and a backslash: escaped in the name.
+    var odd = Buf(u8).empty
+    defer a.free(odd)
+    metrics.group(a, &odd, "block_a\"b\\c", metrics.BLOCK_NAMES, metrics.zero())
+    io.print("an id needing escapes:", odd)
+
+    io.print("levels: ", log.level("Off"), " ", log.level("error"), " ", log.level("WARNING"), " ", log.level("Info"), " ", log.level("debug"), " ", log.level("Trace"), "; Verbose ", log.level("Verbose"), ", empty ", log.level(""))
+    const warn = log.Log{ .level = log.WARN, .show_level = true }
+    io.print("at Warning: error ", warn.on(log.ERROR), ", warning ", warn.on(log.WARN), ", info ", warn.on(log.INFO), "; tags [", warn.tag(log.ERROR), "] [", warn.tag(log.INFO), "]")
+    const off = log.Log{ .level = log.OFF, .show_level = false }
+    const dflt = log.default()
+    io.print("Off: error ", off.on(log.ERROR), "; the default: info ", dflt.on(log.INFO), ", debug ", dflt.on(log.DEBUG), ", tag [", dflt.tag(log.INFO), "]")
+}
