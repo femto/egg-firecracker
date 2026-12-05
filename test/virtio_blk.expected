@@ -61,6 +61,13 @@ read-only: write sector 1: used 1 id 0 len 1, status 1, line true isr 1, after a
 read-only: read sector 1: used 2 id 0 len 513, status 0, line true isr 1, after ack false
 sector 1: first 171, last 171, 512 of 512 like the first
 read-only: flush: used 3 id 0 len 1, status 0, line true isr 1, after ack false
+features 1:512, status after FEATURES_OK 11
+queue max 256, ready 0
+ready 1, status 15
+limited, first: used 1 id 0 len 21, status 0, line true isr 1, after ack false
+limited, second: used 1, to be woken in 60 min, waiting true
+  half an hour on: used 1
+  an hour on: used 2, line true, to be woken 0
 locks: two read-only opens of one image: 4096 bytes each
   a writable open meanwhile: DiskInUse
   writable alone: open; a read-only open meanwhile: DiskInUse, another writable one: DiskInUse

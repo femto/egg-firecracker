@@ -29,6 +29,13 @@ receive into a readable buffer: used 4 id 4 len 0
   dropped 2, rx wanted with none left: false
 receive a 30000-byte segment into 4 x 8192: used 5 id 4 len 30012
   num_buffers 1, frame first 17, last 64, rx frames 3
+limited transmit of two: used 6 id 0 len 0
+  frame: 72 bytes to the TAP; header flags 1, gso 1, gso_size 1448; frame first 3, last 62
+  to be woken in 60 min; tx frames 4
+  an hour on: used 7 id 2 len 0
+  frame: 72 bytes to the TAP; header flags 1, gso 1, gso_size 1448; frame first 3, last 62
+limited receive of two: 1 in, 110 bytes waiting, to be woken in 60 min (both ways the same hour)
+  an hour on: 2 in, the second's first byte 50, waiting 0
 before DRIVER_OK: rx used 0, kick 0
 a driver taking VERSION_1 alone: offload wanted 0
 DRIVER_OK brings the waiting frame in: used 1 id 0 len 72

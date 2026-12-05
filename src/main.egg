@@ -30,6 +30,7 @@ const acpi = @import("acpi.egg")
 const vnet = @import("net.egg")
 const vsock = @import("vsock.egg")
 const balloon = @import("balloon.egg")
+const limiter = @import("limiter.egg")
 const virtq = @import("virtq.egg")
 const api = @import("api.egg")
 const i8042 = @import("i8042.egg")
@@ -148,6 +149,12 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
     var stopped = start_paused
     while (true) {
         var kind: i64 = 0
+        var target: i64 = 0
+        var index: i64 = 0
+        var set_rx = false
+        var rx = limiter.no_rates()
+        var set_tx = false
+        var tx = limiter.no_rates()
         var state_path = Buf(u8).empty
         defer a.free(state_path)
         var mem_path = Buf(u8).empty
@@ -158,6 +165,12 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
             }
             cmds => |c| {
                 kind = c.kind
+                target = c.target
+                index = c.index
+                set_rx = c.set_rx
+                rx = c.rx
+                set_tx = c.set_tx
+                tx = c.tx
                 a.append_str(&state_path, c.state_path)
                 a.append_str(&mem_path, c.mem_path)
                 c.deinit(a)
@@ -212,6 +225,17 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
             }
             snapshot.save(a, k, vm, cpus, mem, d, a.leak(state_path), a.leak(mem_path)) catch |e| {
                 a.append_str(&why, "The snapshot failed: ")
+                a.append_str(&why, @errorName(e))
+            }
+            back.send(d)
+        } else if (kind == api.RATES) {
+            // Running or paused: the devices taken between exits.
+            var d = turns.recv() orelse {
+                a.free(why)
+                return devices.FAILED
+            }
+            d.set_rates(a, target, index, set_rx, rx, set_tx, tx) catch |e| {
+                a.append_str(&why, "The rate limiter could not be set: ")
                 a.append_str(&why, @errorName(e))
             }
             back.send(d)
@@ -335,6 +359,28 @@ fn balloon_count(b: BalloonCfg) i64 {
     return 0
 }
 
+// The rate limiters configured: each drive's, in the drives' order, and
+// each interface's receive and transmit ones; none for one left out.
+const Limits = owned struct {
+    drives: Buf(limiter.Rates)
+    rx: Buf(limiter.Rates)
+    tx: Buf(limiter.Rates)
+
+    fn deinit(sink self: Limits, a: Allocator) void {
+        a.free(self.drives)
+        a.free(self.rx)
+        a.free(self.tx)
+        @forget(self)
+    }
+}
+
+fn rates_at(r: Buf(limiter.Rates), i: i64) limiter.Rates {
+    if (i < @len(r)) {
+        return r[i]
+    }
+    return limiter.no_rates()
+}
+
 // 1 with a vsock device (its socket's path given), 0 without.
 fn vsock_count(path: str) i64 {
     if (@len(path) > 0) {
@@ -450,6 +496,9 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     defer a.free(taps)
     const macs = cfg.macs(a)
     defer a.free(macs)
+    // Their rate limiters: each drive's, each interface's each way.
+    const lims = Limits{ .drives = cfg.drive_rates(a), .rx = cfg.iface_rates(a, true), .tx = cfg.iface_rates(a, false) }
+    defer lims.deinit(a)
     const mem_size = cfg.mem_mib * api.MIB
     const vcpus = cfg.vcpus
     const cfg_restoring = cfg.restoring
@@ -483,7 +532,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
         snap_mem = snap_mem_path
     }
     defer a.free(snap)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, lims, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume)
 }
 
 fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str) !void {
@@ -506,7 +555,9 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     const off = BalloonCfg{ .on = false, .deflate = false, .stats = false }
     const unused = balloon.Link.init(threads, a, 0, 0)
     defer unused.deinit(a)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, vcpus, MEM_SIZE, cmdline, none, "", true)
+    const lims = Limits{ .drives = Buf(limiter.Rates).empty, .rx = Buf(limiter.Rates).empty, .tx = Buf(limiter.Rates).empty }
+    defer lims.deinit(a)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, lims, vcpus, MEM_SIZE, cmdline, none, "", true)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
@@ -517,7 +568,7 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // read-only; taps and macs: the network interfaces' TAP devices and MACs.
 // Then vsock and the balloon (bcfg, its state shared with the API thread
 // in blink). They take the slots in that order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, lims: Limits, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
     const start = time.monotonic()
     const mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
 
@@ -553,7 +604,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     errdefer kvm.close_file(listener)
     errdefer kvm.close_file(vwake.r)
     errdefer kvm.close_file(vwake.w)
-    const opened = try open_devices(io, a, drives, read_only, taps, macs)
+    var opened = try open_devices(io, a, drives, read_only, taps, macs)
     // Past here nothing fails: the devices, and the channels and Atomics
     // made from here, go to the vCPU threads.
     // Each network interface's frames from its TAP device come on a
@@ -611,7 +662,40 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     // Kept open: steer takes the devices for a snapshot and gives them back.
     const give = turns.sender()
     defer give.close()
-    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, balloons, live, rx, rx_on, keys.clone(), kbd_on.clone())
+    // Each drive's and interface's rate limiters, and its timer thread,
+    // which raises its interrupt when a wait has passed (limiter.egg).
+    const now = time.monotonic()
+    var timers = Buf(limiter.Timer).empty
+    var b = 0
+    while (b < @len(opened.blks)) {
+        opened.blks[b].lim = limiter.Limiter.init(rates_at(lims.drives, b), now)
+        // The sender made before the thread starts: a channel with none
+        // reads as closed.
+        const waits = threads.channel(i64, 1)
+        const wake = waits.sender()
+        const woken = threads.atomic(0)
+        const deadline = threads.atomic(0)
+        threads.spawn(limiter.timer_loop, waits.clone(), woken.clone(), deadline.clone(), a, vm, opened.blks[b].irq, true).detach()
+        a.push(&timers, limiter.Timer.init(wake, woken, deadline))
+        waits.close()
+        b = b + 1
+    }
+    b = 0
+    while (b < @len(opened.nets)) {
+        opened.nets[b].rx_lim = limiter.Limiter.init(rates_at(lims.rx, b), now)
+        opened.nets[b].tx_lim = limiter.Limiter.init(rates_at(lims.tx, b), now)
+        // The sender made before the thread starts: a channel with none
+        // reads as closed.
+        const waits = threads.channel(i64, 1)
+        const wake = waits.sender()
+        const woken = threads.atomic(0)
+        const deadline = threads.atomic(0)
+        threads.spawn(limiter.timer_loop, waits.clone(), woken.clone(), deadline.clone(), a, vm, opened.nets[b].irq, false).detach()
+        a.push(&timers, limiter.Timer.init(wake, woken, deadline))
+        waits.close()
+        b = b + 1
+    }
+    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, balloons, timers, live, rx, rx_on, keys.clone(), kbd_on.clone())
     if (@len(snap) > 0) {
         d.restore(a, snap[0..]) catch |e| {
             io.eprint("[vmm] the snapshot's devices could not be restored: ", @errorName(e))

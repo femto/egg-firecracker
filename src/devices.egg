@@ -19,8 +19,13 @@ const balloon = @import("balloon.egg")
 const i8042 = @import("i8042.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
+const limiter = @import("limiter.egg")
 
 const CMOS_DATA = 0x71
+
+// What set_rates changes: a drive, or a network interface.
+const DRIVE = 1
+const IFACE = 2
 
 // What an exit did to the machine: nothing, or how it ended.
 const GOES_ON = 0
@@ -64,6 +69,9 @@ const Devices = owned struct {
     vsocks: Buf(vsock.Vsock)
     // The balloon, when there is one (balloon.egg).
     balloons: Buf(balloon.Balloon)
+    // Each drive's timer, then each interface's, for their rate limiters'
+    // waits (limiter.egg).
+    timers: Buf(limiter.Timer)
     // What the guest wrote to the console, up to its newline.
     line: Buf(u8)
     live: bool
@@ -77,13 +85,14 @@ const Devices = owned struct {
     keys: Atomic
     kbd_on: Atomic
 
-    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), sink vsocks: Buf(vsock.Vsock), sink balloons: Buf(balloon.Balloon), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
-        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .vsocks = vsocks, .balloons = balloons, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
+    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), sink vsocks: Buf(vsock.Vsock), sink balloons: Buf(balloon.Balloon), sink timers: Buf(limiter.Timer), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
+        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .vsocks = vsocks, .balloons = balloons, .timers = timers, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
     }
 
     // A snapshot's device state (state.egg) onto these devices, made as the
     // snapshot's were: the UART, the i8042, each drive and interface,
-    // vsock, its connections reset (Vsock.restored), and the balloon. A
+    // vsock, its connections reset (Vsock.restored), and the balloon; the
+    // requests and frames a rate limiter held on a ring, served. A
     // section that does not read whole, a queue whose rings are not in
     // guest memory, or another number of devices, refuses it. A drive whose
     // line was up has it raised again, as KVM's line levels are not in the
@@ -115,6 +124,13 @@ const Devices = owned struct {
             if (self.blks[i].raised) {
                 try self.vm.irq_line(a, self.blks[i].irq, 1)
             }
+            // Requests its rate limiter held on the ring when the snapshot
+            // was taken: served now, as no notify will come for them.
+            if (self.blks[i].t.driver_ok()) {
+                self.blks[i].serve(self.mem, time.monotonic())
+                self.timers[i].want(self.blks[i].wake_at(time.monotonic()))
+                try self.blk_line(a, i)
+            }
             i = i + 1
         }
         i = 0
@@ -124,6 +140,14 @@ const Devices = owned struct {
             self.nets[i].load(b, &r)
             if (s.len < 0 or !r.ok or r.pos != s.at + s.len or !rings_ok(self.nets[i].t, self.mem)) {
                 return error.BadState
+            }
+            // Frames its transmit limiter held on the ring, likewise.
+            if (self.nets[i].t.driver_ok()) {
+                self.nets[i].transmit_at(self.mem, a, time.monotonic())
+                self.timers[@len(self.blks) + i].want(self.nets[i].wake_at(time.monotonic()))
+                if (self.nets[i].take_irq()) {
+                    try self.vm.irq_pulse(a, self.nets[i].irq)
+                }
             }
             i = i + 1
         }
@@ -182,6 +206,7 @@ const Devices = owned struct {
         a.free(self.ports)
         a.free(self.vsocks)
         a.free(self.balloons)
+        a.free(self.timers)
         a.free(self.line)
         self.rx.close()
         self.rx_on.close()
@@ -300,11 +325,23 @@ const Devices = owned struct {
     // interrupt status, raised by a completion, lowered by the driver's
     // acknowledgement or a reset.
     fn blk_access(inout self: Devices, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit, i: i64) !void {
+        // The timer raised the line: so the line is up, whatever the drive
+        // last set, and is lowered below if there is nothing to say.
+        if (self.timers[i].woken.swap(0) == 1) {
+            self.blks[i].raised = true
+        }
+        self.blks[i].resume(self.mem, time.monotonic())
         if (exit.write) {
             self.blks[i].write(self.mem, exit.addr, exit.size, exit.data)
         } else {
             try vcpu.complete_read(exit, self.blks[i].read(exit.addr, exit.size))
         }
+        self.timers[i].want(self.blks[i].wake_at(time.monotonic()))
+        try self.blk_line(a, i)
+    }
+
+    // Drive i's line, set as its interrupt status says, when it changed.
+    fn blk_line(inout self: Devices, a: Allocator, i: i64) !void {
         const high = self.blks[i].line()
         if (high != self.blks[i].raised) {
             self.blks[i].raised = high
@@ -322,8 +359,28 @@ const Devices = owned struct {
         if (!exit.write) {
             try vcpu.complete_read(exit, v)
         }
+        self.timers[@len(self.blks) + i].want(self.nets[i].wake_at(time.monotonic()))
         if (self.nets[i].take_irq()) {
             try self.vm.irq_pulse(a, self.nets[i].irq)
+        }
+    }
+
+    // New rate limiters (PATCH), from the main thread: drive index's
+    // (target DRIVE, its rates in rx), or interface index's, each way
+    // given (set_rx, set_tx). What waited on the old ones goes now, as far
+    // as the new admit it, and the interrupt says so.
+    fn set_rates(inout self: Devices, a: Allocator, target: i64, index: i64, set_rx: bool, rx: limiter.Rates, set_tx: bool, tx: limiter.Rates) !void {
+        const now = time.monotonic()
+        if (target == DRIVE and index >= 0 and index < @len(self.blks)) {
+            self.blks[index].set_rates(self.mem, rx, now)
+            self.timers[index].want(self.blks[index].wake_at(now))
+            try self.blk_line(a, index)
+        } else if (target == IFACE and index >= 0 and index < @len(self.nets)) {
+            self.nets[index].set_rates(self.mem, a, &self.ports[index], set_rx, rx, set_tx, tx, now)
+            self.timers[@len(self.blks) + index].want(self.nets[index].wake_at(now))
+            if (self.nets[index].take_irq()) {
+                try self.vm.irq_pulse(a, self.nets[index].irq)
+            }
         }
     }
 

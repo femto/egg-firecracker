@@ -131,13 +131,16 @@ With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
 `/machine-config`, `/vsock`, `/balloon` and `/actions` with `InstanceStart` or `SendCtrlAltDel`,
-`PATCH /vm`, `/balloon` and `/balloon/statistics`, `PUT /snapshot/create`,
+`PATCH /vm`, `/balloon`, `/balloon/statistics`, `/drives/{id}` and
+`/network-interfaces/{id}`, `PUT /snapshot/create`,
 `PUT /snapshot/load`, and `GET /`, `/machine-config`, `/balloon` and
 `/balloon/statistics`,
 answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces, vsock and balloon, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
 While the guest runs the API still answers, and refuses configuration
-changes; `PATCH /vm`, `PATCH /balloon`, `PATCH /balloon/statistics` and `SendCtrlAltDel` act on the running guest. The
+changes; `PATCH /vm`, `PATCH /balloon`, `PATCH /balloon/statistics`,
+`PATCH /drives/{id}` and `PATCH /network-interfaces/{id}` (rate limiters)
+and `SendCtrlAltDel` act on the running guest. The
 requests are read by a small HTTP/1.1 reader and their bodies by a small
 JSON one (`src/json.egg`), as Egg's `std/http` would bring in socket
 headers that clash with the externs here:
@@ -307,6 +310,30 @@ MiB again. A snapshot of a guest of 1 GiB with 500 MiB in the balloon
 writes a memory file of 1 GiB that takes 228 MB on disk: the pages given
 back are zeros, left as holes.
 
+A drive's `rate_limiter`, and an interface's `rx_rate_limiter` and
+`tx_rate_limiter`, hold it to Firecracker's two token buckets
+(`src/limiter.egg`): `bandwidth` in bytes and `ops` in requests or
+frames, each with a `size`, a `refill_time` in ms to fill it from empty,
+and a `one_time_burst` spent first (`size` up to 2^32, unknown fields
+refused). A request a bucket cannot pay for
+stops the queue there, left on the ring (a frame from the TAP device
+waits in its port); the device's timer thread raises its interrupt at
+the earliest time one of its queues may go on, and the access that
+brings takes up where it stopped. A request larger than the bucket goes
+once it is full, leaving it in debt. `PATCH /drives/{id}` and `PATCH
+/network-interfaces/{id}` change a running device's limiters: the
+buckets given replace its own, `null` turns one or the whole limiter
+off, and what is left out stays. The API thread hands the change to the
+main thread, which sets it on the devices between exits before the PATCH
+is answered. Drive requests and transmitted frames a limiter held on a
+ring when a snapshot was taken are served once the guest is restored; a
+received frame it held is not in the snapshot, and is lost as one
+dropped on the wire. On Omarchy, a
+drive at 10 MiB/s reads 40 MiB in 3.0 s (the first 10 MiB at once), PATCHed to
+20 MiB/s 60 MiB in 2.0 s, and at 100 operations per second 300 reads of 4
+KiB in 2.0 s; a snapshot taken mid-read under a limit of 1 MiB/s, restored
+in another VMM with none, finishes the read.
+
 ## Running
 
 Needs x86_64 Linux with KVM (`/dev/kvm` readable and writable) and a C
@@ -324,7 +351,7 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg`, `test/balloon.egg` and `test/api.egg` need no KVM (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg` and `test/api.egg` need no KVM (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
 device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.

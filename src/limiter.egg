@@ -1,0 +1,311 @@
+// Rate limiters, as Firecracker's: a device's work held to two token
+// buckets, one of bytes (bandwidth) and one of operations (requests or
+// frames). A bucket holds up to size tokens and refills, evenly, from
+// empty to full in refill_time ms; one_time_burst tokens more are there
+// at the start, spent first and never refilled. A bucket of size 0 (or a
+// refill_time of 0) does not limit.
+//
+// A request takes its tokens from both buckets, or waits: the device
+// stops serving that queue, and asks its timer to wake it at the
+// earliest time any of its queues may go on (Timer.want); a thread of
+// its own (timer_loop) raises its interrupt then, and the guest's
+// interrupt handler touches the device, which takes up where it stopped. A request larger than a bucket goes once the bucket is full,
+// leaving it in debt, so that it waits as long as its size calls for.
+uses alloc, thread, fs
+const time = @import("std/time")
+const kvm = @import("kvm.egg")
+
+// The most a bucket may hold, and the longest refill: so that size times
+// a refill period in microseconds (refill) fits in a u64. A burst is
+// never multiplied, and may be larger.
+const SIZE_MAX: i64 = 4294967296          // 2^32
+const BURST_MAX: i64 = 1099511627776      // 2^40
+const REFILL_MS_MAX: i64 = 3600000        // an hour
+
+// A bucket's configuration, as the API takes it (rate_limiter's
+// bandwidth or ops).
+const Bucket = struct {
+    size: i64
+    burst: i64
+    refill_ms: i64
+}
+
+fn no_bucket() Bucket {
+    return Bucket{ .size = 0, .burst = 0, .refill_ms = 0 }
+}
+
+// A rate_limiter: its two buckets' configuration.
+const Rates = struct {
+    bandwidth: Bucket
+    ops: Bucket
+}
+
+fn no_rates() Rates {
+    return Rates{ .bandwidth = no_bucket(), .ops = no_bucket() }
+}
+
+fn limits(r: Rates) bool {
+    return active(r.bandwidth) or active(r.ops)
+}
+
+fn active(b: Bucket) bool {
+    return b.size > 0 and b.refill_ms > 0
+}
+
+// A bucket in use: its configuration, the tokens in it (below 0 in debt),
+// the burst left, and when it was last refilled (ns, monotonic).
+const Tokens = struct {
+    cfg: Bucket
+    tokens: i64
+    burst: i64
+    last: i64
+
+    fn init(cfg: Bucket, now: i64) Tokens {
+        return Tokens{ .cfg = cfg, .tokens = cfg.size, .burst = cfg.burst, .last = now }
+    }
+
+    // What has dripped in since last, up to full. Time passes only as it
+    // adds whole tokens, so that frequent looks do not lose it.
+    fn refill(inout self: Tokens, now: i64) void {
+        if (!active(self.cfg) or now <= self.last) {
+            return
+        }
+        if (self.tokens >= self.cfg.size) {
+            self.last = now
+            return
+        }
+        const period = @as(u64, self.cfg.refill_ms) * 1000
+        var us = @as(u64, (now - self.last) / 1000)
+        // Whole refills first: as many as it takes to be full, a bucket in
+        // debt needing more than one.
+        const whole = us / period
+        if (whole > 0) {
+            const need = @as(u64, (self.cfg.size - self.tokens + self.cfg.size - 1) / self.cfg.size)
+            if (whole >= need) {
+                self.tokens = self.cfg.size
+                self.last = now
+                return
+            }
+            self.tokens = self.tokens + @as(i64, whole) * self.cfg.size
+            self.last = self.last + @as(i64, whole * period) * 1000
+            us = us - whole * period
+        }
+        const added = @as(i64, us * @as(u64, self.cfg.size) / period)
+        if (added == 0) {
+            return
+        }
+        self.tokens = self.tokens + added
+        if (self.tokens >= self.cfg.size) {
+            self.tokens = self.cfg.size
+            self.last = now
+        } else {
+            // The time those tokens took, so the rest carries over.
+            us = @as(u64, added) * period / @as(u64, self.cfg.size)
+            self.last = self.last + @as(i64, us) * 1000
+        }
+    }
+
+    // What n needs of this bucket now: none, or so many tokens more than
+    // it holds (a request larger than the bucket needs it full).
+    fn short(self: Tokens, n: i64) i64 {
+        if (!active(self.cfg)) {
+            return 0
+        }
+        var need = n - self.burst
+        if (need <= 0) {
+            return 0
+        }
+        if (need > self.cfg.size) {
+            need = self.cfg.size
+        }
+        if (self.tokens >= need) {
+            return 0
+        }
+        return need - self.tokens
+    }
+
+    fn take(inout self: Tokens, n: i64) void {
+        if (!active(self.cfg)) {
+            return
+        }
+        var rest = n
+        if (self.burst > 0) {
+            var b = self.burst
+            if (b > rest) {
+                b = rest
+            }
+            self.burst = self.burst - b
+            rest = rest - b
+        }
+        self.tokens = self.tokens - rest
+    }
+
+    // How long until missing tokens have dripped in, in ms, at least 1.
+    fn wait_ms(self: Tokens, missing: i64) i64 {
+        const per = @as(u64, missing) * @as(u64, self.cfg.refill_ms)
+        var ms = @as(i64, per / @as(u64, self.cfg.size))
+        if (per % @as(u64, self.cfg.size) != 0) {
+            ms = ms + 1
+        }
+        if (ms < 1) {
+            ms = 1
+        }
+        return ms
+    }
+}
+
+// A device queue's limiter: both buckets, and until when (ns) it waits;
+// 0 when it does not.
+const Limiter = struct {
+    bandwidth: Tokens
+    ops: Tokens
+    until: i64
+
+    fn init(r: Rates, now: i64) Limiter {
+        return Limiter{ .bandwidth = Tokens.init(r.bandwidth, now), .ops = Tokens.init(r.ops, now), .until = 0 }
+    }
+
+    fn none() Limiter {
+        return Limiter.init(no_rates(), 0)
+    }
+
+    // Whether a request of bytes may go now: its tokens taken from both
+    // buckets; or not, nothing taken, and until set to when it may.
+    fn admit(inout self: Limiter, bytes: i64, now: i64) bool {
+        self.bandwidth.refill(now)
+        self.ops.refill(now)
+        const bw = self.bandwidth.short(bytes)
+        const op = self.ops.short(1)
+        if (bw == 0 and op == 0) {
+            self.bandwidth.take(bytes)
+            self.ops.take(1)
+            self.until = 0
+            return true
+        }
+        var ms: i64 = 0
+        if (bw > 0) {
+            ms = self.bandwidth.wait_ms(bw)
+        }
+        if (op > 0) {
+            const w = self.ops.wait_ms(op)
+            if (w > ms) {
+                ms = w
+            }
+        }
+        self.until = now + ms * 1000000
+        return false
+    }
+
+    // Whether it waits still at now.
+    fn waiting(self: Limiter, now: i64) bool {
+        return self.until > 0 and now < self.until
+    }
+
+    // The ms left to wait at now, at least 1.
+    fn left_ms(self: Limiter, now: i64) i64 {
+        const ms = (self.until - now + 999999) / 1000000
+        if (ms < 1) {
+            return 1
+        }
+        return ms
+    }
+
+    // When to be woken, while it waits at now; 0 when it does not.
+    fn due(self: Limiter, now: i64) i64 {
+        if (self.until > now) {
+            return self.until
+        }
+        return 0
+    }
+}
+
+// The earlier of two wake-up times, 0 for none.
+fn earliest(x: i64, y: i64) i64 {
+    if (x == 0 or (y != 0 and y < x)) {
+        return y
+    }
+    return x
+}
+
+// A device's wake-up: deadline, when its timer thread is to raise its
+// interrupt (ns, monotonic; 0 for none), set by the device to the
+// earliest time one of its queues may go on, and cleared by the thread as
+// it fires; a byte on tx when it changes, for the thread to look again.
+// woken, set once it has fired, for a device whose line is a level (a
+// drive) to know the line is up.
+const Timer = owned struct {
+    tx: Sender(i64)
+    woken: Atomic
+    deadline: Atomic
+
+    fn init(sink tx: Sender(i64), sink woken: Atomic, sink deadline: Atomic) Timer {
+        return Timer{ .tx = tx, .woken = woken, .deadline = deadline }
+    }
+
+    // The thread stops, firing nothing more: the deadline -1, then its
+    // sender closed, so that a wait it sleeps in ends at once.
+    fn deinit(sink self: Timer, a: Allocator) void {
+        self.deadline.store(-1)
+        self.tx.close()
+        self.woken.close()
+        self.deadline.close()
+        @forget(self)
+    }
+
+    // To be woken at the time given (ns; 0: not at all). A wait asked again, or one a new
+    // rate limiter replaced, moves the deadline, earlier or later; the
+    // thread is told without waiting, its channel holding at most the one
+    // byte it has yet to see.
+    fn want(self: Timer, at: i64) void {
+        if (self.deadline.swap(at) == at) {
+            return
+        }
+        select {
+            self.tx.send(1) => {}
+            timeout(0) => {}
+        }
+    }
+}
+
+// A timer thread: its interrupt raised when the deadline passes, an edge,
+// or for a level (a drive) the line up and then woken set, in that order,
+// so that the device's next access, which lowers a line with nothing to
+// say, comes after it. A change of deadline wakes it to look again; a
+// deadline of -1 (the devices gone, Timer.deinit) stops it, whatever it
+// waited for. A wait that ends a little early is only looked at again.
+fn timer_loop(sink rx: Receiver(i64), sink woken: Atomic, sink deadline: Atomic, a: Allocator, vm: kvm.Vm, irq: u64, level: bool) void {
+    defer rx.close()
+    defer woken.close()
+    defer deadline.close()
+    while (true) {
+        const d = deadline.load()
+        if (d < 0) {
+            return
+        }
+        if (d == 0) {
+            _ = rx.recv() orelse {
+                return
+            }
+            continue
+        }
+        const now = time.monotonic()
+        if (now < d) {
+            const ms = (d - now + 999999) / 1000000
+            _ = rx.recv_timeout(ms)
+            continue
+        }
+        if (deadline.compare_swap(d, 0) != d) {
+            continue
+        }
+        if (level) {
+            vm.irq_line(a, irq, 1) catch {
+                return
+            }
+            woken.store(1)
+        } else {
+            vm.irq_pulse(a, irq) catch {
+                return
+            }
+        }
+    }
+}

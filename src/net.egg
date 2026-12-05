@@ -23,9 +23,16 @@
 // vCPU thread puts them into the guest's receive buffers whenever the guest
 // touches the device, the interrupt handler's read of InterruptStatus
 // included. The interrupt is an edge, as in Firecracker.
+//
+// Each direction may have a rate limiter (limiter.egg). Transmit stops at
+// a frame it does not admit, left on the ring; receive at one, left
+// waiting in the port as one with no room is. Either takes up again at an
+// access once its wait has passed, which the interface's timer brings.
 // io: the TAP device's file, written as kvm.egg declares write.
 uses io, fs, alloc, thread
+const time = @import("std/time")
 const kvm = @import("kvm.egg")
+const limiter = @import("limiter.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
 
@@ -84,10 +91,13 @@ const NetDevice = struct {
     tx_frames: u64
     rx_frames: u64
     rx_dropped: u64
+    // Rate limiters, each way.
+    rx_lim: limiter.Limiter
+    tx_lim: limiter.Limiter
 
     // The device at slot (virtq.slot_base, virtq.slot_irq).
     fn init(tap: i32, mac: u64, slot: i64) NetDevice {
-        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0 }
+        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0, .rx_lim = limiter.Limiter.none(), .tx_lim = limiter.Limiter.none() }
     }
 
     // Its transport and what it has done, for a snapshot (state.egg):
@@ -178,6 +188,12 @@ const NetDevice = struct {
     // before each draining, so a frame that comes after one wakes the
     // guest (rx_loop), and once more at the end, as buffers may be gone.
     fn mmio(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort, addr: u64, size: i64, write: bool, data: u64) u64 {
+        const now = time.monotonic()
+        // Frames left on the transmit ring by its limiter, once it has
+        // waited.
+        if (self.tx_lim.until > 0 and self.t.driver_ok()) {
+            self.transmit_at(mem, a, now)
+        }
         set_kick(port.kick, self.wants_rx(mem))
         self.receive(mem, a, &port)
         var v: u64 = 0
@@ -235,13 +251,50 @@ const NetDevice = struct {
         }
     }
 
+    // New rate limiters (PATCH /network-interfaces), full; what waited on
+    // the old ones goes now, as far as they admit it.
+    fn set_rates(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort, set_rx: bool, rx: limiter.Rates, set_tx: bool, tx: limiter.Rates, now: i64) void {
+        if (set_rx) {
+            self.rx_lim = limiter.Limiter.init(rx, now)
+        }
+        if (set_tx) {
+            self.tx_lim = limiter.Limiter.init(tx, now)
+        }
+        if (self.t.driver_ok()) {
+            self.transmit_at(mem, a, now)
+            self.receive_at(mem, a, &port, now)
+        }
+    }
+
+    // When its timer is to wake it (limiter.Timer.want): the earlier of
+    // the times the two directions waiting at now may go on; 0 when
+    // neither waits.
+    fn wake_at(self: NetDevice, now: i64) i64 {
+        return limiter.earliest(self.rx_lim.due(now), self.tx_lim.due(now))
+    }
+
     // Every frame the guest has made available on the transmit queue, to
-    // the TAP device, each chain given back with nothing written.
+    // the TAP device, each chain given back with nothing written, while
+    // the transmit limiter admits them; one it does not is left on the
+    // ring.
     fn transmit(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator) void {
+        self.transmit_at(mem, a, time.monotonic())
+    }
+
+    fn transmit_at(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, now: i64) void {
         var done = false
-        while (true) {
+        while (!self.tx_lim.waiting(now)) {
             const head = self.t.qs[TXQ].pop(mem)
             if (head < 0) {
+                break
+            }
+            const c = self.t.qs[TXQ].chain(mem, @as(u64, head))
+            var bytes: i64 = 0
+            if (c.readable > HDR_LEN) {
+                bytes = @as(i64, c.readable - HDR_LEN)
+            }
+            if (!self.tx_lim.admit(bytes, now)) {
+                self.t.qs[TXQ].rewind(1)
                 break
             }
             if (self.send(mem, a, @as(u64, head))) {
@@ -291,20 +344,40 @@ const NetDevice = struct {
     // fit in the buffers out now waits in the port for more (a guest posts
     // them, and notifies, as it takes what came).
     fn receive(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort) void {
+        self.receive_at(mem, a, &port, time.monotonic())
+    }
+
+    // The same at now: a packet the receive limiter does not admit waits
+    // in the port, as one with no room does, until its wait has passed.
+    fn receive_at(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort, now: i64) void {
         var done = false
-        while (self.wants_rx(mem)) {
+        while (self.wants_rx(mem) and !self.rx_lim.waiting(now)) {
             var frame = @replace(&port.pending, Buf(u8).empty)
+            var paid = port.paid
             if (@len(frame) == 0) {
                 a.free(frame)
+                paid = false
                 frame = port.frames.recv_timeout(0) orelse {
                     break
                 }
             }
-            const r = self.deliver(mem, a, frame[0..])
-            if (r == NO_ROOM) {
+            var bytes: i64 = 0
+            if (@as(u64, @len(frame)) > HDR_LEN) {
+                bytes = @len(frame) - @as(i64, HDR_LEN)
+            }
+            if (!paid and !self.rx_lim.admit(bytes, now)) {
                 a.free(@replace(&port.pending, frame))
+                port.paid = false
                 break
             }
+            const r = self.deliver(mem, a, frame[0..])
+            if (r == NO_ROOM) {
+                // Admitted already: not charged again when it goes.
+                a.free(@replace(&port.pending, frame))
+                port.paid = true
+                break
+            }
+            port.paid = false
             a.free(frame)
             if (r == DELIVERED) {
                 self.rx_frames = self.rx_frames + 1
@@ -449,9 +522,11 @@ const RxPort = owned struct {
     kick: Atomic
     gone: Atomic
     pending: Buf(u8)
+    // The frame waiting was admitted by the receive limiter already.
+    paid: bool
 
     fn init(sink frames: Receiver(Buf(u8)), sink kick: Atomic, sink gone: Atomic) RxPort {
-        return RxPort{ .frames = frames, .kick = kick, .gone = gone, .pending = Buf(u8).empty }
+        return RxPort{ .frames = frames, .kick = kick, .gone = gone, .pending = Buf(u8).empty, .paid = false }
     }
 
     // Frames waiting are freed; rx_loop may send more after, but its own

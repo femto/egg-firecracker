@@ -222,6 +222,71 @@ PATCH /balloon/statistics -> 204
 PATCH reached the device: target 16384 pages, interval 1 s, interrupt to raise true
 GET /balloon/statistics -> 200 {"target_pages": 16384, "actual_pages": 16384, "target_mib": 64, "actual_mib": 64}
   (0 bytes wait for more)
+PUT /drives/a -> 400 {"fault_message": "A rate limiter must be an object of bandwidth and ops."}
+  (0 bytes wait for more)
+PUT /drives/a -> 400 {"fault_message": "A token bucket needs size and refill_time."}
+  (0 bytes wait for more)
+PUT /drives/a -> 400 {"fault_message": "A token bucket's size must be from 0 to 2^32."}
+  (0 bytes wait for more)
+PUT /drives/a -> 400 {"fault_message": "A token bucket's refill_time must be from 0 to 3600000 ms."}
+  (0 bytes wait for more)
+PUT /drives/a -> 400 {"fault_message": "A token bucket must be an object of size, refill_time and one_time_burst, integers."}
+  (0 bytes wait for more)
+PUT /drives/root -> 204 
+  (0 bytes wait for more)
+PUT /drives/a -> 204 
+  (0 bytes wait for more)
+PUT /network-interfaces/eth0 -> 400 {"fault_message": "A rate limiter must be an object of bandwidth and ops."}
+  (0 bytes wait for more)
+PUT /network-interfaces/eth0 -> 204 
+  (0 bytes wait for more)
+rates: drive 1 (a, after the root) bandwidth 1048576 per 100 ms, burst 4096, limits true; the root limits false; eth0 receive ops 1000 per 1000 ms
+PATCH /drives/a -> 400 {"fault_message": "PATCH is for a running microVM: PUT the drive before the start."}
+  (0 bytes wait for more)
+PUT /boot-source -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 204 
+  (0 bytes wait for more)
+PATCH /drives/a -> 400 {"fault_message": "The drive_id in the body must be the one in the path."}
+  (0 bytes wait for more)
+PATCH /drives/b -> 400 {"fault_message": "No drive has that drive_id."}
+  (0 bytes wait for more)
+PATCH /drives/a -> 400 {"fault_message": "Changing path_on_host is not supported."}
+  (0 bytes wait for more)
+PATCH /drives/a -> 204 
+  (0 bytes wait for more)
+PATCH /drives/a: to carry out 4 (RATES 4), drive 1 index 1, ops 10, bandwidth limits true
+PATCH /network-interfaces/eth0 -> 204 
+  (0 bytes wait for more)
+PATCH /network-interfaces/eth0: target 2 index 0, receive given false, transmit given true bandwidth 125000
+PATCH /network-interfaces/eth9 -> 400 {"fault_message": "No network interface has that iface_id."}
+  (0 bytes wait for more)
+PATCH /drives/a -> 204 
+  (0 bytes wait for more)
+PATCH /drives/a -> 204 
+  (0 bytes wait for more)
+  ops alone: bandwidth kept 4096, ops 20
+PATCH /drives/a -> 204 
+  (0 bytes wait for more)
+  bandwidth null: bandwidth 0, ops kept 20
+PATCH /drives/a -> 204 
+  (0 bytes wait for more)
+  limiter null: limits false
+PATCH /drives/a -> 204 
+  (0 bytes wait for more)
+PATCH /network-interfaces/eth0 -> 204 
+  (0 bytes wait for more)
+  eth0 receive: ops kept 1000, bandwidth 1000; transmit given false
+PATCH /drives/a -> 400 {"fault_message": "A rate limiter has bandwidth and ops, each at most once, and no other fields."}
+  (0 bytes wait for more)
+PATCH /drives/a -> 400 {"fault_message": "A token bucket has size, refill_time and one_time_burst, each at most once, and no other fields."}
+  (0 bytes wait for more)
+PATCH /drives/a -> 400 {"fault_message": "A token bucket's size must be from 0 to 2^32."}
+  (0 bytes wait for more)
+PATCH /drives/a -> 400 {"fault_message": "A rate limiter has bandwidth and ops, each at most once, and no other fields."}
+  (0 bytes wait for more)
+PATCH /drives/a -> 400 {"fault_message": "A token bucket has size, refill_time and one_time_burst, each at most once, and no other fields."}
+  (0 bytes wait for more)
 PUT /boot-source -> 400 {"fault_message": "boot_args is too long: it must be shorter than 2048 bytes."}
   (0 bytes wait for more)
 PUT /boot-source -> 204 
