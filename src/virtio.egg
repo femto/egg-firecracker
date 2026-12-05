@@ -5,9 +5,13 @@
 //
 // Requests are served when the guest writes QueueNotify, while its vCPU
 // waits on that exit; the interrupt status then says so, and the VMM holds
-// the line high while it does.
+// the line high while it does. With a rate limiter (limiter.egg), serving
+// stops at a request it does not admit, and takes up again at an access
+// once its wait has passed (resume), which the drive's timer brings.
 uses fs, alloc
+const time = @import("std/time")
 const kvm = @import("kvm.egg")
+const limiter = @import("limiter.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
 
@@ -39,6 +43,10 @@ const Blk = struct {
     raised: bool
     // Offered as read-only (VIRTIO_BLK_F_RO), and writes refused.
     read_only: bool
+    // Its rate limiter; the ms to wait it asked for, for the timer
+    // (take_wake), 0 for none.
+    lim: limiter.Limiter
+    wake_ms: i64
 
     // The device at slot (virtq.slot_base, virtq.slot_irq).
     fn init(disk: kvm.Disk, slot: i64, read_only: bool) Blk {
@@ -46,7 +54,7 @@ const Blk = struct {
         if (read_only) {
             features = features | F_BLK_RO
         }
-        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, features, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false, .read_only = read_only }
+        return Blk{ .disk = disk, .t = virtq.Transport.init(DEVICE_BLOCK, features, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raised = false, .read_only = read_only, .lim = limiter.Limiter.none(), .wake_ms = 0 }
     }
 
     // Its transport and line, for a snapshot (state.egg): the disk, its
@@ -125,17 +133,48 @@ const Blk = struct {
             return
         }
         if (self.t.write(mem, off, v) == 0) {
-            self.serve(mem)
+            self.serve(mem, time.monotonic())
         }
     }
 
+    // Requests left waiting on the rate limiter, served once its wait has
+    // passed at now.
+    fn resume(inout self: Blk, mem: kvm.GuestMemory, now: i64) void {
+        if (self.lim.until > 0 and !self.lim.waiting(now) and self.t.driver_ok()) {
+            self.serve(mem, now)
+        }
+    }
+
+    // A new rate limiter (PATCH /drives), full; requests waiting on the
+    // old one served now, as far as it admits them.
+    fn set_rates(inout self: Blk, mem: kvm.GuestMemory, r: limiter.Rates, now: i64) void {
+        self.lim = limiter.Limiter.init(r, now)
+        if (self.t.driver_ok()) {
+            self.serve(mem, now)
+        }
+    }
+
+    // The wait the limiter asked for, taken.
+    fn take_wake(inout self: Blk) i64 {
+        const w = self.wake_ms
+        self.wake_ms = 0
+        return w
+    }
+
     // Every request the guest has made available, each answered in the
-    // used ring; the interrupt status then says so.
-    fn serve(inout self: Blk, mem: kvm.GuestMemory) void {
+    // used ring, while the rate limiter admits them; the interrupt status
+    // then says so. One it does not is left on the ring, and the wait asked
+    // for.
+    fn serve(inout self: Blk, mem: kvm.GuestMemory, now: i64) void {
         var served = false
-        while (true) {
+        while (!self.lim.waiting(now)) {
             const head = self.t.qs[0].pop(mem)
             if (head < 0) {
+                break
+            }
+            if (!self.lim.admit(self.data_len(mem, @as(u64, head)), now)) {
+                self.t.qs[0].rewind(1)
+                self.wake_ms = self.lim.left_ms(now)
                 break
             }
             const written = self.request(mem, @as(u64, head))
@@ -147,6 +186,21 @@ const Blk = struct {
         if (served) {
             self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
         }
+    }
+
+    // The bytes a request moves, for the rate limiter: what its readable
+    // stream holds past the header (a write) and its writable one before
+    // the status byte (a read).
+    fn data_len(self: Blk, mem: kvm.GuestMemory, head: u64) i64 {
+        const c = self.t.qs[0].chain(mem, head)
+        var n: u64 = 0
+        if (c.readable > REQ_HEADER) {
+            n = c.readable - REQ_HEADER
+        }
+        if (c.writable > 1) {
+            n = n + c.writable - 1
+        }
+        return @as(i64, n)
     }
 
     // One request, from the descriptor chain at head; the number of bytes

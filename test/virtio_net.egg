@@ -10,6 +10,8 @@ allow unsafe
 const kvm = @import("firecracker/kvm")
 const virtq = @import("firecracker/virtq")
 const vnet = @import("firecracker/net")
+const limiter = @import("firecracker/limiter")
+const time = @import("std/time")
 
 const MEM = 0x100000
 const N: u64 = 8
@@ -251,6 +253,39 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     n.receive(mem, a, &port)
     try used(io, mem, RX_USED, "receive a 30000-byte segment into 4 x 8192")
     io.print("  num_buffers ", try mem.read_le(0x40000 + 10, 2), ", frame first ", try mem.read_le(0x40000 + 12, 1), ", last ", try mem.read_le(0x40000 + 12 + 29999, 1), ", rx frames ", n.rx_frames)
+
+    // Rate limiters, one frame an hour each way: the second frame to send
+    // left on the ring, the second to receive left in the port, and a
+    // wait asked for; both go once the hour has passed.
+    const hourly = limiter.Rates{ .bandwidth = limiter.no_bucket(), .ops = limiter.Bucket{ .size = 1, .burst = 0, .refill_ms = 3600000 } }
+    const t0 = time.monotonic()
+    n.set_rates(mem, a, &port, true, hourly, true, hourly, t0)
+    try desc(mem, TX_DESC, 0, TX_BUF, 12, F_NEXT, 1)
+    try desc(mem, TX_DESC, 1, TX_BUF + 12, 60, 0, 0)
+    try desc(mem, TX_DESC, 2, TX_BUF, 72, 0, 0)
+    try offer(mem, TX_AVAIL, 0)
+    try offer(mem, TX_AVAIL, 2)
+    n.transmit_at(mem, a, t0)
+    try used(io, mem, TX_USED, "limited transmit of two")
+    sent(io, a, pipe, "  frame")
+    const tx_wait = n.take_wake()
+    io.print("  a wait of ", (tx_wait + 59999) / 60000, " min; tx frames ", n.tx_frames)
+    n.transmit_at(mem, a, t0 + 3601000000000)
+    try used(io, mem, TX_USED, "  an hour on")
+    sent(io, a, pipe, "  frame")
+    try desc(mem, RX_DESC, 0, RX_BUF, 1526, F_WRITE, 0)
+    try desc(mem, RX_DESC, 1, RX_BUF + 0x1000, 1526, F_WRITE, 0)
+    try offer(mem, RX_AVAIL, 0)
+    try offer(mem, RX_AVAIL, 1)
+    tx.send(packet(a, 98, 40))
+    tx.send(packet(a, 98, 50))
+    const before = n.rx_frames
+    n.receive_at(mem, a, &port, t0)
+    io.print("limited receive of two: ", n.rx_frames - before, " in, ", @len(port.pending), " bytes waiting, a wait of ", (n.take_wake() + 59999) / 60000, " min")
+    n.receive_at(mem, a, &port, t0 + 3601000000000)
+    io.print("  an hour on: ", n.rx_frames - before, " in, the second's first byte ", try mem.read_le(RX_BUF + 0x1000 + 12, 1), ", waiting ", @len(port.pending))
+    n.set_rates(mem, a, &port, true, limiter.no_rates(), true, limiter.no_rates(), t0)
+    _ = n.take_irq()
 
     // Through the VMM's way in (mmio): buffers posted and a frame come
     // before DRIVER_OK; the write of DRIVER_OK itself brings the frame in.

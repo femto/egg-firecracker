@@ -8,6 +8,8 @@ allow unsafe
 const kvm = @import("firecracker/kvm")
 const virtio = @import("firecracker/virtio")
 const virtq = @import("firecracker/virtq")
+const limiter = @import("firecracker/limiter")
+const time = @import("std/time")
 
 const MEM = 0x100000
 const DISK = 65536
@@ -361,6 +363,29 @@ fn main(io: Io, a: Allocator) !void {
     try header(mem, 4, 0)
     try desc(mem, 0, HDR, 16, F_NEXT, 2)
     try submit(io, &r, mem, "read-only: flush", 0)
+
+    // A drive limited to one request an hour: the first served, the second
+    // left on the ring and a wait asked for; served once the wait has
+    // passed (resume, the clock moved on).
+    var lim = virtio.Blk.init(try kvm.Disk.temp(a, DISK), 0, false)
+    defer lim.disk.close()
+    try mem.write_le(AVAIL + 2, 2, 0)
+    try mem.write_le(USED + 2, 2, 0)
+    start(io, &lim, mem, true)
+    const t0 = time.monotonic()
+    lim.set_rates(mem, limiter.Rates{ .bandwidth = limiter.no_bucket(), .ops = limiter.Bucket{ .size = 1, .burst = 0, .refill_ms = 3600000 } }, t0)
+    try header(mem, 8, 0)
+    try desc(mem, 0, HDR, 16, F_NEXT, 1)
+    try desc(mem, 1, DATA, 20, F_NEXT | F_WRITE, 2)
+    try desc(mem, 2, STATUS, 1, F_WRITE, 0)
+    try submit(io, &lim, mem, "limited, first", 0)
+    try quiet(&lim, mem, 0)
+    const wait = lim.take_wake()
+    io.print("limited, second: used ", try mem.read_le(USED + 2, 2), ", a wait asked of ", (wait + 59999) / 60000, " min, waiting ", lim.lim.waiting(t0))
+    lim.resume(mem, t0 + 1800000000000)
+    io.print("  half an hour on: used ", try mem.read_le(USED + 2, 2))
+    lim.resume(mem, t0 + 3601000000000)
+    io.print("  an hour on: used ", try mem.read_le(USED + 2, 2), ", line ", lim.line(), ", no wait asked ", lim.take_wake() == 0)
 
     // The locks on an image file: read-only opens share it, a writable one
     // has it alone, either way round.

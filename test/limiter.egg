@@ -1,0 +1,61 @@
+// Rate limiters' token buckets, on a clock the test keeps: a bucket spent
+// and refilled evenly, fractions of a token carried; a burst spent first,
+// never refilled; a request larger than the bucket let through once it is
+// full, its debt waited out; both buckets at once, nothing taken when one
+// refuses; and a bucket of size 0 limiting nothing. Needs no KVM.
+uses io
+const limiter = @import("firecracker/limiter")
+
+const MS: i64 = 1000000
+
+fn b(size: i64, burst: i64, refill_ms: i64) limiter.Bucket {
+    return limiter.Bucket{ .size = size, .burst = burst, .refill_ms = refill_ms }
+}
+
+fn main(io: Io) void {
+    // 10 operations per 100 ms.
+    var ops = limiter.Limiter.init(limiter.Rates{ .bandwidth = limiter.no_bucket(), .ops = b(10, 0, 100) }, 0)
+    var n = 0
+    while (ops.admit(0, 0)) {
+        n = n + 1
+    }
+    io.print("10 ops per 100 ms: ", n, " at once, then wait ", ops.left_ms(0), " ms")
+    io.print("  at 5 ms: waiting ", ops.waiting(5 * MS), "; at 10 ms: admitted ", ops.admit(0, 10 * MS), ", again ", ops.admit(0, 10 * MS))
+    // 3 ms at a time: a token is 10 ms, so the fractions add up.
+    var t = 10 * MS
+    var got = 0
+    while (t < 70 * MS) {
+        t = t + 3 * MS
+        if (ops.admit(0, t)) {
+            got = got + 1
+        }
+    }
+    io.print("  looked at every 3 ms for 60 ms: ", got, " admitted (6 tokens' worth)")
+    io.print("  a second later: ", count(&ops, 2000 * MS), " at once (full, no more)")
+
+    // 1 MiB per second, with a burst of 1 MiB more.
+    var bw = limiter.Limiter.init(limiter.Rates{ .bandwidth = b(1048576, 1048576, 1000), .ops = limiter.no_bucket() }, 0)
+    io.print("1 MiB/s, burst 1 MiB: 1.5 MiB ", bw.admit(1572864, 0), ", 0.5 MiB ", bw.admit(524288, 0), ", 1 byte more ", bw.admit(1, 0), ", wait ", bw.left_ms(0), " ms")
+    io.print("  at 500 ms: 512 KiB ", bw.admit(524288, 500 * MS), ", then 1 byte ", bw.admit(1, 500 * MS))
+
+    // A request of 4 MiB through a 1 MiB bucket: once full, into debt.
+    var big = limiter.Limiter.init(limiter.Rates{ .bandwidth = b(1048576, 0, 1000), .ops = limiter.no_bucket() }, 0)
+    io.print("4 MiB through a 1 MiB/s bucket: ", big.admit(4194304, 0), "; then 1 KiB ", big.admit(1024, 0), ", wait ", big.left_ms(0), " ms (3 s of debt and the KiB)")
+    io.print("  at 3 s, the debt just paid: ", big.admit(1024, 3000 * MS), "; at 3.001 s: ", big.admit(1024, 3001 * MS))
+
+    // Both: 100 bytes per second, 2 ops per second; a refusal takes none.
+    var both = limiter.Limiter.init(limiter.Rates{ .bandwidth = b(100, 0, 1000), .ops = b(2, 0, 1000) }, 0)
+    io.print("100 B and 2 ops per second: 60 B ", both.admit(60, 0), ", 60 B ", both.admit(60, 0), " (wait ", both.left_ms(0), " ms), 40 B ", both.admit(40, 0), ", 0 B ", both.admit(0, 0), " (ops spent, wait ", both.left_ms(0), " ms)")
+
+    var none = limiter.Limiter.init(limiter.no_rates(), 0)
+    io.print("no limits: ", count(&none, 0) >= 1000, ", limits ", limiter.limits(limiter.no_rates()), "; size 5, refill 0: limits ", limiter.limits(limiter.Rates{ .bandwidth = b(5, 0, 0), .ops = limiter.no_bucket() }))
+}
+
+// How many operations go at now, at most 1000.
+fn count(inout l: limiter.Limiter, now: i64) i64 {
+    var n = 0
+    while (n < 1000 and l.admit(0, now)) {
+        n = n + 1
+    }
+    return n
+}

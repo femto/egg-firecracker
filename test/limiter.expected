@@ -1,0 +1,10 @@
+10 ops per 100 ms: 10 at once, then wait 10 ms
+  at 5 ms: waiting true; at 10 ms: admitted true, again false
+  looked at every 3 ms for 60 ms: 6 admitted (6 tokens' worth)
+  a second later: 10 at once (full, no more)
+1 MiB/s, burst 1 MiB: 1.5 MiB true, 0.5 MiB true, 1 byte more false, wait 1 ms
+  at 500 ms: 512 KiB true, then 1 byte false
+4 MiB through a 1 MiB/s bucket: true; then 1 KiB false, wait 3001 ms (3 s of debt and the KiB)
+  at 3 s, the debt just paid: false; at 3.001 s: true
+100 B and 2 ops per second: 60 B true, 60 B false (wait 200 ms), 40 B true, 0 B false (ops spent, wait 500 ms)
+no limits: true, limits false; size 5, refill 0: limits false
