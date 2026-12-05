@@ -9,6 +9,7 @@
 //     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib
 //     PUT /actions                     action_type: InstanceStart,
 //                                      SendCtrlAltDel
+//     PUT /vsock                       guest_cid, uds_path
 //     PATCH /vm                        state: Paused, Resumed
 //     PUT /snapshot/create             snapshot_path, mem_file_path,
 //                                      snapshot_type: Full (paused)
@@ -27,6 +28,7 @@ const vnet = @import("net.egg")
 const virtq = @import("virtq.egg")
 const snapshot = @import("snapshot.egg")
 const virtio = @import("virtio.egg")
+const vsock = @import("vsock.egg")
 
 // A request, head and body, is no longer than this.
 const MAX_REQUEST = 65536
@@ -98,9 +100,13 @@ const Config = owned struct {
     snap_mem: Buf(u8)
     // Started from a snapshot (PUT /snapshot/load): its files.
     restoring: bool
+    // A vsock device (PUT /vsock): the guest's CID and the host's socket;
+    // none while the path is empty.
+    vsock_cid: u64
+    vsock_path: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -113,6 +119,7 @@ const Config = owned struct {
         a.free(self.ifaces)
         a.free(self.snap_state)
         a.free(self.snap_mem)
+        a.free(self.vsock_path)
         @forget(self)
     }
 
@@ -218,7 +225,11 @@ const Config = owned struct {
 
     // Whether another device would take one slot too many.
     fn full(self: Config) bool {
-        return @len(self.drives) + @len(self.ifaces) >= virtq.SLOTS
+        var n = @len(self.drives) + @len(self.ifaces)
+        if (@len(self.vsock_path) > 0) {
+            n = n + 1
+        }
+        return n >= virtq.SLOTS
     }
 }
 
@@ -448,7 +459,7 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     if (m != "PUT") {
         return unknown(a, req)
     }
-    const known = p == "/boot-source" or p == "/machine-config" or p == "/actions" or under(p, "/drives/") or under(p, "/network-interfaces/")
+    const known = p == "/boot-source" or p == "/machine-config" or p == "/actions" or p == "/vsock" or under(p, "/drives/") or under(p, "/network-interfaces/")
     if (!known) {
         return unknown(a, req)
     }
@@ -469,6 +480,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     }
     if (under(p, "/drives/")) {
         return drive(a, &cfg, p[@len("/drives/")..], req.body)
+    }
+    if (p == "/vsock") {
+        return vsock_device(a, &cfg, req.body)
     }
     return interface(a, &cfg, p[@len("/network-interfaces/")..], req.body)
 }
@@ -584,7 +598,7 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives and network interfaces are at most 19 together.")
+        return fault(a, "Drives, network interfaces and vsock are at most 19 together.")
     }
     const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root, .read_only = ro_now }
     if (at >= 0) {
@@ -638,7 +652,7 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives and network interfaces are at most 19 together.")
+        return fault(a, "Drives, network interfaces and vsock are at most 19 together.")
     }
     const f = Iface{ .id = a.concat(iface_id, ""), .tap = a.concat(tap, ""), .mac = mac }
     if (at >= 0) {
@@ -697,6 +711,9 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (@len(state_path) == 0 or @len(mem_path) == 0 or state_path == mem_path) {
         return fault(a, "snapshot_path and mem_file_path must be two files.")
     }
+    if (@len(cfg.vsock_path) > 0) {
+        return fault(a, "Snapshots of a microVM with vsock are not supported yet.")
+    }
     if (!cfg.paused) {
         return fault(a, "The microVM must be paused for a snapshot: PATCH /vm first.")
     }
@@ -715,6 +732,9 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
 fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (cfg.started) {
         return fault(a, "The microVM is already running.")
+    }
+    if (@len(cfg.vsock_path) > 0) {
+        return fault(a, "Snapshots of a microVM with vsock are not supported yet.")
     }
     const state_path = (json.string(a, body, "snapshot_path") catch {
         return fault(a, "snapshot_path must be a string.")
@@ -776,6 +796,39 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     cfg.restoring = true
     cfg.paused = !resume
     cfg.started = true
+    return done()
+}
+
+// PUT /vsock: the vsock device, as Firecracker takes it: the guest's CID
+// (3 and up: 0 to 2 are taken), and the Unix socket on the host that
+// programs connect to (and, with "_PORT" after it, the ones the guest's
+// connections go to). Again, it replaces the one before.
+fn vsock_device(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    const cid = (json.int(body, "guest_cid") catch {
+        return fault(a, "guest_cid must be an integer.")
+    }) orelse {
+        return fault(a, "guest_cid is required.")
+    }
+    const path = (json.string(a, body, "uds_path") catch {
+        return fault(a, "uds_path must be a string.")
+    }) orelse {
+        return fault(a, "uds_path is required.")
+    }
+    defer a.free(path)
+    if (cid < 3 or cid > 0xffffffff) {
+        return fault(a, "guest_cid must be from 3 to 4294967295.")
+    }
+    if (@len(path) == 0) {
+        return fault(a, "uds_path must not be empty.")
+    }
+    if (@len(path) > vsock.UDS_PATH_MAX) {
+        return fault(a, "uds_path must be at most 96 bytes, so that it and its _PORT sockets fit a Unix socket address.")
+    }
+    if (@len(cfg.vsock_path) == 0 and cfg.full()) {
+        return fault(a, "Drives, network interfaces and vsock are at most 19 together.")
+    }
+    cfg.vsock_cid = @as(u64, cid)
+    set(a, &cfg.vsock_path, path)
     return done()
 }
 

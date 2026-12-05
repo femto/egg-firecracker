@@ -52,6 +52,7 @@ extern fn bind(fd: i32, addr: *u8, len: u32) i32 uses fs
 extern fn listen(fd: i32, backlog: i32) i32 uses fs
 extern fn accept(fd: i32, addr: *u8, len: *u8) i32 uses fs
 extern fn connect(fd: i32, addr: *u8, len: u32) i32 uses fs
+extern fn shutdown(fd: i32, how: i32) i32 uses fs
 extern fn setsockopt(fd: i32, level: i32, name: i32, value: *u8, len: u32) i32 uses fs
 // A write to a socket its client closed fails (EPIPE) rather than raising
 // SIGPIPE, which would end the VMM: send with MSG_NOSIGNAL, whose value
@@ -79,6 +80,14 @@ const SOCK_STREAM: i32 = 1
 const SUN_PATH_LINUX = 108
 const SUN_PATH_BSD = 104
 const MSG_NOSIGNAL_LINUX: i32 = 0x4000
+const MSG_DONTWAIT_LINUX: i32 = 0x40
+const F_SETFL: i32 = 4
+const O_NONBLOCK_LINUX: i32 = 0x800
+const SYS_POLL = 7
+const POLLIN: u64 = 0x1
+const POLLOUT: u64 = 0x4
+const POLLERR: u64 = 0x8
+const POLLHUP: u64 = 0x10
 const MSG_NOSIGNAL_BSD: i32 = 0x80000
 // SOL_SOCKET and SO_RCVTIMEO: Linux's, then macOS's.
 const SOL_SOCKET_LINUX: i32 = 1
@@ -482,6 +491,17 @@ fn accept_conn(fd: i32) i32 {
     return c
 }
 
+// A connection to the Unix socket at path, as bytes (vsock's muxer).
+fn connect_unix_bytes(a: Allocator, path: []u8) !i32 {
+    const fd = try sys(socket(AF_UNIX, SOCK_STREAM, 0))
+    errdefer close_fd(fd)
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+    const addr = try sockaddr_un(a, path)
+    defer a.free(addr)
+    _ = try sys(connect(fd, @bufPtr(addr), @as(u32, @len(addr))))
+    return fd
+}
+
 // A connection to the Unix socket at path: for tests, the client's side.
 fn connect_unix(a: Allocator, path: str) !i32 {
     const fd = try sys(socket(AF_UNIX, SOCK_STREAM, 0))
@@ -492,7 +512,7 @@ fn connect_unix(a: Allocator, path: str) !i32 {
     return fd
 }
 
-fn sockaddr_un(a: Allocator, path: str) !Buf(u8) {
+fn sockaddr_un(a: Allocator, path: []u8) !Buf(u8) {
     var room = SUN_PATH_LINUX
     if (!on_linux(a)) {
         room = SUN_PATH_BSD
@@ -516,6 +536,9 @@ fn sockaddr_un(a: Allocator, path: str) !Buf(u8) {
 }
 
 fn remove_path(a: Allocator, path: str) void {
+    if (@len(path) == 0) {
+        return
+    }
     _ = unlink(a.cstr(path))
 }
 
@@ -535,6 +558,39 @@ fn send_all(a: Allocator, fd: i32, b: []u8) bool {
         done = done + n
     }
     return true
+}
+
+// For vsock's muxer thread (vsock.egg); Linux, as KVM is.
+
+// fd's reads and writes return at once rather than wait.
+fn set_nonblock(fd: i32) void {
+    _ = fcntl(fd, F_SETFL, O_NONBLOCK_LINUX)
+}
+
+// As much of b as the socket fd takes now, without waiting: how much, or
+// negative when it takes nothing (full, or an error, which poll then
+// reports as POLLERR or POLLHUP). No SIGPIPE.
+fn send_some(fd: i32, b: []u8) i64 {
+    return send(fd, @strPtr(b), @as(usize, @len(b)), MSG_DONTWAIT_LINUX | MSG_NOSIGNAL_LINUX)
+}
+
+// No more writes on the socket fd: its reader sees the end of what was
+// sent (SHUT_WR, 1 on Linux).
+fn shut_write(fd: i32) void {
+    _ = shutdown(fd, 1)
+}
+
+// One byte to fd, to wake a thread polling its other end.
+fn write_byte(a: Allocator, fd: i32) void {
+    const b = a.alloc(1, @as(u8, 1))
+    defer a.free(b)
+    _ = write(fd, @bufPtr(b), 1)
+}
+
+// poll(2) on n struct pollfd (fd: i32, events: i16, revents: i16) in fds,
+// waiting as long as it takes: how many are ready, negative on an error.
+fn poll_fds(fds: Buf(u8), n: i64) i64 {
+    return syscall(SYS_POLL, @as(i64, @intFromPtr(@bufPtr(fds))), n, -1, 0)
 }
 
 // b to fd in one write, as a TAP device takes one frame per write.

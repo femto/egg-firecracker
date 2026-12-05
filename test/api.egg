@@ -189,6 +189,26 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     defer a.free(dflt)
     io.print("no boot_args: cmdline [", dflt, "]")
 
+    // A vsock device: a CID of 3 and up, a socket path; again, replaced.
+    // No snapshots with one, either way.
+    var vs = api.Config.init()
+    defer vs.deinit(a)
+    one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 2, \"uds_path\": \"/v.sock\"}")
+    one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 4294967296, \"uds_path\": \"/v.sock\"}")
+    one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"\"}")
+    one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": \"3\", \"uds_path\": \"/v.sock\"}")
+    one(io, a, &vs, "PUT", "/vsock", "{\"uds_path\": \"/v.sock\"}")
+    one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/v.sock\"}")
+    one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
+    one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 7, \"uds_path\": \"/w.sock\"}")
+    io.print("vsock: CID ", vs.vsock_cid, ", ", vs.vsock_path)
+    one(io, a, &vs, "PUT", "/snapshot/load", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\"}")
+    one(io, a, &vs, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &vs, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
+    one(io, a, &vs, "PATCH", "/vm", "{\"state\": \"Paused\"}")
+    one(io, a, &vs, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\"}")
+
     // boot_args too long; and long enough that the root drive's
     // root=/dev/vda rw takes the line past the boot protocol's 2048:
     // refused at InstanceStart, not after it.
@@ -260,6 +280,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     }
     one(io, a, &many, "PUT", "/drives/d3", "{\"drive_id\": \"d3\", \"path_on_host\": \"/d3b\", \"is_root_device\": true}")
     one(io, a, &many, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\"}")
+    one(io, a, &many, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
     const first = many.drive_paths(a)
     defer a.free(first)
     io.print(@len(first), " drives, the first ", first[0], ", the second ", first[1])

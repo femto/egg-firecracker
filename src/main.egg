@@ -1,6 +1,6 @@
 // Boots a Linux vmlinux with its console on ttyS0:
 //
-//     firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]
+//     firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [CMDLINE]
 //     firecracker --api-sock PATH
 //
 // With --api-sock, the guest is configured and started through
@@ -28,6 +28,7 @@ const input = @import("input.egg")
 const virtio = @import("virtio.egg")
 const acpi = @import("acpi.egg")
 const vnet = @import("net.egg")
+const vsock = @import("vsock.egg")
 const virtq = @import("virtq.egg")
 const api = @import("api.egg")
 const i8042 = @import("i8042.egg")
@@ -35,9 +36,14 @@ const devices = @import("devices.egg")
 const snapshot = @import("snapshot.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]\n       firecracker --api-sock PATH"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [CMDLINE]\n       firecracker --api-sock PATH"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
+// Messages between the vsock device and its muxer, waiting at most: the
+// muxer's are bounded by what it reads before the guest takes it
+// (vsock.READ_CAP a connection), the device's by what the guest sends.
+const VSOCK_EVENTS = 8192
+const VSOCK_ORDERS = 4096
 // As Firecracker allows.
 const MAX_VCPUS = 32
 
@@ -65,6 +71,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     var taps = Buf(str).empty
     defer a.free(taps)
     var macs = Buf(u64).empty
+    var vsock_path = ""
     defer a.free(macs)
     var vcpus = 1
     var cmdline = ""
@@ -73,7 +80,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     var i = 2
     while (i < args.len()) {
         const arg = args.get(i)
-        if (arg == "--initrd" or arg == "--drive" or arg == "--ro-drive" or arg == "--tap" or arg == "--vcpus") {
+        if (arg == "--initrd" or arg == "--drive" or arg == "--ro-drive" or arg == "--tap" or arg == "--vsock" or arg == "--vcpus") {
             if (i + 1 == args.len()) {
                 io.eprint(USAGE)
                 return
@@ -83,6 +90,12 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
             } else if (arg == "--drive" or arg == "--ro-drive") {
                 a.push(&drives, args.get(i + 1))
                 a.push(&read_only, arg == "--ro-drive")
+            } else if (arg == "--vsock") {
+                vsock_path = args.get(i + 1)
+                if (@len(vsock_path) == 0 or @len(vsock_path) > vsock.UDS_PATH_MAX) {
+                    io.eprint("firecracker: --vsock takes a path of 1 to 96 bytes")
+                    return
+                }
             } else if (arg == "--vcpus") {
                 vcpus = count(args.get(i + 1))
                 if (vcpus < 1 or vcpus > MAX_VCPUS) {
@@ -93,8 +106,8 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
                 a.push(&macs, vnet.default_mac(@len(taps)))
                 a.push(&taps, args.get(i + 1))
             }
-            if (@len(drives) + @len(taps) > virtq.SLOTS) {
-                io.eprint("firecracker: drives and TAP devices are at most 19 together")
+            if (@len(drives) + @len(taps) + vsock_count(vsock_path) > virtq.SLOTS) {
+                io.eprint("firecracker: drives, TAP devices and vsock are at most 19 together")
                 return
             }
             i = i + 2
@@ -118,7 +131,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vcpus, full) catch |e| {
+    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
@@ -223,7 +236,7 @@ fn pausable(ids: Buf(i64)) bool {
 // The guest booted from its kernel: loaded where its ELF says, its boot
 // data and ACPI tables written, and its vCPUs made, vCPU 0 at the kernel's
 // entry.
-fn boot_guest(io: Io, a: Allocator, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), kernel: str, initrd: str, drives: i64, taps: i64, vcpus: i64, cmdline: str) !void {
+fn boot_guest(io: Io, a: Allocator, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), kernel: str, initrd: str, drives: i64, taps: i64, vsocks: i64, vcpus: i64, cmdline: str) !void {
     const image = try kvm.read_file(a, kernel)
     defer a.free(image)
     const loaded = try boot.load_elf(mem, image[0..])
@@ -239,7 +252,8 @@ fn boot_guest(io: Io, a: Allocator, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory
     try boot.write_boot_data(mem, a, cmdline, initrd_addr, initrd_size)
     // The ACPI tables, and the RSDP's address in the zero page's
     // acpi_rsdp_addr.
-    const rsdp = try acpi.write_tables(mem, a, vcpus, drives, taps)
+    // vsock's slot comes after the interfaces', an edge as theirs is.
+    const rsdp = try acpi.write_tables(mem, a, vcpus, drives, taps + vsocks)
     try mem.write_le(boot.ZERO_PAGE_START + 0x070, 8, rsdp)
     // The vCPUs: each with its APIC ID in its CPUID, as the MADT lists
     // them. vCPU 0, the bootstrap processor, starts at the kernel's entry;
@@ -303,6 +317,14 @@ fn restore_guest(io: Io, a: Allocator, vm: kvm.Vm, mem: kvm.GuestMemory, inout c
         id = id + 1
     }
     io.eprint("[vmm] restored from a snapshot in ", (time.monotonic() - start) / 1000000, " ms: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, memory mapped from ", snap_mem)
+}
+
+// 1 with a vsock device (its socket's path given), 0 without.
+fn vsock_count(path: str) i64 {
+    if (@len(path) > 0) {
+        return 1
+    }
+    return 0
 }
 
 // The drives, then the network interfaces, in their slots.
@@ -416,6 +438,8 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     const vcpus = cfg.vcpus
     const cfg_restoring = cfg.restoring
     const cfg_resume = !cfg.paused
+    const vsock_cid = cfg.vsock_cid
+    const vsock_path = a.leak(cfg.vsock_path)
     const snap_state = a.leak(cfg.snap_state)
     const snap_mem_path = a.leak(cfg.snap_mem)
     const keys = threads.atomic(0)
@@ -435,10 +459,10 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
         snap_mem = snap_mem_path
     }
     defer a.free(snap)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume)
 }
 
-fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vcpus: i64, cmdline: str) !void {
+fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str) !void {
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
     try vm.create_irqchip(a)
@@ -455,7 +479,7 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     defer answer.close()
     const none = Buf(u8).empty
     defer a.free(none)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vcpus, MEM_SIZE, cmdline, none, "", true)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, vcpus, MEM_SIZE, cmdline, none, "", true)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
@@ -465,14 +489,14 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // drives: the disk images, the root's first, and whether each is
 // read-only; taps and macs: the network interfaces' TAP devices and MACs.
 // They take the slots in that order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
     const start = time.monotonic()
     const mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
 
     var cpus = Buf(kvm.Vcpu).empty
     defer a.free(cpus)
     if (@len(snap) == 0) {
-        try boot_guest(io, a, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vcpus, cmdline)
+        try boot_guest(io, a, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path), vcpus, cmdline)
     } else {
         try restore_guest(io, a, vm, mem, &cpus, snap, snap_mem, vcpus, start)
     }
@@ -483,6 +507,24 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     defer a.free(saved)
     defer kvm.restore_stdin(saved)
     const live = @len(saved) > 0
+    // vsock's listening socket and the pipe that wakes its muxer.
+    var listener: i32 = -1
+    var vwake = kvm.Pipe{ .r = -1, .w = -1 }
+    // The socket's name, once bound, goes when the VMM does, for the next
+    // one to bind; one this VMM could not bind is another's, and stays.
+    var bound = ""
+    defer kvm.remove_path(a, bound)
+    if (@len(vsock_path) > 0) {
+        listener = try kvm.listen_unix(a, vsock_path)
+        bound = vsock_path
+        vwake = try kvm.make_pipe(a)
+        kvm.set_nonblock(vwake.w)
+        io.eprint("[vmm] vsock: guest CID ", vsock_cid, ", ", vsock_path)
+    }
+    // Until the muxer has them (nothing fails after open_devices).
+    errdefer kvm.close_file(listener)
+    errdefer kvm.close_file(vwake.r)
+    errdefer kvm.close_file(vwake.w)
     const opened = try open_devices(io, a, drives, read_only, taps, macs)
     // Past here nothing fails: the devices, and the channels and Atomics
     // made from here, go to the vCPU threads.
@@ -498,6 +540,19 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
         threads.spawn(vnet.rx_loop, frames.sender(), frames.clone(), kick.clone(), gone.clone(), a, vm, opened.nets[t].tap, opened.nets[t].irq).detach()
         a.push(&ports, vnet.RxPort.init(frames, kick, gone))
         t = t + 1
+    }
+    // The vsock device and its muxer, holding the host's sockets
+    // (vsock.mux_loop), with the channels between them.
+    var vsocks = Buf(vsock.Vsock).empty
+    if (listener >= 0) {
+        const events = threads.channel(vsock.Msg, VSOCK_EVENTS)
+        const orders = threads.channel(vsock.Msg, VSOCK_ORDERS)
+        const orders_tx = orders.sender()
+        const armed = threads.atomic(0)
+        const slot = @len(opened.blks) + @len(opened.nets)
+        const back = orders.sender()
+        threads.spawn(vsock.mux_loop, events.sender(), events.clone(), orders, back, armed.clone(), a, threads, vm, virtq.slot_irq(slot), vwake.r, vwake.w, listener, vsock_path).detach()
+        a.push(&vsocks, vsock.Vsock.init(vsock_cid, slot, events, orders_tx, vwake.w, armed))
     }
     const rx = threads.channel(u8, 4096)
     // Whether the guest has the UART's received-data interrupt on: set by
@@ -518,7 +573,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     // Kept open: steer takes the devices for a snapshot and gives them back.
     const give = turns.sender()
     defer give.close()
-    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, live, rx, rx_on, keys.clone(), kbd_on.clone())
+    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, live, rx, rx_on, keys.clone(), kbd_on.clone())
     if (@len(snap) > 0) {
         d.restore(a, snap[0..]) catch |e| {
             io.eprint("[vmm] the snapshot's devices could not be restored: ", @errorName(e))
