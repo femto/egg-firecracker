@@ -252,7 +252,7 @@ const Timer = owned struct {
         @forget(self)
     }
 
-    // To be woken at at (0: not at all). A wait asked again, or one a new
+    // To be woken at the time given (ns; 0: not at all). A wait asked again, or one a new
     // rate limiter replaced, moves the deadline, earlier or later; the
     // thread is told without waiting, its channel holding at most the one
     // byte it has yet to see.

@@ -816,7 +816,7 @@ fn parse_rates(body: []u8, key: str, inout out: limiter.Rates) str {
     }
     const obj = body[at..end]
     if (!json.only(obj, "bandwidth ops")) {
-        return "A rate limiter has bandwidth and ops, and no other fields."
+        return "A rate limiter has bandwidth and ops, each at most once, and no other fields."
     }
     const b = parse_bucket(obj, "bandwidth", &out.bandwidth)
     if (@len(b) > 0) {
@@ -844,7 +844,7 @@ fn parse_bucket(obj: []u8, key: str, inout out: limiter.Bucket) str {
     }
     const b = obj[at..end]
     if (!json.only(b, "size refill_time one_time_burst")) {
-        return "A token bucket has size, refill_time and one_time_burst, and no other fields."
+        return "A token bucket has size, refill_time and one_time_burst, each at most once, and no other fields."
     }
     const size = (json.int(b, "size") catch {
         return shape

@@ -669,11 +669,14 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     var b = 0
     while (b < @len(opened.blks)) {
         opened.blks[b].lim = limiter.Limiter.init(rates_at(lims.drives, b), now)
+        // The sender made before the thread starts: a channel with none
+        // reads as closed.
         const waits = threads.channel(i64, 1)
+        const wake = waits.sender()
         const woken = threads.atomic(0)
         const deadline = threads.atomic(0)
         threads.spawn(limiter.timer_loop, waits.clone(), woken.clone(), deadline.clone(), a, vm, opened.blks[b].irq, true).detach()
-        a.push(&timers, limiter.Timer.init(waits.sender(), woken, deadline))
+        a.push(&timers, limiter.Timer.init(wake, woken, deadline))
         waits.close()
         b = b + 1
     }
@@ -681,11 +684,14 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     while (b < @len(opened.nets)) {
         opened.nets[b].rx_lim = limiter.Limiter.init(rates_at(lims.rx, b), now)
         opened.nets[b].tx_lim = limiter.Limiter.init(rates_at(lims.tx, b), now)
+        // The sender made before the thread starts: a channel with none
+        // reads as closed.
         const waits = threads.channel(i64, 1)
+        const wake = waits.sender()
         const woken = threads.atomic(0)
         const deadline = threads.atomic(0)
         threads.spawn(limiter.timer_loop, waits.clone(), woken.clone(), deadline.clone(), a, vm, opened.nets[b].irq, false).detach()
-        a.push(&timers, limiter.Timer.init(waits.sender(), woken, deadline))
+        a.push(&timers, limiter.Timer.init(wake, woken, deadline))
         waits.close()
         b = b + 1
     }

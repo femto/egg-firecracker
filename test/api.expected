@@ -277,11 +277,15 @@ PATCH /drives/a -> 204
 PATCH /network-interfaces/eth0 -> 204 
   (0 bytes wait for more)
   eth0 receive: ops kept 1000, bandwidth 1000; transmit given false
-PATCH /drives/a -> 400 {"fault_message": "A rate limiter has bandwidth and ops, and no other fields."}
+PATCH /drives/a -> 400 {"fault_message": "A rate limiter has bandwidth and ops, each at most once, and no other fields."}
   (0 bytes wait for more)
-PATCH /drives/a -> 400 {"fault_message": "A token bucket has size, refill_time and one_time_burst, and no other fields."}
+PATCH /drives/a -> 400 {"fault_message": "A token bucket has size, refill_time and one_time_burst, each at most once, and no other fields."}
   (0 bytes wait for more)
 PATCH /drives/a -> 400 {"fault_message": "A token bucket's size must be from 0 to 2^32."}
+  (0 bytes wait for more)
+PATCH /drives/a -> 400 {"fault_message": "A rate limiter has bandwidth and ops, each at most once, and no other fields."}
+  (0 bytes wait for more)
+PATCH /drives/a -> 400 {"fault_message": "A token bucket has size, refill_time and one_time_burst, each at most once, and no other fields."}
   (0 bytes wait for more)
 PUT /boot-source -> 400 {"fault_message": "boot_args is too long: it must be shorter than 2048 bytes."}
   (0 bytes wait for more)
