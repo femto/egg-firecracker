@@ -643,8 +643,8 @@ fn redirect_stderr(a: Allocator, fd: i32) bool {
 // all, and never waiting: to a pipe (a FIFO), only when its free room
 // (its size, F_GETPIPE_SZ, less what waits in it, FIONREAD) holds the
 // line, so that a reader gone or stalled loses lines rather than stops
-// the VMM, and none is cut short; to a file, as one write. Whether the
-// line went. Linux only.
+// the VMM, and none is cut short; to a file, all of it, as a file never
+// makes a write wait. Whether the line went. Linux only.
 fn write_line(a: Allocator, fd: i32, b: []u8) bool {
     if (!on_linux(a)) {
         return false
@@ -659,8 +659,10 @@ fn write_line(a: Allocator, fd: i32, b: []u8) bool {
         if (@len(b) > @as(i64, size) - @as(i64, le(queued[0..], 0, 4))) {
             return false
         }
+        return write(fd, @strPtr(b), @as(usize, @len(b))) == @len(b)
     }
-    return write(fd, @strPtr(b), @as(usize, @len(b))) == @len(b)
+    // A file never waits: a short write is only taken up again.
+    return write_text(fd, b)
 }
 
 // Text to fd, all of it or as much as it takes; whether all went.
