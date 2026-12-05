@@ -14,6 +14,7 @@ const console = @import("console.egg")
 const input = @import("input.egg")
 const virtio = @import("virtio.egg")
 const vnet = @import("net.egg")
+const vsock = @import("vsock.egg")
 const i8042 = @import("i8042.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
@@ -58,6 +59,8 @@ const Devices = owned struct {
     blks: Buf(virtio.Blk)
     nets: Buf(vnet.NetDevice)
     ports: Buf(vnet.RxPort)
+    // The vsock device, when there is one (vsock.egg).
+    vsocks: Buf(vsock.Vsock)
     // What the guest wrote to the console, up to its newline.
     line: Buf(u8)
     live: bool
@@ -71,8 +74,8 @@ const Devices = owned struct {
     keys: Atomic
     kbd_on: Atomic
 
-    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
-        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
+    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), sink vsocks: Buf(vsock.Vsock), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
+        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .vsocks = vsocks, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
     }
 
     // A snapshot's device state (state.egg) onto these devices, made as the
@@ -147,6 +150,7 @@ const Devices = owned struct {
         // in its channel and the one left pending, and closes the channel
         // and its Atomic (see it for why that close cannot panic).
         a.free(self.ports)
+        a.free(self.vsocks)
         a.free(self.line)
         self.rx.close()
         self.rx_on.close()
@@ -211,6 +215,20 @@ const Devices = owned struct {
             while (i < @len(self.nets)) {
                 if (self.nets[i].owns(exit.addr)) {
                     try self.net_access(a, vcpu, exit, i)
+                    return GOES_ON
+                }
+                i = i + 1
+            }
+            i = 0
+            while (i < @len(self.vsocks)) {
+                if (self.vsocks[i].owns(exit.addr)) {
+                    const v = self.vsocks[i].mmio(self.mem, a, exit.addr, exit.size, exit.write, exit.data)
+                    if (!exit.write) {
+                        try vcpu.complete_read(exit, v)
+                    }
+                    if (self.vsocks[i].take_irq()) {
+                        try self.vm.irq_pulse(a, self.vsocks[i].irq)
+                    }
                     return GOES_ON
                 }
                 i = i + 1

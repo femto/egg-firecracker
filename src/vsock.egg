@@ -1,0 +1,1126 @@
+// A virtio vsock device (virtio 1.2, 5.10), as Firecracker's: sockets
+// between the guest (its CID, 3 by default) and the host (CID 2), carried
+// to Unix sockets on the host.
+//
+// Guest to host: a guest program connecting to host port P is connected
+// to the Unix socket at UDS_P (uds_path, "_", P). Host to guest: a program
+// connecting to the Unix socket at uds_path writes "CONNECT P\n"; once the
+// guest's program listening on port P accepts, it reads "OK L\n", L the
+// host-side port the guest sees, and the connection carries bytes both
+// ways from there.
+//
+// The device runs as the other devices do, on the vCPU threads (one exit
+// at a time); it holds no host socket. A thread of its own, the muxer
+// (mux_loop), holds them all: the listening socket and each connection,
+// waiting in poll(2) for any to be ready and for a byte on a pipe that
+// says the device has sent it something. The two talk over channels in
+// Msgs: the device asks the muxer to connect, write, close; the muxer
+// tells it of connections made or failed, a host asking to connect, data
+// read, data written, a host side ended. Like the network device's
+// receive thread, the muxer raises the device's interrupt when it has
+// told it something, once the driver is up (armed), and the device takes
+// what it was told whenever the guest touches it.
+//
+// Flow control is vsock's credit: each side says how much it can buffer
+// (buf_alloc) and how much it has passed on (fwd_cnt), and sends no more
+// than the other has room for. The guest's credit for us is what the
+// muxer has written to the host's socket; the muxer stops reading a
+// host's socket while READ_CAP bytes from it wait undelivered, so that a
+// guest that does not read holds back the host, not the VMM's memory.
+// io: the pipe and sockets, written as kvm.egg declares write.
+uses io, fs, alloc, thread
+const kvm = @import("kvm.egg")
+const virtq = @import("virtq.egg")
+
+const DEVICE_VSOCK: u64 = 19
+const FEATURES: u64 = virtq.F_VERSION_1
+
+const RXQ = 0
+const TXQ = 1
+const EVQ = 2
+
+const HOST_CID: u64 = 2
+const DEFAULT_CID: u64 = 3
+
+// struct virtio_vsock_hdr: src_cid, dst_cid (u64), src_port, dst_port, len
+// (u32), type, op (u16), flags, buf_alloc, fwd_cnt (u32): 44 bytes.
+const HDR: u64 = 44
+const TYPE_STREAM: u64 = 1
+const OP_REQUEST: u64 = 1
+const OP_RESPONSE: u64 = 2
+const OP_RST: u64 = 3
+const OP_SHUTDOWN: u64 = 4
+const OP_RW: u64 = 5
+const OP_CREDIT_UPDATE: u64 = 6
+const OP_CREDIT_REQUEST: u64 = 7
+// SHUTDOWN's flags: the sender will receive no more (RCV), send no more
+// (SEND).
+const SHUTDOWN_RCV: u64 = 1
+const SHUTDOWN_SEND: u64 = 2
+const SHUTDOWN_BOTH: u64 = 3
+
+// What we tell the guest it may send us unacknowledged, per connection.
+const BUF_ALLOC: u64 = 262144
+// The most a packet from the guest may carry.
+const MAX_PAYLOAD: u64 = 65536
+// Host bytes read and not yet delivered, per connection, before the muxer
+// stops reading that socket.
+const READ_CAP: u64 = 262144
+const CHUNK = 65536
+// Bytes taken from the front of a buffer before it is copied down.
+const COMPACT = 65536
+// Connections at once, each side.
+const MAX_CONNS = 64
+
+// Msgs, device to muxer.
+const M_CONNECT = 1     // id, port: connect to UDS_port
+const M_WRITE = 2       // id, data
+const M_CLOSE = 3       // id
+const M_ACCEPTED = 4    // id: the guest took the host's connection
+const M_DELIVERED = 5   // id, n bytes of its data passed to the guest
+const M_SHUT = 6        // id: the guest sends no more; the host sees the end
+// A dialer to the muxer (dial): n the socket, plus 1; 0 when it failed.
+const M_DIALED = 7
+// Muxer to device.
+const M_CONNECTED = 11  // id
+const M_FAILED = 12     // id
+const M_HOST = 13       // id, port: the guest's port, n: the host side's
+const M_DATA = 14       // id, data
+const M_WRITTEN = 15    // id, n bytes of the guest's written to the host
+const M_EOF = 16        // id: the host's side ended
+
+const Msg = owned struct {
+    kind: i64
+    id: u64
+    port: u64
+    n: u64
+    data: Buf(u8)
+
+    fn init(kind: i64, id: u64, port: u64, n: u64) Msg {
+        return Msg{ .kind = kind, .id = id, .port = port, .n = n, .data = Buf(u8).empty }
+    }
+
+    fn with(kind: i64, id: u64, sink data: Buf(u8)) Msg {
+        return Msg{ .kind = kind, .id = id, .port = 0, .n = 0, .data = data }
+    }
+
+    fn deinit(sink self: Msg, a: Allocator) void {
+        a.free(self.data)
+        @forget(self)
+    }
+}
+
+// A connection's state, the device's side.
+const FREE = 0
+const GUEST_CONNECTING = 1   // the guest asked; the muxer connects
+const HOST_CONNECTING = 2    // the host asked; REQUEST sent to the guest
+const OPEN = 3
+const CLOSING = 4            // the host sends no more: SHUTDOWN (SEND) sent
+
+const Conn = struct {
+    state: i64
+    // The muxer's name for it: odd when the guest began it, even the host.
+    id: u64
+    // The host side's port, and the guest's.
+    local_port: u64
+    peer_port: u64
+    // The guest's credit: its buffer, and what it has passed on.
+    peer_buf_alloc: u64
+    peer_fwd_cnt: u64
+    // Bytes sent to the guest; bytes of the guest's written to the host,
+    // and as last told it.
+    tx_cnt: u64
+    fwd_cnt: u64
+    told_fwd: u64
+    // The host sends no more: SHUTDOWN (SEND) once pending is delivered.
+    eof: bool
+    // Host bytes waiting for the guest's credit or buffers: those from
+    // pending_at on (taken from the front by moving the offset, not the
+    // bytes).
+    pending: Buf(u8)
+    pending_at: i64
+}
+
+// A control packet to send the guest (no data).
+const Ctl = struct {
+    op: u64
+    local_port: u64
+    peer_port: u64
+    flags: u64
+    // Its connection's slot, for the credit fields; -1 for none.
+    slot: i64
+}
+
+const Vsock = owned struct {
+    t: virtq.Transport
+    cid: u64
+    // Its region's address and its interrupt line (an edge).
+    base: u64
+    irq: u64
+    raise: bool
+    conns: Buf(Conn)
+    ctl: Buf(Ctl)
+    ctl_head: i64
+    next_id: u64
+    // The muxer's messages, ours to it, and the pipe that wakes it.
+    events: Receiver(Msg)
+    cmds: Sender(Msg)
+    wake: i32
+    // Whether the muxer may raise the interrupt: the driver is up.
+    armed: Atomic
+
+    // The device at slot (virtq.slot_base, virtq.slot_irq).
+    fn init(cid: u64, slot: i64, sink events: Receiver(Msg), sink cmds: Sender(Msg), wake: i32, sink armed: Atomic) Vsock {
+        return Vsock{ .t = virtq.Transport.init(DEVICE_VSOCK, FEATURES, 3), .cid = cid, .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .conns = Buf(Conn).empty, .ctl = Buf(Ctl).empty, .ctl_head = 0, .next_id = 1, .events = events, .cmds = cmds, .wake = wake, .armed = armed }
+    }
+
+    // The muxer holds a receiver of events too (mux_loop), so this close is
+    // never the last on messages it may still send.
+    fn deinit(sink self: Vsock, a: Allocator) void {
+        while (self.events.recv_timeout(0)) |m| {
+            m.deinit(a)
+        }
+        self.events.close()
+        self.cmds.close()
+        self.armed.close()
+        kvm.close_file(self.wake)
+        a.free(self.conns)
+        a.free(self.ctl)
+        @forget(self)
+    }
+
+    fn owns(self: Vsock, addr: u64) bool {
+        return addr >= self.base and addr < self.base + virtq.MMIO_SIZE
+    }
+
+    fn take_irq(inout self: Vsock) bool {
+        const r = self.raise
+        self.raise = false
+        return r
+    }
+
+    // An access the guest made: the value of a read (0 for a write). What
+    // the muxer sent comes in before it and after, as with the network
+    // device, so that the interrupt handler's read of InterruptStatus
+    // finds it, and an access that turns receiving on gets it at once.
+    fn mmio(inout self: Vsock, mem: kvm.GuestMemory, a: Allocator, addr: u64, size: i64, write: bool, data: u64) u64 {
+        self.pump(mem, a)
+        var v: u64 = 0
+        const off = addr - self.base
+        if (write) {
+            if (size == 4 and off < virtq.CONFIG) {
+                const q = self.t.write(mem, off, data)
+                if (q == TXQ) {
+                    self.transmit(mem, a)
+                }
+            }
+        } else if (off >= virtq.CONFIG) {
+            // struct virtio_vsock_config: guest_cid, u64, at any width.
+            var i: u64 = 0
+            while (i < @as(u64, size) and i < 8) {
+                const at = off - virtq.CONFIG + i
+                if (at < 8) {
+                    v = v | (((self.cid >> (at * 8)) & 0xff) << (i * 8))
+                }
+                i = i + 1
+            }
+        } else if (size == 4) {
+            v = self.t.read(off)
+        }
+        self.pump(mem, a)
+        if (self.t.driver_ok()) {
+            self.armed.store(1)
+        } else {
+            self.armed.store(0)
+            self.reset(a)
+        }
+        return v
+    }
+
+    // A driver reset (or none yet): every connection dropped, the muxer
+    // told to close the host's sides.
+    fn reset(inout self: Vsock, a: Allocator) void {
+        var i = 0
+        while (i < @len(self.conns)) {
+            if (self.conns[i].state != FREE) {
+                self.tell(a, Msg.init(M_CLOSE, self.conns[i].id, 0, 0))
+                self.free_slot(a, i)
+            }
+            i = i + 1
+        }
+        a.resize(&self.ctl, 0, Ctl{ .op = 0, .local_port = 0, .peer_port = 0, .flags = 0, .slot = -1 })
+        self.ctl_head = 0
+    }
+
+    // What the muxer sent, taken; then packets to the guest, while it has
+    // buffers for them.
+    fn pump(inout self: Vsock, mem: kvm.GuestMemory, a: Allocator) void {
+        while (self.events.recv_timeout(0)) |m| {
+            self.event(a, m)
+        }
+        if (self.t.driver_ok()) {
+            self.fill_rx(mem, a)
+        }
+    }
+
+    fn event(inout self: Vsock, a: Allocator, sink m: Msg) void {
+        defer m.deinit(a)
+        if (m.kind == M_HOST) {
+            const i = self.new_slot(a)
+            if (i < 0 or !self.t.driver_ok()) {
+                self.tell(a, Msg.init(M_CLOSE, m.id, 0, 0))
+                return
+            }
+            self.conns[i].state = HOST_CONNECTING
+            self.conns[i].id = m.id
+            self.conns[i].local_port = m.n
+            self.conns[i].peer_port = m.port
+            self.queue(a, OP_REQUEST, i, 0)
+            return
+        }
+        const i = self.slot_of(m.id)
+        if (i < 0) {
+            // A connection gone already: what the muxer says of it is moot.
+            return
+        }
+        if (m.kind == M_CONNECTED and self.conns[i].state == GUEST_CONNECTING) {
+            self.conns[i].state = OPEN
+            self.queue(a, OP_RESPONSE, i, 0)
+        } else if (m.kind == M_FAILED) {
+            self.queue(a, OP_RST, i, 0)
+            self.free_slot(a, i)
+        } else if (m.kind == M_DATA) {
+            a.append_str(&self.conns[i].pending, m.data)
+        } else if (m.kind == M_WRITTEN) {
+            self.conns[i].fwd_cnt = self.conns[i].fwd_cnt + m.n
+            // Room for the guest again, told it before it runs out.
+            if (self.conns[i].fwd_cnt - self.conns[i].told_fwd >= BUF_ALLOC / 4) {
+                self.queue(a, OP_CREDIT_UPDATE, i, 0)
+            }
+        } else if (m.kind == M_EOF) {
+            self.conns[i].eof = true
+        }
+    }
+
+    // Packets for the guest's receive buffers: control packets first, in
+    // order; then data, as the guest's credit and the buffer allow; then a
+    // SHUTDOWN for each host side that sends no more with all its data
+    // delivered. That says SEND only: the guest may still send, and the
+    // host still read, until one of them closes.
+    fn fill_rx(inout self: Vsock, mem: kvm.GuestMemory, a: Allocator) void {
+        var done = false
+        while (self.t.qs[RXQ].has_avail(mem)) {
+            var hdr = Buf(u8).empty
+            defer a.free(hdr)
+            var payload = Buf(u8).empty
+            defer a.free(payload)
+            const head = self.t.qs[RXQ].pop(mem)
+            if (head < 0) {
+                break
+            }
+            const room = self.writable(mem, @as(u64, head))
+            if (!self.next_packet(mem, a, &hdr, &payload, room)) {
+                self.t.qs[RXQ].rewind(1)
+                break
+            }
+            a.append_str(&hdr, payload)
+            var written: u64 = 0
+            if (self.put(mem, @as(u64, head), hdr[0..])) {
+                written = @as(u64, @len(hdr))
+            }
+            if (!self.t.qs[RXQ].push_used(mem, @as(u64, head), written)) {
+                return
+            }
+            done = true
+        }
+        if (done) {
+            self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+            self.raise = true
+        }
+    }
+
+    // The next packet for a buffer of room bytes, into hdr and payload;
+    // false when there is none.
+    fn next_packet(inout self: Vsock, mem: kvm.GuestMemory, a: Allocator, inout hdr: Buf(u8), inout payload: Buf(u8), room: u64) bool {
+        if (self.ctl_head < @len(self.ctl)) {
+            const c = self.ctl[self.ctl_head]
+            self.ctl_head = self.ctl_head + 1
+            if (self.ctl_head == @len(self.ctl)) {
+                a.resize(&self.ctl, 0, c)
+                self.ctl_head = 0
+            }
+            self.header(a, &hdr, c.op, c.local_port, c.peer_port, 0, c.flags, c.slot)
+            return true
+        }
+        if (room <= HDR) {
+            return false
+        }
+        var i = 0
+        while (i < @len(self.conns)) {
+            const s = self.conns[i].state
+            if ((s == OPEN or s == CLOSING) and @len(self.conns[i].pending) > self.conns[i].pending_at) {
+                const used = self.conns[i].tx_cnt - self.conns[i].peer_fwd_cnt
+                var credit: u64 = 0
+                if (self.conns[i].peer_buf_alloc > used) {
+                    credit = self.conns[i].peer_buf_alloc - used
+                }
+                var n = @as(u64, @len(self.conns[i].pending) - self.conns[i].pending_at)
+                if (n > credit) {
+                    n = credit
+                }
+                if (n > room - HDR) {
+                    n = room - HDR
+                }
+                if (n > 0) {
+                    const at = self.conns[i].pending_at
+                    a.append_str(&payload, self.conns[i].pending[at..at + @as(i64, n)])
+                    self.drop_front(a, i, @as(i64, n))
+                    self.conns[i].tx_cnt = self.conns[i].tx_cnt + n
+                    self.header(a, &hdr, OP_RW, self.conns[i].local_port, self.conns[i].peer_port, n, 0, i)
+                    self.tell(a, Msg.init(M_DELIVERED, self.conns[i].id, 0, n))
+                    return true
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(self.conns)) {
+            if (self.conns[i].state == OPEN and self.conns[i].eof and @len(self.conns[i].pending) == self.conns[i].pending_at) {
+                self.conns[i].state = CLOSING
+                self.header(a, &hdr, OP_SHUTDOWN, self.conns[i].local_port, self.conns[i].peer_port, 0, SHUTDOWN_SEND, i)
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    // A packet's header from the host to the guest: ours the source; the
+    // credit fields from connection slot (none: 0).
+    fn header(inout self: Vsock, a: Allocator, inout out: Buf(u8), op: u64, local_port: u64, peer_port: u64, len: u64, flags: u64, slot: i64) void {
+        var fwd: u64 = 0
+        var alloc: u64 = 0
+        if (slot >= 0 and slot < @len(self.conns) and self.conns[slot].state != FREE) {
+            fwd = self.conns[slot].fwd_cnt
+            alloc = BUF_ALLOC
+            self.conns[slot].told_fwd = fwd
+        }
+        le_put(a, &out, HOST_CID, 8)
+        le_put(a, &out, self.cid, 8)
+        le_put(a, &out, local_port, 4)
+        le_put(a, &out, peer_port, 4)
+        le_put(a, &out, len, 4)
+        le_put(a, &out, TYPE_STREAM, 2)
+        le_put(a, &out, op, 2)
+        le_put(a, &out, flags, 4)
+        le_put(a, &out, alloc, 4)
+        le_put(a, &out, fwd, 4)
+    }
+
+    // Every packet the guest made available, each handled; the chains
+    // given back with nothing written.
+    fn transmit(inout self: Vsock, mem: kvm.GuestMemory, a: Allocator) void {
+        var done = false
+        while (true) {
+            const head = self.t.qs[TXQ].pop(mem)
+            if (head < 0) {
+                break
+            }
+            var p = Buf(u8).empty
+            defer a.free(p)
+            if (self.readable(mem, a, @as(u64, head), &p)) {
+                self.packet(a, p[0..])
+            }
+            if (!self.t.qs[TXQ].push_used(mem, @as(u64, head), 0)) {
+                return
+            }
+            done = true
+        }
+        if (done) {
+            self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+            self.raise = true
+        }
+        self.fill_rx(mem, a)
+    }
+
+    // One packet from the guest, header and payload.
+    fn packet(inout self: Vsock, a: Allocator, p: []u8) void {
+        const src_cid = kvm.le(p, 0, 8)
+        const dst_cid = kvm.le(p, 8, 8)
+        const src_port = kvm.le(p, 16, 4)
+        const dst_port = kvm.le(p, 20, 4)
+        const len = kvm.le(p, 24, 4)
+        const kind = kvm.le(p, 28, 2)
+        const op = kvm.le(p, 30, 2)
+        const flags = kvm.le(p, 32, 4)
+        if (src_cid != self.cid or dst_cid != HOST_CID or kind != TYPE_STREAM or len > @as(u64, @len(p)) - HDR) {
+            if (op != OP_RST) {
+                self.reply_rst(a, dst_port, src_port)
+            }
+            return
+        }
+        const i = self.slot_for(dst_port, src_port)
+        if (i >= 0) {
+            self.conns[i].peer_buf_alloc = kvm.le(p, 36, 4)
+            self.conns[i].peer_fwd_cnt = kvm.le(p, 40, 4)
+        }
+        if (op == OP_REQUEST) {
+            if (i >= 0) {
+                self.reply_rst(a, dst_port, src_port)
+                return
+            }
+            const j = self.new_slot(a)
+            if (j < 0) {
+                self.reply_rst(a, dst_port, src_port)
+                return
+            }
+            self.conns[j].state = GUEST_CONNECTING
+            self.conns[j].id = self.next_id
+            self.next_id = self.next_id + 2
+            self.conns[j].local_port = dst_port
+            self.conns[j].peer_port = src_port
+            self.conns[j].peer_buf_alloc = kvm.le(p, 36, 4)
+            self.conns[j].peer_fwd_cnt = kvm.le(p, 40, 4)
+            self.tell(a, Msg.init(M_CONNECT, self.conns[j].id, dst_port, 0))
+            return
+        }
+        if (i < 0) {
+            if (op != OP_RST) {
+                self.reply_rst(a, dst_port, src_port)
+            }
+            return
+        }
+        if (op == OP_RESPONSE and self.conns[i].state == HOST_CONNECTING) {
+            self.conns[i].state = OPEN
+            self.tell(a, Msg.init(M_ACCEPTED, self.conns[i].id, 0, 0))
+        } else if (op == OP_RW and (self.conns[i].state == OPEN or self.conns[i].state == CLOSING)) {
+            if (len > 0) {
+                var data = Buf(u8).empty
+                a.append_str(&data, p[@as(i64, HDR)..@as(i64, HDR + len)])
+                self.tell(a, Msg.with(M_WRITE, self.conns[i].id, data))
+            }
+        } else if (op == OP_SHUTDOWN) {
+            // Both ways: the connection ends, with an RST to close it on the
+            // guest's side. The guest sending no more: the host's socket
+            // shut for writing, once what the guest sent is written, so its
+            // reader sees the end; the other way stays open.
+            if (flags & SHUTDOWN_BOTH == SHUTDOWN_BOTH) {
+                self.tell(a, Msg.init(M_CLOSE, self.conns[i].id, 0, 0))
+                self.queue(a, OP_RST, i, 0)
+                self.free_slot(a, i)
+            } else if (flags & SHUTDOWN_SEND != 0) {
+                self.tell(a, Msg.init(M_SHUT, self.conns[i].id, 0, 0))
+            }
+        } else if (op == OP_RST) {
+            self.tell(a, Msg.init(M_CLOSE, self.conns[i].id, 0, 0))
+            self.free_slot(a, i)
+        } else if (op == OP_CREDIT_REQUEST) {
+            self.queue(a, OP_CREDIT_UPDATE, i, 0)
+        } else if (op != OP_CREDIT_UPDATE) {
+            self.tell(a, Msg.init(M_CLOSE, self.conns[i].id, 0, 0))
+            self.queue(a, OP_RST, i, 0)
+            self.free_slot(a, i)
+        }
+    }
+
+    // An RST to the guest for a packet that has no connection.
+    fn reply_rst(inout self: Vsock, a: Allocator, local_port: u64, peer_port: u64) void {
+        self.push_ctl(a, Ctl{ .op = OP_RST, .local_port = local_port, .peer_port = peer_port, .flags = 0, .slot = -1 })
+    }
+
+    fn queue(inout self: Vsock, a: Allocator, op: u64, slot: i64, flags: u64) void {
+        var s = slot
+        if (op == OP_RST) {
+            // Sent once the slot is freed: no credit to tell.
+            s = -1
+        }
+        self.push_ctl(a, Ctl{ .op = op, .local_port = self.conns[slot].local_port, .peer_port = self.conns[slot].peer_port, .flags = flags, .slot = s })
+    }
+
+    fn push_ctl(inout self: Vsock, a: Allocator, c: Ctl) void {
+        // Control packets are few: a guest that posts no buffers cannot make
+        // them pile up past what MAX_CONNS connections would send.
+        if (@len(self.ctl) - self.ctl_head < 4 * MAX_CONNS) {
+            a.push(&self.ctl, c)
+        }
+    }
+
+    // A message to the muxer, and a byte to wake it.
+    fn tell(inout self: Vsock, a: Allocator, sink m: Msg) void {
+        self.cmds.send(m)
+        kvm.write_byte(a, self.wake)
+    }
+
+    fn slot_of(self: Vsock, id: u64) i64 {
+        var i = 0
+        while (i < @len(self.conns)) {
+            if (self.conns[i].state != FREE and self.conns[i].id == id) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn slot_for(self: Vsock, local_port: u64, peer_port: u64) i64 {
+        var i = 0
+        while (i < @len(self.conns)) {
+            if (self.conns[i].state != FREE and self.conns[i].local_port == local_port and self.conns[i].peer_port == peer_port) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // A free slot, made new; -1 when MAX_CONNS are in use.
+    fn new_slot(inout self: Vsock, a: Allocator) i64 {
+        var i = 0
+        while (i < @len(self.conns)) {
+            if (self.conns[i].state == FREE) {
+                return i
+            }
+            i = i + 1
+        }
+        if (@len(self.conns) >= MAX_CONNS) {
+            return -1
+        }
+        a.push(&self.conns, Conn{ .state = FREE, .id = 0, .local_port = 0, .peer_port = 0, .peer_buf_alloc = 0, .peer_fwd_cnt = 0, .tx_cnt = 0, .fwd_cnt = 0, .told_fwd = 0, .eof = false, .pending = Buf(u8).empty, .pending_at = 0 })
+        return @len(self.conns) - 1
+    }
+
+    fn free_slot(inout self: Vsock, a: Allocator, i: i64) void {
+        self.conns[i].state = FREE
+        self.conns[i].peer_buf_alloc = 0
+        self.conns[i].peer_fwd_cnt = 0
+        self.conns[i].tx_cnt = 0
+        self.conns[i].fwd_cnt = 0
+        self.conns[i].told_fwd = 0
+        self.conns[i].eof = false
+        a.resize(&self.conns[i].pending, 0, 0)
+        self.conns[i].pending_at = 0
+    }
+
+    // The next n bytes of slot i's pending data, gone: the offset moved;
+    // the buffer emptied when it is all gone, or copied down once what is
+    // gone outweighs what is left.
+    fn drop_front(inout self: Vsock, a: Allocator, i: i64, n: i64) void {
+        self.conns[i].pending_at = self.conns[i].pending_at + n
+        const at = self.conns[i].pending_at
+        const len = @len(self.conns[i].pending)
+        if (at == len) {
+            a.resize(&self.conns[i].pending, 0, 0)
+            self.conns[i].pending_at = 0
+        } else if (at >= COMPACT and at * 2 >= len) {
+            var rest = Buf(u8).empty
+            a.append_str(&rest, self.conns[i].pending[at..len])
+            a.free(@replace(&self.conns[i].pending, rest))
+            self.conns[i].pending_at = 0
+        }
+    }
+
+    // The writable bytes of the chain at head; 0 for one that is no
+    // receive buffer.
+    fn writable(self: Vsock, mem: kvm.GuestMemory, head: u64) u64 {
+        const c = self.t.qs[RXQ].chain(mem, head)
+        if (!c.ok or c.readable != 0) {
+            return 0
+        }
+        return c.writable
+    }
+
+    // bytes into the writable stream of the rx chain at head, a copy per
+    // descriptor; false when they do not fit.
+    fn put(self: Vsock, mem: kvm.GuestMemory, head: u64, bytes: []u8) bool {
+        const q = self.t.qs[RXQ]
+        const c = q.chain(mem, head)
+        const n = @as(u64, @len(bytes))
+        if (!c.ok or c.readable != 0 or c.writable < n) {
+            return false
+        }
+        var start: u64 = 0
+        var d = head
+        var k: u64 = 0
+        while (k < c.count and start < n) {
+            const x = q.desc_at(mem, d)
+            var hi = start + x.len
+            if (hi > n) {
+                hi = n
+            }
+            if (start < hi) {
+                mem.write(x.addr, bytes[@as(i64, start)..@as(i64, hi)]) catch {
+                    return false
+                }
+            }
+            start = start + x.len
+            d = x.next
+            k = k + 1
+        }
+        return true
+    }
+
+    // The readable stream of the tx chain at head into out: a header and
+    // at most MAX_PAYLOAD after it; false for a chain that is not one.
+    fn readable(self: Vsock, mem: kvm.GuestMemory, a: Allocator, head: u64, inout out: Buf(u8)) bool {
+        const q = self.t.qs[TXQ]
+        const c = q.chain(mem, head)
+        if (!c.ok or !c.ordered or c.readable < HDR or c.readable > HDR + MAX_PAYLOAD) {
+            return false
+        }
+        var d = head
+        var k: u64 = 0
+        while (k < c.count) {
+            const x = q.desc_at(mem, d)
+            if (x.flags & virtq.DESC_F_WRITE == 0 and x.len > 0) {
+                mem.append_to(a, &out, x.addr, @as(i64, x.len)) catch {
+                    return false
+                }
+            }
+            d = x.next
+            k = k + 1
+        }
+        return true
+    }
+}
+
+// n bytes of v, little-endian, at the end of out.
+fn le_put(a: Allocator, inout out: Buf(u8), v: u64, n: i64) void {
+    var x = v
+    var i = 0
+    while (i < n) {
+        a.push(&out, @as(u8, x & 0xff))
+        x = x >> 8
+        i = i + 1
+    }
+}
+
+// A host's side of a connection, the muxer's: fd -1 once closed.
+const PH_LINE = 1    // accepted; its "CONNECT P\n" line being read
+const PH_WAIT = 2    // the guest asked to take it (M_HOST sent)
+const PH_OPEN = 3
+const PH_EOF = 4     // read to its end, or gone: no longer polled
+
+const HostConn = struct {
+    id: u64
+    fd: i32
+    phase: i64
+    local_port: u64
+    // Bytes read and sent the device, not yet delivered to the guest.
+    outstanding: u64
+    // Bytes to write, from out_at on: the guest's, after ok_left bytes of
+    // "OK L\n".
+    out: Buf(u8)
+    out_at: i64
+    ok_left: i64
+    // The CONNECT line as read; after it, bytes the host sent before the
+    // guest took the connection, for the device once it has.
+    line: Buf(u8)
+    // The guest sends no more: shut for writing once out is written.
+    shut: bool
+    // The guest closed it: closed once out is written.
+    closing: bool
+}
+
+// The muxer: every host socket, waited on together (poll), and the device
+// told what each does; the device's commands carried out. It runs until
+// the VMM ends. own is a receiver of events kept open, never read, so that
+// the device's close of its receiver is never the last on messages this
+// thread may still send.
+// A guest's connection is dialled (UDS_P) on a thread of its own (dial):
+// a host program slow to accept would otherwise hold the muxer in
+// connect(2), and every other connection with it. back is a sender of the
+// muxer's own channel, for the dialers; wake_w the pipe's write end, for
+// them to wake it.
+fn mux_loop(sink events: Sender(Msg), sink own: Receiver(Msg), sink cmds: Receiver(Msg), sink back: Sender(Msg), sink armed: Atomic, a: Allocator, threads: Threads, vm: kvm.Vm, irq: u64, wake_r: i32, wake_w: i32, listener: i32, uds_path: str) void {
+    defer events.close()
+    defer own.close()
+    defer cmds.close()
+    defer back.close()
+    defer armed.close()
+    var conns = Buf(HostConn).empty
+    defer a.free(conns)
+    // Connections the guest gave up on while they were dialled: the socket
+    // a dialer brings back for one is closed.
+    var dropped = Buf(u64).empty
+    defer a.free(dropped)
+    var next_id: u64 = 2
+    // The ports the guest sees for connections the host began.
+    var next_port: u64 = 1073741824
+    const buf = a.alloc(CHUNK, @as(u8, 0))
+    defer a.free(buf)
+    var fds = Buf(u8).empty
+    defer a.free(fds)
+    while (true) {
+        compact(a, &conns)
+        a.resize(&fds, 0, 0)
+        pollfd(a, &fds, wake_r, kvm.POLLIN)
+        pollfd(a, &fds, listener, kvm.POLLIN)
+        var i = 0
+        while (i < @len(conns)) {
+            var ev: u64 = 0
+            var fd = conns[i].fd
+            const ph = conns[i].phase
+            if (ph == PH_LINE or (ph == PH_OPEN and conns[i].outstanding < READ_CAP)) {
+                ev = ev | kvm.POLLIN
+            }
+            if (@len(conns[i].out) > conns[i].out_at) {
+                ev = ev | kvm.POLLOUT
+            }
+            if (ph == PH_EOF and ev == 0) {
+                // Read to its end, with nothing to write: not polled, as a
+                // socket hung up reports POLLHUP for ever. One whose host
+                // only stopped sending still takes what the guest sends.
+                fd = -1
+            }
+            pollfd(a, &fds, fd, ev)
+            i = i + 1
+        }
+        const polled = @len(conns)
+        if (kvm.poll_fds(fds, 2 + polled) < 0) {
+            continue
+        }
+        var told = false
+        if (revents(fds, 0) != 0) {
+            _ = kvm.read_fd(wake_r, buf)
+        }
+        while (cmds.recv_timeout(0)) |m| {
+            if (command(a, &conns, &dropped, events, back, threads, wake_w, m, uds_path)) {
+                told = true
+            }
+        }
+        if (revents(fds, 1) & kvm.POLLIN != 0) {
+            const c = kvm.accept_conn(listener)
+            if (c >= 0 and live(conns) >= 2 * MAX_CONNS) {
+                kvm.close_file(c)
+            } else if (c >= 0) {
+                kvm.set_nonblock(c)
+                a.push(&conns, HostConn{ .id = next_id, .fd = c, .phase = PH_LINE, .local_port = next_port, .outstanding = 0, .out = Buf(u8).empty, .out_at = 0, .ok_left = 0, .line = Buf(u8).empty, .shut = false, .closing = false })
+                next_id = next_id + 2
+                next_port = next_port + 1
+            }
+        }
+        i = 0
+        while (i < polled) {
+            const r = revents(fds, 2 + i)
+            if (conns[i].fd >= 0 and r != 0) {
+                if (r & (kvm.POLLIN | kvm.POLLHUP | kvm.POLLERR) != 0 and conns[i].phase != PH_EOF) {
+                    if (take_in(a, &conns, i, events, buf)) {
+                        told = true
+                    }
+                } else if (r & (kvm.POLLHUP | kvm.POLLERR) != 0) {
+                    // Gone both ways: what waited to be written never will be.
+                    a.resize(&conns[i].out, 0, 0)
+                    conns[i].out_at = 0
+                    if (conns[i].closing) {
+                        kvm.close_file(conns[i].fd)
+                        conns[i].fd = -1
+                    }
+                }
+                if (r & kvm.POLLOUT != 0 and conns[i].fd >= 0) {
+                    if (flush(a, &conns, i, events)) {
+                        told = true
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if (told and armed.load() != 0) {
+            vm.irq_pulse(a, irq) catch {}
+        }
+    }
+}
+
+// A message from the device carried out: whether the device was told
+// something back.
+fn command(a: Allocator, inout conns: Buf(HostConn), inout dropped: Buf(u64), events: Sender(Msg), back: Sender(Msg), threads: Threads, wake_w: i32, sink m: Msg, uds_path: str) bool {
+    defer m.deinit(a)
+    if (m.kind == M_CONNECT) {
+        var path = a.concat(uds_path, "_")
+        a.append_int(&path, @as(i64, m.port))
+        threads.spawn(dial, back.clone(), a, path, m.id, m.port, wake_w).detach()
+        return false
+    }
+    if (m.kind == M_DIALED) {
+        var gone = -1
+        var k = 0
+        while (k < @len(dropped)) {
+            if (dropped[k] == m.id) {
+                gone = k
+            }
+            k = k + 1
+        }
+        if (gone >= 0) {
+            const last = @len(dropped) - 1
+            dropped[gone] = dropped[last]
+            a.resize(&dropped, last, 0)
+            if (m.n > 0) {
+                kvm.close_file(@as(i32, m.n - 1))
+            }
+            return false
+        }
+        if (m.n == 0) {
+            events.send(Msg.init(M_FAILED, m.id, 0, 0))
+            return true
+        }
+        const fd = @as(i32, m.n - 1)
+        kvm.set_nonblock(fd)
+        a.push(&conns, HostConn{ .id = m.id, .fd = fd, .phase = PH_OPEN, .local_port = m.port, .outstanding = 0, .out = Buf(u8).empty, .out_at = 0, .ok_left = 0, .line = Buf(u8).empty, .shut = false, .closing = false })
+        events.send(Msg.init(M_CONNECTED, m.id, 0, 0))
+        return true
+    }
+    const i = find(conns, m.id)
+    if (i < 0) {
+        // Closed while it was dialled: its socket, when it comes, is closed.
+        if (m.kind == M_CLOSE and m.id % 2 == 1 and @len(dropped) < 4 * MAX_CONNS) {
+            a.push(&dropped, m.id)
+        }
+        return false
+    }
+    if (m.kind == M_WRITE) {
+        a.append_str(&conns[i].out, m.data)
+    } else if (m.kind == M_CLOSE) {
+        // What the guest sent before it closed is written first: a WRITE and
+        // a CLOSE can come together, and the bytes would be lost. Nothing
+        // more is read, for a device that has let the connection go.
+        if (@len(conns[i].out) > conns[i].out_at) {
+            conns[i].closing = true
+            conns[i].phase = PH_EOF
+        } else {
+            kvm.close_file(conns[i].fd)
+            conns[i].fd = -1
+        }
+    } else if (m.kind == M_ACCEPTED and conns[i].phase == PH_WAIT) {
+        conns[i].phase = PH_OPEN
+        var ok = a.concat("OK ", "")
+        a.append_int(&ok, @as(i64, conns[i].local_port))
+        a.push(&ok, '\n')
+        const head = @len(ok)
+        a.append_str(&ok, conns[i].out[conns[i].out_at..@len(conns[i].out)])
+        conns[i].ok_left = head
+        a.free(@replace(&conns[i].out, ok))
+        conns[i].out_at = 0
+        // Bytes the host sent before the guest took the connection.
+        if (@len(conns[i].line) > 0) {
+            var early = Buf(u8).empty
+            a.append_str(&early, conns[i].line)
+            conns[i].outstanding = conns[i].outstanding + @as(u64, @len(early))
+            a.resize(&conns[i].line, 0, 0)
+            events.send(Msg.with(M_DATA, conns[i].id, early))
+            return true
+        }
+    } else if (m.kind == M_SHUT) {
+        conns[i].shut = true
+        if (@len(conns[i].out) == conns[i].out_at) {
+            kvm.shut_write(conns[i].fd)
+        }
+    } else if (m.kind == M_DELIVERED) {
+        if (m.n >= conns[i].outstanding) {
+            conns[i].outstanding = 0
+        } else {
+            conns[i].outstanding = conns[i].outstanding - m.n
+        }
+    }
+    return false
+}
+
+// One guest connection dialled: path connected to, the socket (or that it
+// failed) sent the muxer on back, and the muxer woken.
+fn dial(sink back: Sender(Msg), a: Allocator, sink path: Buf(u8), id: u64, port: u64, wake_w: i32) void {
+    defer back.close()
+    defer a.free(path)
+    var n: u64 = 0
+    const fd = kvm.connect_unix_bytes(a, path[0..]) catch -1
+    if (fd >= 0) {
+        n = @as(u64, fd) + 1
+    }
+    back.send(Msg.init(M_DIALED, id, port, n))
+    kvm.write_byte(a, wake_w)
+}
+
+// Connection i ready to read (or at its end): its CONNECT line, or data
+// for the device. Whether the device was told something.
+fn take_in(a: Allocator, inout conns: Buf(HostConn), i: i64, events: Sender(Msg), buf: Buf(u8)) bool {
+    const n = kvm.read_fd(conns[i].fd, buf)
+    if (conns[i].phase == PH_LINE) {
+        if (n <= 0) {
+            kvm.close_file(conns[i].fd)
+            conns[i].fd = -1
+            return false
+        }
+        a.append_str(&conns[i].line, buf[0..n])
+        const nl = newline(conns[i].line[0..])
+        if (nl < 0) {
+            if (@len(conns[i].line) > 64) {
+                kvm.close_file(conns[i].fd)
+                conns[i].fd = -1
+            }
+            return false
+        }
+        const port = connect_port(conns[i].line[0..nl])
+        if (port < 0) {
+            kvm.close_file(conns[i].fd)
+            conns[i].fd = -1
+            return false
+        }
+        // What came after the line stays in it, for the device later.
+        var k = 0
+        const rest = @len(conns[i].line) - nl - 1
+        while (k < rest) {
+            conns[i].line[k] = conns[i].line[nl + 1 + k]
+            k = k + 1
+        }
+        a.resize(&conns[i].line, rest, 0)
+        conns[i].phase = PH_WAIT
+        events.send(Msg.init(M_HOST, conns[i].id, @as(u64, port), conns[i].local_port))
+        return true
+    }
+    if (conns[i].phase == PH_WAIT) {
+        // The host left before the guest took it.
+        conns[i].phase = PH_EOF
+        events.send(Msg.init(M_EOF, conns[i].id, 0, 0))
+        return true
+    }
+    if (n <= 0) {
+        conns[i].phase = PH_EOF
+        events.send(Msg.init(M_EOF, conns[i].id, 0, 0))
+        return true
+    }
+    var data = Buf(u8).empty
+    a.append_str(&data, buf[0..n])
+    conns[i].outstanding = conns[i].outstanding + @as(u64, n)
+    events.send(Msg.with(M_DATA, conns[i].id, data))
+    return true
+}
+
+// Connection i ready to write: as much of its out as it takes, the
+// device told how many of the guest's bytes went (the OK line not among
+// them).
+fn flush(a: Allocator, inout conns: Buf(HostConn), i: i64, events: Sender(Msg)) bool {
+    const at = conns[i].out_at
+    const len = @len(conns[i].out)
+    const n = kvm.send_some(conns[i].fd, conns[i].out[at..len])
+    if (n <= 0) {
+        return false
+    }
+    var ok = conns[i].ok_left
+    if (ok > n) {
+        ok = n
+    }
+    conns[i].ok_left = conns[i].ok_left - ok
+    // The offset moved, not the bytes; emptied when all are written, copied
+    // down once what is written outweighs what is left.
+    conns[i].out_at = at + n
+    const left = len - conns[i].out_at
+    if (left == 0) {
+        a.resize(&conns[i].out, 0, 0)
+        conns[i].out_at = 0
+    } else if (conns[i].out_at >= COMPACT and conns[i].out_at * 2 >= len) {
+        var rest = Buf(u8).empty
+        a.append_str(&rest, conns[i].out[conns[i].out_at..len])
+        a.free(@replace(&conns[i].out, rest))
+        conns[i].out_at = 0
+    }
+    if (left == 0 and conns[i].closing) {
+        kvm.close_file(conns[i].fd)
+        conns[i].fd = -1
+        return false
+    }
+    if (left == 0 and conns[i].shut) {
+        kvm.shut_write(conns[i].fd)
+    }
+    if (n - ok > 0) {
+        events.send(Msg.init(M_WRITTEN, conns[i].id, 0, @as(u64, n - ok)))
+        return true
+    }
+    return false
+}
+
+// The connections still open, in order: closed ones dropped.
+fn compact(a: Allocator, inout conns: Buf(HostConn)) void {
+    var kept = Buf(HostConn).empty
+    var i = 0
+    while (i < @len(conns)) {
+        if (conns[i].fd >= 0) {
+            a.push(&kept, @replace(&conns[i], HostConn{ .id = 0, .fd = -1, .phase = 0, .local_port = 0, .outstanding = 0, .out = Buf(u8).empty, .out_at = 0, .ok_left = 0, .line = Buf(u8).empty, .shut = false, .closing = false }))
+        }
+        i = i + 1
+    }
+    a.free(@replace(&conns, kept))
+}
+
+fn live(conns: Buf(HostConn)) i64 {
+    var n = 0
+    var i = 0
+    while (i < @len(conns)) {
+        if (conns[i].fd >= 0) {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn find(conns: Buf(HostConn), id: u64) i64 {
+    var i = 0
+    while (i < @len(conns)) {
+        if (conns[i].fd >= 0 and conns[i].id == id) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// A struct pollfd: fd, events (i16), revents (i16).
+// A negative fd (-1: none) poll(2) leaves alone: written as the i32's
+// bits, which a cast to u64 would refuse.
+fn pollfd(a: Allocator, inout fds: Buf(u8), fd: i32, ev: u64) void {
+    var bits: u64 = 0xffffffff
+    if (fd >= 0) {
+        bits = @as(u64, fd)
+    }
+    le_put(a, &fds, bits, 4)
+    le_put(a, &fds, ev, 2)
+    le_put(a, &fds, 0, 2)
+}
+
+fn revents(fds: Buf(u8), i: i64) u64 {
+    return kvm.le(fds[0..], i * 8 + 6, 2)
+}
+
+fn newline(b: []u8) i64 {
+    var i = 0
+    while (i < @len(b)) {
+        if (b[i] == '\n') {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// The port of "CONNECT P" (a '\r' before the newline allowed); -1 when
+// the line is not one.
+fn connect_port(line: []u8) i64 {
+    var n = @len(line)
+    if (n > 0 and line[n - 1] == '\r') {
+        n = n - 1
+    }
+    const word = "CONNECT "
+    if (n <= @len(word) or line[0..@len(word)] != word) {
+        return -1
+    }
+    var v: i64 = 0
+    var i = @len(word)
+    while (i < n) {
+        if (line[i] < '0' or line[i] > '9' or v > 0xffffffff) {
+            return -1
+        }
+        v = v * 10 + @as(i64, line[i] - '0')
+        i = i + 1
+    }
+    if (v > 0xffffffff) {
+        return -1
+    }
+    return v
+}

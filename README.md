@@ -130,10 +130,10 @@ From the host, `ssh -i ubuntu-24.04.id_rsa root@172.16.0.2` logs in.
 With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
-`/machine-config` and `/actions` with `InstanceStart` or `SendCtrlAltDel`,
+`/machine-config`, `/vsock` and `/actions` with `InstanceStart` or `SendCtrlAltDel`,
 `PATCH /vm`, `PUT /snapshot/create`, `PUT /snapshot/load`, and `GET /`
 and `/machine-config`,
-answered 204, 200 or 400 with a `fault_message`. Drives and network interfaces, at most 19
+answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces and vsock, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
 While the guest runs the API still answers, and refuses configuration
 changes; `PATCH /vm` and `SendCtrlAltDel` act on the running guest. The
@@ -242,6 +242,30 @@ mutable. With 4 vCPUs Ubuntu reaches its login as fast as with
 Firecracker, and four shell loops in parallel take 1.6 s against 5.3 s on
 one vCPU.
 
+With `PUT /vsock` (`guest_cid`, `uds_path`), or `--vsock PATH` with CID 3,
+the guest gets a virtio-vsock device in the slot after the network
+interfaces (`src/vsock.egg`), and the host reaches it through Unix
+sockets as Firecracker's hybrid vsock does. A guest's connection to the
+host's (CID 2) port P goes to the socket `PATH_P`; a host program reaches
+the guest's port P by connecting to `PATH` and sending `CONNECT P\n`, and
+gets `OK L\n` back, L the host's port for it. The device keeps each
+connection's state and the protocol's credit: the guest is sent no more
+than it has room for, and told how much of what it sent has reached the
+host. The sockets belong to a thread of their own, the muxer, that waits
+on all of them with `poll` and trades with the device over two channels:
+what the guest asks (connect, write, shut, close) one way, what the host
+did (connected, data, written, end of data) the other, with a pipe to
+wake the muxer. Once the driver is up, the muxer raises the device's
+interrupt whenever it has told the device something, and the vCPU thread
+takes what it was told whenever the guest touches the device.
+Connecting to a socket can block, so each connect runs on a thread of its
+own. Each side can stop sending and still receive (`SHUTDOWN` with one
+flag, `shutdown(SHUT_WR)` on the socket), and a close waits for what was
+written to reach the socket. Measured on Omarchy with Ubuntu: 200 MB each
+way, guest to host and host to guest, arrive whole (the same MD5) at 100
+to 225 MB/s, and eight connections at once all complete. A microVM with
+vsock cannot be snapshotted yet: create and load are refused.
+
 ## Running
 
 Needs x86_64 Linux with KVM (`/dev/kvm` readable and writable) and a C
@@ -250,7 +274,7 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 
 ```bash
 eggc build --release src/main.egg -o build/firecracker
-./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vcpus N] [CMDLINE]
+./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [CMDLINE]
 ./build/firecracker --api-sock PATH
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src
@@ -258,11 +282,11 @@ eggc run test/real_mode.egg --pkg firecracker=src
 
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
-`test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg` and
-`test/api.egg` need no KVM (the API test makes a round
+`test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
+`test/vsock.egg` and `test/api.egg` need no KVM (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
-device, and the ACPI test follows the tables from the RSDP.
+device; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.
 `run-omarchy.sh [--initramfs | --ubuntu]` syncs this and the Egg compiler
 to a Linux VM over ssh, builds there and boots; `--ubuntu` boots a copy of
 Firecracker's `ubuntu-24.04.ext4`, so the guest's writes never reach the

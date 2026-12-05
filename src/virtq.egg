@@ -65,7 +65,7 @@ const INT_USED_BUFFER: u64 = 1
 
 const QUEUE_MAX: u64 = 256
 // The most queues a device here has: virtio-net's receive and transmit.
-const QUEUES_MAX: u64 = 2
+const QUEUES_MAX: u64 = 3
 
 // struct virtq_desc: addr (u64), len (u32), flags (u16), next (u16)
 const DESC_SIZE: u64 = 16
@@ -303,11 +303,13 @@ const Transport = struct {
     driver_features: u64
     driver_features_sel: u64
     queue_sel: u64
-    qs: [2]Queue
+    // Queues 0 and 1 go in a snapshot (save): the third is vsock's, whose
+    // device is not snapshotted.
+    qs: [3]Queue
     interrupt_status: u64
 
     fn init(device_id: u64, features: u64, nq: u64) Transport {
-        return Transport{ .device_id = device_id, .features = features, .nq = nq, .status = 0, .device_features_sel = 0, .driver_features = 0, .driver_features_sel = 0, .queue_sel = 0, .qs = [2]Queue{ Queue.init(), Queue.init() }, .interrupt_status = 0 }
+        return Transport{ .device_id = device_id, .features = features, .nq = nq, .status = 0, .device_features_sel = 0, .driver_features = 0, .driver_features_sel = 0, .queue_sel = 0, .qs = [3]Queue{ Queue.init(), Queue.init(), Queue.init() }, .interrupt_status = 0 }
     }
 
     // Its registers and queues, for a snapshot (state.egg).

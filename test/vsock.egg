@@ -1,0 +1,236 @@
+// The vsock device as Linux's virtio_vsock driver drives it, on 1 MiB of
+// guest memory in a buffer, the test playing the muxer: what the device
+// asks of it read from its channel, what it tells the device sent on the
+// other. A guest's connection made and refused; data both ways, held to
+// the guest's credit; credit told back; a host's connection; each side
+// stopping, and closing; packets that fit no connection. Needs no KVM.
+uses io, alloc, fs, thread
+allow unsafe
+const kvm = @import("firecracker/kvm")
+const vsock = @import("firecracker/vsock")
+
+const MEM = 0x100000
+const N: u64 = 16
+const BASE: u64 = 0xc0000000
+const RX_DESC: u64 = 0x1000
+const RX_AVAIL: u64 = 0x2000
+const RX_USED: u64 = 0x3000
+const TX_DESC: u64 = 0x4000
+const TX_AVAIL: u64 = 0x5000
+const TX_USED: u64 = 0x6000
+const EV_DESC: u64 = 0x7000
+const EV_AVAIL: u64 = 0x7800
+const EV_USED: u64 = 0x7c00
+const RX_BUF: u64 = 0x10000      // N buffers of 0x1000
+const TX_BUF: u64 = 0x40000
+const F_WRITE: u64 = 2
+const GUEST: u64 = 3
+
+fn set(inout v: vsock.Vsock, mem: kvm.GuestMemory, a: Allocator, off: u64, x: u64) void {
+    _ = v.mmio(mem, a, BASE + off, 4, true, x)
+}
+
+fn desc(mem: kvm.GuestMemory, table: u64, i: u64, addr: u64, len: u64, flags: u64) !void {
+    try mem.write_le(table + i * 16, 8, addr)
+    try mem.write_le(table + i * 16 + 8, 4, len)
+    try mem.write_le(table + i * 16 + 12, 2, flags)
+    try mem.write_le(table + i * 16 + 14, 2, 0)
+}
+
+fn offer(mem: kvm.GuestMemory, avail: u64, head: u64) !void {
+    const idx = try mem.read_le(avail + 2, 2)
+    try mem.write_le(avail + 4 + 2 * (idx % N), 2, head)
+    try mem.write_le(avail + 2, 2, (idx + 1) & 0xffff)
+}
+
+// A packet from the guest: its header and payload in one readable buffer,
+// sent on the tx queue.
+fn send(inout v: vsock.Vsock, mem: kvm.GuestMemory, a: Allocator, src_port: u64, dst_cid: u64, dst_port: u64, op: u64, flags: u64, buf_alloc: u64, fwd_cnt: u64, payload: str) !void {
+    const at = TX_BUF
+    try mem.write_le(at, 8, GUEST)
+    try mem.write_le(at + 8, 8, dst_cid)
+    try mem.write_le(at + 16, 4, src_port)
+    try mem.write_le(at + 20, 4, dst_port)
+    try mem.write_le(at + 24, 4, @as(u64, @len(payload)))
+    try mem.write_le(at + 28, 2, 1)
+    try mem.write_le(at + 30, 2, op)
+    try mem.write_le(at + 32, 4, flags)
+    try mem.write_le(at + 36, 4, buf_alloc)
+    try mem.write_le(at + 40, 4, fwd_cnt)
+    try mem.write(at + 44, payload)
+    try desc(mem, TX_DESC, 0, at, 44 + @as(u64, @len(payload)), 0)
+    try offer(mem, TX_AVAIL, 0)
+    set(&v, mem, a, 0x050, 1)
+}
+
+// Every packet the device has put in the guest's receive buffers since
+// seen, each shown; seen moved past them; each buffer posted again.
+fn received(io: Io, inout v: vsock.Vsock, mem: kvm.GuestMemory, a: Allocator, inout seen: u64) !void {
+    _ = v.mmio(mem, a, BASE + 0x060, 4, false, 0)
+    const idx = try mem.read_le(RX_USED + 2, 2)
+    while (seen != idx) {
+        const slot = RX_USED + 4 + 8 * (seen % N)
+        const id = try mem.read_le(slot, 4)
+        const len = try mem.read_le(slot + 4, 4)
+        const at = RX_BUF + id * 0x1000
+        const ops = "? REQUEST RESPONSE RST SHUTDOWN RW CREDIT_UPDATE CREDIT_REQUEST"
+        const op = try mem.read_le(at + 30, 2)
+        var payload = Buf(u8).empty
+        defer a.free(payload)
+        const n = try mem.read_le(at + 24, 4)
+        if (n > 0) {
+            try mem.append_to(a, &payload, at + 44, @as(i64, n))
+        }
+        io.print("  guest got op ", op, " ", name(ops, op), ": ", try mem.read_le(at, 8), ":", try mem.read_le(at + 16, 4), " -> ", try mem.read_le(at + 8, 8), ":", try mem.read_le(at + 20, 4), ", flags ", try mem.read_le(at + 32, 4), ", buf_alloc ", try mem.read_le(at + 36, 4), ", fwd_cnt ", try mem.read_le(at + 40, 4), ", ", len, " bytes [", payload, "]")
+        try offer(mem, RX_AVAIL, id)
+        seen = (seen + 1) & 0xffff
+    }
+}
+
+// The op's name, the space-separated word op of names.
+fn name(names: str, op: u64) str {
+    var word: u64 = 0
+    var i = 0
+    var start = 0
+    while (i <= @len(names)) {
+        if (i == @len(names) or names[i] == ' ') {
+            if (word == op) {
+                return names[start..i]
+            }
+            word = word + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return "?"
+}
+
+// Everything the device asked of the muxer since last asked, shown.
+fn asked(io: Io, a: Allocator, cmds: Receiver(vsock.Msg)) void {
+    while (cmds.recv_timeout(0)) |m| {
+        io.print("  muxer asked: kind ", m.kind, ", id ", m.id, ", port ", m.port, ", n ", m.n, ", data [", m.data, "]")
+        m.deinit(a)
+    }
+}
+
+fn data(a: Allocator, s: str) Buf(u8) {
+    var b = Buf(u8).empty
+    a.append_str(&b, s)
+    return b
+}
+
+fn main(io: Io, a: Allocator, threads: Threads) !void {
+    const buf = a.alloc(MEM, @as(u8, 0))
+    defer a.free(buf)
+    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
+    const pipe = try kvm.make_pipe(a)
+    defer kvm.close_file(pipe.r)
+    const events = threads.channel(vsock.Msg, 64)
+    const tell = events.sender()
+    defer tell.close()
+    const cmds = threads.channel(vsock.Msg, 64)
+    defer cmds.close()
+    var v = vsock.Vsock.init(GUEST, 0, events, cmds.sender(), pipe.w, threads.atomic(0))
+    play(io, a, &v, mem, tell, cmds) catch |e| {
+        io.print("failed: ", @errorName(e))
+    }
+    v.deinit(a)
+}
+
+// The driver, the guest and the muxer, in turn.
+fn play(io: Io, a: Allocator, inout v: vsock.Vsock, mem: kvm.GuestMemory, tell: Sender(vsock.Msg), cmds: Receiver(vsock.Msg)) !void {
+    io.print("device ", v.mmio(mem, a, BASE + 0x008, 4, false, 0), ", guest_cid ", v.mmio(mem, a, BASE + 0x100, 8, false, 0), ", features ", v.mmio(mem, a, BASE + 0x010, 4, false, 0))
+    // The driver's start: VERSION_1, three queues, DRIVER_OK; every rx
+    // buffer posted.
+    set(&v, mem, a, 0x070, 3)
+    set(&v, mem, a, 0x024, 1)
+    set(&v, mem, a, 0x020, 1)
+    set(&v, mem, a, 0x070, 11)
+    var q: u64 = 0
+    while (q < 3) {
+        var d = RX_DESC
+        var av = RX_AVAIL
+        var u = RX_USED
+        if (q == 1) {
+            d = TX_DESC
+            av = TX_AVAIL
+            u = TX_USED
+        } else if (q == 2) {
+            d = EV_DESC
+            av = EV_AVAIL
+            u = EV_USED
+        }
+        set(&v, mem, a, 0x030, q)
+        set(&v, mem, a, 0x038, N)
+        set(&v, mem, a, 0x080, d)
+        set(&v, mem, a, 0x090, av)
+        set(&v, mem, a, 0x0a0, u)
+        set(&v, mem, a, 0x044, 1)
+        q = q + 1
+    }
+    set(&v, mem, a, 0x070, 15)
+    var i: u64 = 0
+    while (i < N) {
+        try desc(mem, RX_DESC, i, RX_BUF + i * 0x1000, 0x1000, F_WRITE)
+        try offer(mem, RX_AVAIL, i)
+        i = i + 1
+    }
+    var seen: u64 = 0
+
+    io.print("guest connects 1234 -> 2:5000, room for 3 bytes:")
+    try send(&v, mem, a, 1234, 2, 5000, 1, 0, 3, 0, "")
+    asked(io, a, cmds)
+    tell.send(vsock.Msg.init(vsock.M_CONNECTED, 1, 0, 0))
+    try received(io, &v, mem, a, &seen)
+    io.print("guest sends hello:")
+    try send(&v, mem, a, 1234, 2, 5000, 5, 0, 3, 0, "hello")
+    asked(io, a, cmds)
+    io.print("host sends world: 3 bytes now, the guest's credit")
+    tell.send(vsock.Msg.with(vsock.M_DATA, 1, data(a, "world")))
+    try received(io, &v, mem, a, &seen)
+    asked(io, a, cmds)
+    io.print("guest has passed on the 3, and has room for 64 KiB: the rest")
+    try send(&v, mem, a, 1234, 2, 5000, 6, 0, 65536, 3, "")
+    try received(io, &v, mem, a, &seen)
+    asked(io, a, cmds)
+    io.print("host has written 64 KiB of the guest's: a credit update")
+    tell.send(vsock.Msg.init(vsock.M_WRITTEN, 1, 0, 65536))
+    try received(io, &v, mem, a, &seen)
+    io.print("guest asks for credit:")
+    try send(&v, mem, a, 1234, 2, 5000, 7, 0, 65536, 5, "")
+    try received(io, &v, mem, a, &seen)
+    io.print("host sends no more: SHUTDOWN, SEND only")
+    tell.send(vsock.Msg.init(vsock.M_EOF, 1, 0, 0))
+    try received(io, &v, mem, a, &seen)
+    io.print("guest sends no more: the muxer shuts the host's socket for writing")
+    try send(&v, mem, a, 1234, 2, 5000, 4, 2, 65536, 5, "")
+    asked(io, a, cmds)
+    io.print("guest shuts both ways: closed, and an RST")
+    try send(&v, mem, a, 1234, 2, 5000, 4, 3, 65536, 5, "")
+    asked(io, a, cmds)
+    try received(io, &v, mem, a, &seen)
+
+    io.print("guest connects to a port no one serves: refused")
+    try send(&v, mem, a, 1235, 2, 6000, 1, 0, 65536, 0, "")
+    asked(io, a, cmds)
+    tell.send(vsock.Msg.init(vsock.M_FAILED, 3, 0, 0))
+    try received(io, &v, mem, a, &seen)
+
+    io.print("host connects to guest port 52:")
+    tell.send(vsock.Msg.init(vsock.M_HOST, 2, 52, 1073741824))
+    try received(io, &v, mem, a, &seen)
+    io.print("guest takes it:")
+    try send(&v, mem, a, 52, 2, 1073741824, 2, 0, 65536, 0, "")
+    asked(io, a, cmds)
+
+    io.print("a packet to CID 5, and RW on no connection: RSTs; an RST on none: nothing")
+    try send(&v, mem, a, 7000, 5, 80, 1, 0, 65536, 0, "")
+    try send(&v, mem, a, 7001, 2, 81, 5, 0, 65536, 0, "x")
+    try send(&v, mem, a, 7002, 2, 82, 3, 0, 65536, 0, "")
+    try received(io, &v, mem, a, &seen)
+    asked(io, a, cmds)
+
+    io.print("driver reset: the host's side of each connection closed")
+    set(&v, mem, a, 0x070, 0)
+    asked(io, a, cmds)
+}
