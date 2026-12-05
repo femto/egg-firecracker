@@ -3,7 +3,8 @@ statistics sent before DRIVER_OK: {"target_pages": 0, "actual_pages": 0, "target
 driver up: the API and stats threads may raise the interrupt 1; num_pages 0, generation 0
 PATCH /balloon 1 MiB: at the interrupt handler's read, a configuration change
   InterruptStatus 2 (CONFIG 2), num_pages 256, generation 1; read as 8 bytes 256
-inflate 0x80, 0x81, 0x82, 0x90 and 0x100 (past guest memory):
+inflate 0x80, 0x81, 0x82, 0x90 and 0x100 (past guest memory), each written to first, as is 0x91:
+  read again: 0 0 0; 0x91, not given: 12370169555311111083
   pages given back 4, inflate chains used 1, interrupt true, InterruptStatus 1
   the driver says it holds 4: actual 4, read back 4
 deflate 0x80 and 0x81:

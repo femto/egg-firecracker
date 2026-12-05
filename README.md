@@ -137,7 +137,7 @@ Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces, vsock and balloon, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
 While the guest runs the API still answers, and refuses configuration
-changes; `PATCH /vm`, `PATCH /balloon` and `SendCtrlAltDel` act on the running guest. The
+changes; `PATCH /vm`, `PATCH /balloon`, `PATCH /balloon/statistics` and `SendCtrlAltDel` act on the running guest. The
 requests are read by a small HTTP/1.1 reader and their bodies by a small
 JSON one (`src/json.egg`), as Egg's `std/http` would bring in socket
 headers that clash with the externs here:
@@ -283,25 +283,29 @@ VMM's socket, and a new guest connection reaches the new VMM's
 With `PUT /balloon` (`amount_mib`, `deflate_on_oom`,
 `stats_polling_interval_s`), the guest gets a virtio balloon device in
 the slot after vsock (`src/balloon.egg`), as Firecracker's: the host asks
-the guest for `amount_mib` of its memory, at the start or at any time
-with `PATCH /balloon`, and Linux's driver takes that many pages from its
+the guest for `amount_mib` of its memory (at most all of it, checked at
+`InstanceStart`, at a load and at each `PATCH` once running), at the
+start or at any time with `PATCH /balloon`, and Linux's driver takes that many pages from its
 own use and hands their numbers to the device, which gives them back to
 the host (`madvise(MADV_DONTNEED)`), so the VMM's memory shrinks. A
 smaller amount gives pages back to the guest, which needs nothing of the
 host. With `deflate_on_oom` the guest may take them back itself when out
 of memory. With statistics, the driver's memory statistics are fetched
-every interval (`PATCH /balloon/statistics` changes it) and served by
+every interval (`PATCH /balloon/statistics` changes it, but once the
+guest runs not to or from 0: whether there are statistics is set before
+the start, as the device's statistics queue is there or not) and served by
 `GET /balloon/statistics`, with the pages asked and held. What the API
 thread sets and reads is Atomics the device shares with it: the API
-thread stores the new amount and raises the device's interrupt, and the
-device tells the driver of it (a configuration change) at the access
-that brings. A thread of its own times the statistics in the same way.
+thread stores the new amount and raises the device's interrupt; the
+interrupt brings the guest's next access to the device, where the device
+tells the driver of the new amount (a configuration change). A thread of its own times the statistics in the same way.
 The balloon is in snapshots, and the VMM that loads one needs it
 configured alike. On Omarchy, Ubuntu with 1 GiB, after a program
 dirtied 700 MiB and exited: the VMM held 852 MB, and inflating to 700 MiB
 took 1.1 s and brought it to 152 MB; deflated, the guest used the 700
-MiB again. A snapshot of a guest with 500 MiB in the balloon writes a
-228 MB memory file, the pages given back being zeros.
+MiB again. A snapshot of a guest of 1 GiB with 500 MiB in the balloon
+writes a memory file of 1 GiB that takes 228 MB on disk: the pages given
+back are zeros, left as holes.
 
 ## Running
 

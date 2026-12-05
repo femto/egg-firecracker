@@ -428,22 +428,25 @@ const Balloon = owned struct {
 
 // The statistics thread: every interval, the statistics due, and the
 // device's interrupt raised while the driver is up, so that the device
-// gives its buffer back. An interval of 0 (statistics turned off) waits a
-// second and looks again. Runs until the process ends; the channel only
-// times it (its sender, held here, never sends).
+// gives its buffer back. It waits a second at a time and reads the
+// interval each time, so that a PATCH to a shorter one acts within a
+// second. Runs until the process ends; the channel only times it (its
+// sender, held here, never sends).
 fn tick(sink share: Link, a: Allocator, threads: Threads, vm: kvm.Vm, irq: u64) void {
     defer share.deinit(a)
     const clock = threads.channel(i64, 1)
     defer clock.close()
     const hold = clock.sender()
     defer hold.close()
+    var waited = 0
     while (true) {
+        _ = clock.recv_timeout(1000)
+        waited = waited + 1
         const secs = share.interval.load()
-        if (secs <= 0) {
-            _ = clock.recv_timeout(1000)
+        if (secs <= 0 or waited < secs) {
             continue
         }
-        _ = clock.recv_timeout(secs * 1000)
+        waited = 0
         share.due.store(1)
         if (share.armed.load() != 0) {
             vm.irq_pulse(a, irq) catch {}

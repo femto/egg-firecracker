@@ -167,6 +167,10 @@ PUT /snapshot/load -> 400 {"fault_message": "The balloon in the snapshot had def
   (0 bytes wait for more)
 PUT /balloon -> 204 
   (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The balloon's amount_mib is more than the snapshot's memory."}
+  (0 bytes wait for more)
+PUT /balloon -> 204 
+  (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
   (0 bytes wait for more)
 GET /balloon -> 400 {"fault_message": "No balloon device is configured."}

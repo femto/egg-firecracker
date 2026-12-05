@@ -1,7 +1,9 @@
 // The balloon device as Linux's virtio_balloon driver drives it, on 1 MiB
-// of guest memory in a buffer, the test holding the API's side of the
+// of guest memory (anonymous, page-aligned, so that madvise acts as on a
+// guest's), the test holding the API's side of the
 // shared state (balloon.Link): a target told the driver as a configuration
-// change; pages inflated (those outside guest memory skipped) and
+// change; pages inflated, given back to the host (zero when read again,
+// a page beside them not; those outside guest memory skipped), and
 // deflated; the driver's actual; statistics, the first sent before
 // DRIVER_OK as Linux sends them, taken, held and given back when due; the device saved for a snapshot and restored, a new target
 // told; a driver reset. Needs no KVM.
@@ -80,9 +82,8 @@ fn send_stats(inout b: balloon.Balloon, mem: kvm.GuestMemory, a: Allocator, free
 }
 
 fn main(io: Io, a: Allocator, threads: Threads) !void {
-    const buf = a.alloc(MEM, @as(u8, 0))
-    defer a.free(buf)
-    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
+    const mem = try kvm.anon_memory(a, MEM)
+    defer kvm.unmap(mem.base, MEM)
     const api_side = balloon.Link.init(threads, a, 0, 5)
     defer api_side.deinit(a)
     var b = balloon.Balloon.init(0, true, true, api_side.clone(a))
@@ -126,9 +127,16 @@ fn play(io: Io, a: Allocator, threads: Threads, inout b: balloon.Balloon, mem: k
     set(&b, mem, a, 0x064, status)
     io.print("  InterruptStatus ", status, " (CONFIG 2), num_pages ", b.mmio(mem, a, BASE + 0x100, 4, false, 0), ", generation ", get(&b, mem, a, 0x0fc), "; read as 8 bytes ", b.mmio(mem, a, BASE + 0x100, 8, false, 0))
 
-    io.print("inflate 0x80, 0x81, 0x82, 0x90 and 0x100 (past guest memory):")
+    io.print("inflate 0x80, 0x81, 0x82, 0x90 and 0x100 (past guest memory), each written to first, as is 0x91:")
+    const marked = [5]u64{ 0x80, 0x81, 0x82, 0x90, 0x91 }
+    var m = 0
+    while (m < 5) {
+        try mem.write_le(marked[m] * 0x1000 + 100, 8, 0xabababababababab)
+        m = m + 1
+    }
     const up = [5]u64{ 0x80, 0x81, 0x82, 0x90, 0x100 }
     try send_pfns(&b, mem, a, 0, up[0..])
+    io.print("  read again: ", try mem.read_le(0x80000 + 100, 8), " ", try mem.read_le(0x82000 + 100, 8), " ", try mem.read_le(0x90000 + 100, 8), "; 0x91, not given: ", try mem.read_le(0x91000 + 100, 8))
     io.print("  pages given back ", b.inflated, ", inflate chains used ", try mem.read_le(INF_USED + 2, 2), ", interrupt ", b.take_irq(), ", InterruptStatus ", get(&b, mem, a, 0x060))
     set(&b, mem, a, 0x064, 1)
     set(&b, mem, a, 0x104, 4)

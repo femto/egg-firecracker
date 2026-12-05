@@ -311,7 +311,9 @@ fn devices_read(b: []u8, s: Shape) bool {
         _ = r.u64(b)
         _ = r.u64(b)
         _ = r.u64(b)
-        if (!r.ok or r.pos != sec.at + sec.len or (t.nq != 2 and t.nq != 3) or t.device_id != balloon.DEVICE_BALLOON) {
+        // Three queues exactly when it offered statistics.
+        const stats = t.features & balloon.F_STATS_VQ != 0
+        if (!r.ok or r.pos != sec.at + sec.len or (t.nq == 3) != stats or (t.nq != 2 and t.nq != 3) or t.device_id != balloon.DEVICE_BALLOON) {
             return false
         }
     }

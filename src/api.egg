@@ -808,6 +808,9 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if ((shape.balloons > 0) != cfg.has_balloon) {
         return fault(a, "The snapshot had a balloon device and none is configured, or the reverse.")
     }
+    if (cfg.has_balloon and cfg.balloon_mib * MIB > shape.mem_size) {
+        return fault(a, "The balloon's amount_mib is more than the snapshot's memory.")
+    }
     if (shape.balloons > 0 and snapshot.features(bytes[0..], "BALN", 0) != @as(i64, balloon.features(cfg.balloon_deflate, cfg.balloon_interval > 0))) {
         return fault(a, "The balloon in the snapshot had deflate_on_oom or statistics as not configured, or the reverse.")
     }

@@ -317,13 +317,15 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try state_file(a, threads, st, 1)
     one(io, a, &withv, "PUT", "/snapshot/load", load)
     // A balloon in the snapshot (deflate_on_oom, no statistics): none
-    // configured; one without deflate_on_oom; one alike, refused only for
-    // the memory file.
+    // configured; one without deflate_on_oom; one asking more than the
+    // snapshot's 512 MiB; one alike, refused only for the memory file.
     try state_file_with(a, threads, st, 0, true)
     one(io, a, &plain, "PUT", "/snapshot/load", load)
     var withb = api.Config.init()
     defer withb.deinit(a)
     one(io, a, &withb, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": false}")
+    one(io, a, &withb, "PUT", "/snapshot/load", load)
+    one(io, a, &withb, "PUT", "/balloon", "{\"amount_mib\": 600, \"deflate_on_oom\": true}")
     one(io, a, &withb, "PUT", "/snapshot/load", load)
     one(io, a, &withb, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": true}")
     one(io, a, &withb, "PUT", "/snapshot/load", load)

@@ -82,8 +82,8 @@ const Devices = owned struct {
     }
 
     // A snapshot's device state (state.egg) onto these devices, made as the
-    // snapshot's were: the UART, the i8042, each drive and interface, and
-    // vsock, its connections reset (Vsock.restored). A
+    // snapshot's were: the UART, the i8042, each drive and interface,
+    // vsock, its connections reset (Vsock.restored), and the balloon. A
     // section that does not read whole, a queue whose rings are not in
     // guest memory, or another number of devices, refuses it. A drive whose
     // line was up has it raised again, as KVM's line levels are not in the
