@@ -79,7 +79,8 @@ const Devices = owned struct {
     }
 
     // A snapshot's device state (state.egg) onto these devices, made as the
-    // snapshot's were: the UART, the i8042, each drive and interface. A
+    // snapshot's were: the UART, the i8042, each drive and interface, and
+    // vsock, its connections reset (Vsock.restored). A
     // section that does not read whole, a queue whose rings are not in
     // guest memory, or another number of devices, refuses it. A drive whose
     // line was up has it raised again, as KVM's line levels are not in the
@@ -97,7 +98,7 @@ const Devices = owned struct {
         if (s.len < 0 or !r.ok or r.pos != s.at + s.len) {
             return error.BadState
         }
-        if (state.find(b, "BLK_", @as(u64, @len(self.blks))).len >= 0 or state.find(b, "NET_", @as(u64, @len(self.nets))).len >= 0) {
+        if (state.find(b, "BLK_", @as(u64, @len(self.blks))).len >= 0 or state.find(b, "NET_", @as(u64, @len(self.nets))).len >= 0 or state.find(b, "VSCK", @as(u64, @len(self.vsocks))).len >= 0) {
             return error.DevicesDiffer
         }
         var i = 0
@@ -120,6 +121,19 @@ const Devices = owned struct {
             self.nets[i].load(b, &r)
             if (s.len < 0 or !r.ok or r.pos != s.at + s.len or !rings_ok(self.nets[i].t, self.mem)) {
                 return error.BadState
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(self.vsocks)) {
+            s = state.find(b, "VSCK", @as(u64, i))
+            r = state.Cursor.init(s.at, s.at + s.len)
+            self.vsocks[i].load(b, &r)
+            if (s.len < 0 or !r.ok or r.pos != s.at + s.len or !rings_ok(self.vsocks[i].t, self.mem)) {
+                return error.BadState
+            }
+            if (self.vsocks[i].restored(self.mem, a)) {
+                try self.vm.irq_pulse(a, self.vsocks[i].irq)
             }
             i = i + 1
         }

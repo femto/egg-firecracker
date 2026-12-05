@@ -137,7 +137,7 @@ PUT /vsock -> 204
 PUT /vsock -> 204 
   (0 bytes wait for more)
 vsock: CID 7, /w.sock
-PUT /snapshot/load -> 400 {"fault_message": "Snapshots of a microVM with vsock are not supported yet."}
+PUT /snapshot/load -> 400 {"fault_message": "snapshot_path cannot be read."}
   (0 bytes wait for more)
 PUT /boot-source -> 204 
   (0 bytes wait for more)
@@ -147,7 +147,7 @@ PUT /vsock -> 400 {"fault_message": "The requested operation is not supported af
   (0 bytes wait for more)
 PATCH /vm -> 204 
   (0 bytes wait for more)
-PUT /snapshot/create -> 400 {"fault_message": "Snapshots of a microVM with vsock are not supported yet."}
+PUT /snapshot/create -> 400 {"fault_message": "The microVM must be paused for a snapshot: PATCH /vm first."}
   (0 bytes wait for more)
 PUT /boot-source -> 400 {"fault_message": "boot_args is too long: it must be shorter than 2048 bytes."}
   (0 bytes wait for more)

@@ -711,9 +711,6 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (@len(state_path) == 0 or @len(mem_path) == 0 or state_path == mem_path) {
         return fault(a, "snapshot_path and mem_file_path must be two files.")
     }
-    if (@len(cfg.vsock_path) > 0) {
-        return fault(a, "Snapshots of a microVM with vsock are not supported yet.")
-    }
     if (!cfg.paused) {
         return fault(a, "The microVM must be paused for a snapshot: PATCH /vm first.")
     }
@@ -732,9 +729,6 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
 fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (cfg.started) {
         return fault(a, "The microVM is already running.")
-    }
-    if (@len(cfg.vsock_path) > 0) {
-        return fault(a, "Snapshots of a microVM with vsock are not supported yet.")
     }
     const state_path = (json.string(a, body, "snapshot_path") catch {
         return fault(a, "snapshot_path must be a string.")
@@ -762,6 +756,9 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     }
     if (shape.drives != @len(cfg.drives) or shape.nets != @len(cfg.ifaces)) {
         return fault(a, "The snapshot had another number of drives or network interfaces than are configured.")
+    }
+    if ((shape.vsocks > 0) != (@len(cfg.vsock_path) > 0)) {
+        return fault(a, "The snapshot had a vsock device and none is configured, or the reverse.")
     }
     // Each device offering what the configured one does: a drive read-only
     // then and writable now, or the reverse, would have its driver expect

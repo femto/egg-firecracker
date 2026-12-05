@@ -190,7 +190,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     io.print("no boot_args: cmdline [", dflt, "]")
 
     // A vsock device: a CID of 3 and up, a socket path; again, replaced.
-    // No snapshots with one, either way.
+    // Snapshots with one go as without (the checks before the files').
     var vs = api.Config.init()
     defer vs.deinit(a)
     one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 2, \"uds_path\": \"/v.sock\"}")

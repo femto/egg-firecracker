@@ -49,5 +49,9 @@ guest sends 256 KiB, its credit, then a byte more: reset
 a packet to CID 5, and RW on no connection: RSTs; an RST on none: nothing
   guest got op 3 RST: 2:80 -> 3:7000, flags 0, buf_alloc 0, fwd_cnt 0, 44 bytes []
   guest got op 3 RST: 2:81 -> 3:7001, flags 0, buf_alloc 0, fwd_cnt 0, 44 bytes []
+saved for a snapshot, with the host's connection open:
+  227 bytes; read whole true, again the same true
+  restored: interrupt true, event buffers used 1, 4 bytes, id 0 (TRANSPORT_RESET 0); muxer may raise 1; connections 0
+  a network interface's state: read false
 driver reset: the host's side of each connection closed
   muxer asked: kind 3, id 2, port 0, n 0, data []

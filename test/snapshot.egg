@@ -14,12 +14,13 @@ const i8042 = @import("firecracker/i8042")
 const virtio = @import("firecracker/virtio")
 const vnet = @import("firecracker/net")
 const snapshot = @import("firecracker/snapshot")
+const vsock = @import("firecracker/vsock")
 
 fn same(io: Io, what: str, x: Buf(u8), y: Buf(u8), ok: bool) void {
     io.print(what, ": ", @len(x), " bytes, again the same ", x == y, ", read whole ", ok)
 }
 
-fn main(io: Io, a: Allocator) !void {
+fn main(io: Io, a: Allocator, threads: Threads) !void {
     // The UART: IER and LCR written, two bytes received.
     var u = serial.Serial.init()
     _ = u.write(0x3f9, 0x05)
@@ -135,13 +136,17 @@ fn main(io: Io, a: Allocator) !void {
 
     // A whole file for 2 vCPUs, a drive and no interface: its shape; then
     // the same with vCPU 1's MSRS left out, and with 40 vCPUs.
-    io.print("shape of a whole file: ", shaped(a, 2, ""), "; without vCPU 1's REGS: ", shaped(a, 2, "REGS"), "; vCPU 1's MSRS not whole pairs: ", shaped(a, 2, "MSRS"), "; 40 vCPUs: ", shaped(a, 40, ""))
+    io.print("shape of a whole file: ", shaped(a, threads, 2, "").vcpus, "; without vCPU 1's REGS: ", shaped(a, threads, 2, "REGS").vcpus, "; vCPU 1's MSRS not whole pairs: ", shaped(a, threads, 2, "MSRS").vcpus, "; 40 vCPUs: ", shaped(a, threads, 40, "").vcpus)
+    // With a vsock device's section; with one that is a drive's.
+    const with = shaped(a, threads, 2, "+VSCK")
+    io.print("with vsock: ", with.vcpus, " vCPUs, ", with.vsocks, " vsock; without: ", shaped(a, threads, 2, "").vsocks, "; VSCK a drive's: ", shaped(a, threads, 2, "BADVSCK").vcpus)
 }
 
 // A state file with every section a restore wants, each of its size
 // (zeros for KVM's, the devices' as they save), but skip for vCPU 1: how
-// many vCPUs shape finds.
-fn shaped(a: Allocator, vcpus: u64, skip: str) i64 {
+// many vCPUs shape finds. skip "+VSCK" adds a vsock device's section,
+// "BADVSCK" a drive's under its tag.
+fn shaped(a: Allocator, threads: Threads, vcpus: u64, skip: str) snapshot.Shape {
     var f = Buf(u8).empty
     defer a.free(f)
     a.append_str(&f, state.MAGIC)
@@ -169,6 +174,16 @@ fn shaped(a: Allocator, vcpus: u64, skip: str) i64 {
     defer a.free(d)
     virtio.Blk.none().save(a, &d)
     state.put_section(a, &f, "BLK_", 0, d)
+    if (skip == "+VSCK") {
+        var x = Buf(u8).empty
+        defer a.free(x)
+        const vs = vsock.Vsock.init(3, 1, threads.channel(vsock.Msg, 4), threads.channel(vsock.Msg, 4).sender(), -1, threads.atomic(0))
+        vs.save(a, &x)
+        vs.deinit(a)
+        state.put_section(a, &f, "VSCK", 0, x)
+    } else if (skip == "BADVSCK") {
+        state.put_section(a, &f, "VSCK", 0, d)
+    }
     var v: u64 = 0
     while (v < vcpus) {
         if (!(v == 1 and skip == "REGS")) {
@@ -190,7 +205,7 @@ fn shaped(a: Allocator, vcpus: u64, skip: str) i64 {
         zeros(a, &f, "CPID", v, 8)
         v = v + 1
     }
-    return snapshot.shape(f[0..]).vcpus
+    return snapshot.shape(f[0..])
 }
 
 // A section of n zero bytes.

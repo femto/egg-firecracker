@@ -304,8 +304,7 @@ const Transport = struct {
     driver_features: u64
     driver_features_sel: u64
     queue_sel: u64
-    // Queues 0 and 1 go in a snapshot (save): the third is vsock's, whose
-    // device is not snapshotted.
+    // The third is vsock's event queue.
     qs: [3]Queue
     interrupt_status: u64
 
@@ -313,7 +312,9 @@ const Transport = struct {
         return Transport{ .device_id = device_id, .features = features, .nq = nq, .status = 0, .device_features_sel = 0, .driver_features = 0, .driver_features_sel = 0, .queue_sel = 0, .qs = [3]Queue{ Queue.init(), Queue.init(), Queue.init() }, .interrupt_status = 0 }
     }
 
-    // Its registers and queues, for a snapshot (state.egg).
+    // Its registers and queues, for a snapshot (state.egg): queues 0 and 1
+    // always (a drive's second unused), the third only for a device of
+    // three, so that a snapshot from before vsock reads the same.
     fn save(self: Transport, a: Allocator, inout out: Buf(u8)) void {
         state.put_u64(a, &out, self.device_id)
         state.put_u64(a, &out, self.features)
@@ -325,6 +326,9 @@ const Transport = struct {
         state.put_u64(a, &out, self.queue_sel)
         self.qs[0].save(a, &out)
         self.qs[1].save(a, &out)
+        if (self.nq == 3) {
+            self.qs[2].save(a, &out)
+        }
         state.put_u64(a, &out, self.interrupt_status)
     }
 
@@ -343,6 +347,9 @@ const Transport = struct {
         t.queue_sel = r.u64(b)
         t.qs[0] = Queue.load(b, &r)
         t.qs[1] = Queue.load(b, &r)
+        if (t.nq == 3) {
+            t.qs[2] = Queue.load(b, &r)
+        }
         t.interrupt_status = r.u64(b)
         if (t.nq > QUEUES_MAX) {
             r.ok = false

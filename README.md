@@ -264,8 +264,20 @@ own. Each side can stop sending and still receive (`SHUTDOWN` with one
 flag, `shutdown(SHUT_WR)` on the socket), and a close waits for what was
 written to reach the socket. Measured on Omarchy with Ubuntu: 200 MB each
 way, guest to host and host to guest, arrive whole (the same MD5) at 100
-to 225 MB/s, and eight connections at once all complete. A microVM with
-vsock cannot be snapshotted yet: create and load are refused.
+to 225 MB/s, and eight connections at once all complete.
+
+A microVM with vsock snapshots and restores as Firecracker's does. The
+snapshot holds the device's queues, not its connections, whose host
+sides are sockets of the VMM that took it. The VMM that loads it has its
+own vsock (`PUT /vsock` before the load, as with drives; the snapshot and
+the configuration must agree on having one), and once the guest is
+restored the device sends it a `TRANSPORT_RESET` on its event queue:
+Linux drops its connections and reads its CID again, and its listening
+sockets stay. On Omarchy: a guest connection held open across the
+snapshot fails at its next send in the restored guest (`ENOTCONN`), a
+guest program listening before the snapshot answers through the new
+VMM's socket, and a new guest connection reaches the new VMM's
+`PATH_5000`.
 
 ## Running
 
