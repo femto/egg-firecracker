@@ -28,6 +28,24 @@ host connects to guest port 52:
   guest got op 1 REQUEST: 2:1073741824 -> 3:52, flags 0, buf_alloc 262144, fwd_cnt 0, 44 bytes []
 guest takes it:
   muxer asked: kind 4, id 2, port 0, n 0, data []
+three credit requests at once: one update
+  guest got op 6 CREDIT_UPDATE: 2:1073741824 -> 3:52, flags 0, buf_alloc 262144, fwd_cnt 0, 44 bytes []
+receive buffers too short for a header: given back, the update kept for a whole one
+  16 buffers given back empty
+  guest got op 6 CREDIT_UPDATE: 2:1073741824 -> 3:52, flags 0, buf_alloc 262144, fwd_cnt 0, 44 bytes []
+guest's fwd_cnt past what it was sent: no credit, so abc waits
+guest receives no more: abc dropped, and what comes after
+  muxer asked: kind 5, id 2, port 0, n 3, data []
+  muxer asked: kind 5, id 2, port 0, n 4, data []
+guest sends 256 KiB, its credit, then a byte more: reset
+  guest got op 2 RESPONSE: 2:5001 -> 3:1236, flags 0, buf_alloc 262144, fwd_cnt 0, 44 bytes []
+  muxer asked: kind 1, id 5, port 5001, n 0, data []
+  muxer asked: kind 2, id 5, port 0, n 0, data of 65536 bytes
+  muxer asked: kind 2, id 5, port 0, n 0, data of 65536 bytes
+  muxer asked: kind 2, id 5, port 0, n 0, data of 65536 bytes
+  muxer asked: kind 2, id 5, port 0, n 0, data of 65536 bytes
+  muxer asked: kind 3, id 5, port 0, n 0, data []
+  guest got op 3 RST: 2:5001 -> 3:1236, flags 0, buf_alloc 0, fwd_cnt 0, 44 bytes []
 a packet to CID 5, and RW on no connection: RSTs; an RST on none: nothing
   guest got op 3 RST: 2:80 -> 3:7000, flags 0, buf_alloc 0, fwd_cnt 0, 44 bytes []
   guest got op 3 RST: 2:81 -> 3:7001, flags 0, buf_alloc 0, fwd_cnt 0, 44 bytes []

@@ -92,6 +92,10 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
                 a.push(&read_only, arg == "--ro-drive")
             } else if (arg == "--vsock") {
                 vsock_path = args.get(i + 1)
+                if (@len(vsock_path) == 0 or @len(vsock_path) > vsock.UDS_PATH_MAX) {
+                    io.eprint("firecracker: --vsock takes a path of 1 to 96 bytes")
+                    return
+                }
             } else if (arg == "--vcpus") {
                 vcpus = count(args.get(i + 1))
                 if (vcpus < 1 or vcpus > MAX_VCPUS) {
@@ -506,12 +510,21 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     // vsock's listening socket and the pipe that wakes its muxer.
     var listener: i32 = -1
     var vwake = kvm.Pipe{ .r = -1, .w = -1 }
+    // The socket's name, once bound, goes when the VMM does, for the next
+    // one to bind; one this VMM could not bind is another's, and stays.
+    var bound = ""
+    defer kvm.remove_path(a, bound)
     if (@len(vsock_path) > 0) {
         listener = try kvm.listen_unix(a, vsock_path)
+        bound = vsock_path
         vwake = try kvm.make_pipe(a)
         kvm.set_nonblock(vwake.w)
         io.eprint("[vmm] vsock: guest CID ", vsock_cid, ", ", vsock_path)
     }
+    // Until the muxer has them (nothing fails after open_devices).
+    errdefer kvm.close_file(listener)
+    errdefer kvm.close_file(vwake.r)
+    errdefer kvm.close_file(vwake.w)
     const opened = try open_devices(io, a, drives, read_only, taps, macs)
     // Past here nothing fails: the devices, and the channels and Atomics
     // made from here, go to the vCPU threads.

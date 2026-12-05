@@ -22,7 +22,7 @@ const EV_DESC: u64 = 0x7000
 const EV_AVAIL: u64 = 0x7800
 const EV_USED: u64 = 0x7c00
 const RX_BUF: u64 = 0x10000      // N buffers of 0x1000
-const TX_BUF: u64 = 0x40000
+const TX_BUF: u64 = 0x40000      // buffers of 0x10000 and more
 const F_WRITE: u64 = 2
 const GUEST: u64 = 3
 
@@ -45,8 +45,14 @@ fn offer(mem: kvm.GuestMemory, avail: u64, head: u64) !void {
 
 // A packet from the guest: its header and payload in one readable buffer,
 // sent on the tx queue.
-fn send(inout v: vsock.Vsock, mem: kvm.GuestMemory, a: Allocator, src_port: u64, dst_cid: u64, dst_port: u64, op: u64, flags: u64, buf_alloc: u64, fwd_cnt: u64, payload: str) !void {
-    const at = TX_BUF
+fn send(inout v: vsock.Vsock, mem: kvm.GuestMemory, a: Allocator, src_port: u64, dst_cid: u64, dst_port: u64, op: u64, flags: u64, buf_alloc: u64, fwd_cnt: u64, payload: []u8) !void {
+    try pack(mem, 0, src_port, dst_cid, dst_port, op, flags, buf_alloc, fwd_cnt, payload)
+    set(&v, mem, a, 0x050, 1)
+}
+
+// A packet made available in tx buffer k, the device not yet told.
+fn pack(mem: kvm.GuestMemory, k: u64, src_port: u64, dst_cid: u64, dst_port: u64, op: u64, flags: u64, buf_alloc: u64, fwd_cnt: u64, payload: []u8) !void {
+    const at = TX_BUF + k * 0x10000
     try mem.write_le(at, 8, GUEST)
     try mem.write_le(at + 8, 8, dst_cid)
     try mem.write_le(at + 16, 4, src_port)
@@ -58,9 +64,17 @@ fn send(inout v: vsock.Vsock, mem: kvm.GuestMemory, a: Allocator, src_port: u64,
     try mem.write_le(at + 36, 4, buf_alloc)
     try mem.write_le(at + 40, 4, fwd_cnt)
     try mem.write(at + 44, payload)
-    try desc(mem, TX_DESC, 0, at, 44 + @as(u64, @len(payload)), 0)
-    try offer(mem, TX_AVAIL, 0)
-    set(&v, mem, a, 0x050, 1)
+    try desc(mem, TX_DESC, k, at, 44 + @as(u64, @len(payload)), 0)
+    try offer(mem, TX_AVAIL, k)
+}
+
+// Every receive buffer's length.
+fn rx_len(mem: kvm.GuestMemory, len: u64) !void {
+    var i: u64 = 0
+    while (i < N) {
+        try desc(mem, RX_DESC, i, RX_BUF + i * 0x1000, len, F_WRITE)
+        i = i + 1
+    }
 }
 
 // Every packet the device has put in the guest's receive buffers since
@@ -68,10 +82,17 @@ fn send(inout v: vsock.Vsock, mem: kvm.GuestMemory, a: Allocator, src_port: u64,
 fn received(io: Io, inout v: vsock.Vsock, mem: kvm.GuestMemory, a: Allocator, inout seen: u64) !void {
     _ = v.mmio(mem, a, BASE + 0x060, 4, false, 0)
     const idx = try mem.read_le(RX_USED + 2, 2)
+    var empty = 0
     while (seen != idx) {
         const slot = RX_USED + 4 + 8 * (seen % N)
         const id = try mem.read_le(slot, 4)
         const len = try mem.read_le(slot + 4, 4)
+        if (len == 0) {
+            empty = empty + 1
+            try offer(mem, RX_AVAIL, id)
+            seen = (seen + 1) & 0xffff
+            continue
+        }
         const at = RX_BUF + id * 0x1000
         const ops = "? REQUEST RESPONSE RST SHUTDOWN RW CREDIT_UPDATE CREDIT_REQUEST"
         const op = try mem.read_le(at + 30, 2)
@@ -84,6 +105,9 @@ fn received(io: Io, inout v: vsock.Vsock, mem: kvm.GuestMemory, a: Allocator, in
         io.print("  guest got op ", op, " ", name(ops, op), ": ", try mem.read_le(at, 8), ":", try mem.read_le(at + 16, 4), " -> ", try mem.read_le(at + 8, 8), ":", try mem.read_le(at + 20, 4), ", flags ", try mem.read_le(at + 32, 4), ", buf_alloc ", try mem.read_le(at + 36, 4), ", fwd_cnt ", try mem.read_le(at + 40, 4), ", ", len, " bytes [", payload, "]")
         try offer(mem, RX_AVAIL, id)
         seen = (seen + 1) & 0xffff
+    }
+    if (empty > 0) {
+        io.print("  ", empty, " buffers given back empty")
     }
 }
 
@@ -108,7 +132,11 @@ fn name(names: str, op: u64) str {
 // Everything the device asked of the muxer since last asked, shown.
 fn asked(io: Io, a: Allocator, cmds: Receiver(vsock.Msg)) void {
     while (cmds.recv_timeout(0)) |m| {
-        io.print("  muxer asked: kind ", m.kind, ", id ", m.id, ", port ", m.port, ", n ", m.n, ", data [", m.data, "]")
+        if (@len(m.data) > 16) {
+            io.print("  muxer asked: kind ", m.kind, ", id ", m.id, ", port ", m.port, ", n ", m.n, ", data of ", @len(m.data), " bytes")
+        } else {
+            io.print("  muxer asked: kind ", m.kind, ", id ", m.id, ", port ", m.port, ", n ", m.n, ", data [", m.data, "]")
+        }
         m.deinit(a)
     }
 }
@@ -132,7 +160,8 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     defer cmds.close()
     var v = vsock.Vsock.init(GUEST, 0, events, cmds.sender(), pipe.w, threads.atomic(0))
     play(io, a, &v, mem, tell, cmds) catch |e| {
-        io.print("failed: ", @errorName(e))
+        v.deinit(a)
+        return e
     }
     v.deinit(a)
 }
@@ -222,6 +251,48 @@ fn play(io: Io, a: Allocator, inout v: vsock.Vsock, mem: kvm.GuestMemory, tell: 
     io.print("guest takes it:")
     try send(&v, mem, a, 52, 2, 1073741824, 2, 0, 65536, 0, "")
     asked(io, a, cmds)
+
+    io.print("three credit requests at once: one update")
+    try pack(mem, 0, 52, 2, 1073741824, 7, 0, 65536, 0, "")
+    try pack(mem, 1, 52, 2, 1073741824, 7, 0, 65536, 0, "")
+    try pack(mem, 2, 52, 2, 1073741824, 7, 0, 65536, 0, "")
+    set(&v, mem, a, 0x050, 1)
+    try received(io, &v, mem, a, &seen)
+
+    io.print("receive buffers too short for a header: given back, the update kept for a whole one")
+    try rx_len(mem, 20)
+    try send(&v, mem, a, 52, 2, 1073741824, 7, 0, 65536, 0, "")
+    try received(io, &v, mem, a, &seen)
+    try rx_len(mem, 0x1000)
+    try received(io, &v, mem, a, &seen)
+
+    io.print("guest's fwd_cnt past what it was sent: no credit, so abc waits")
+    try send(&v, mem, a, 52, 2, 1073741824, 6, 0, 65536, 100, "")
+    tell.send(vsock.Msg.with(vsock.M_DATA, 2, data(a, "abc")))
+    try received(io, &v, mem, a, &seen)
+    io.print("guest receives no more: abc dropped, and what comes after")
+    try send(&v, mem, a, 52, 2, 1073741824, 4, 1, 65536, 0, "")
+    asked(io, a, cmds)
+    tell.send(vsock.Msg.with(vsock.M_DATA, 2, data(a, "more")))
+    try received(io, &v, mem, a, &seen)
+    asked(io, a, cmds)
+
+    io.print("guest sends 256 KiB, its credit, then a byte more: reset")
+    try send(&v, mem, a, 1236, 2, 5001, 1, 0, 65536, 0, "")
+    tell.send(vsock.Msg.init(vsock.M_CONNECTED, 5, 0, 0))
+    try received(io, &v, mem, a, &seen)
+    asked(io, a, cmds)
+    const big = a.alloc(65536, @as(u8, 'x'))
+    defer a.free(big)
+    var k = 0
+    while (k < 4) {
+        try send(&v, mem, a, 1236, 2, 5001, 5, 0, 65536, 0, big)
+        k = k + 1
+    }
+    asked(io, a, cmds)
+    try send(&v, mem, a, 1236, 2, 5001, 5, 0, 65536, 0, "y")
+    asked(io, a, cmds)
+    try received(io, &v, mem, a, &seen)
 
     io.print("a packet to CID 5, and RW on no connection: RSTs; an RST on none: nothing")
     try send(&v, mem, a, 7000, 5, 80, 1, 0, 65536, 0, "")

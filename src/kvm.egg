@@ -536,6 +536,9 @@ fn sockaddr_un(a: Allocator, path: []u8) !Buf(u8) {
 }
 
 fn remove_path(a: Allocator, path: str) void {
+    if (@len(path) == 0) {
+        return
+    }
     _ = unlink(a.cstr(path))
 }
 

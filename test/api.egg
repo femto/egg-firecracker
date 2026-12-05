@@ -198,6 +198,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"\"}")
     one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": \"3\", \"uds_path\": \"/v.sock\"}")
     one(io, a, &vs, "PUT", "/vsock", "{\"uds_path\": \"/v.sock\"}")
+    one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/0123456789/v.sock\"}")
     one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
     one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 7, \"uds_path\": \"/w.sock\"}")
     io.print("vsock: CID ", vs.vsock_cid, ", ", vs.vsock_path)

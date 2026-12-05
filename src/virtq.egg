@@ -64,7 +64,8 @@ const S_DRIVER_OK: u64 = 4
 const INT_USED_BUFFER: u64 = 1
 
 const QUEUE_MAX: u64 = 256
-// The most queues a device here has: virtio-net's receive and transmit.
+// The most queues a device here has: virtio-vsock's receive, transmit and
+// event (virtio-net has two).
 const QUEUES_MAX: u64 = 3
 
 // struct virtq_desc: addr (u64), len (u32), flags (u16), next (u16)

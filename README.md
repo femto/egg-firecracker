@@ -246,7 +246,8 @@ With `PUT /vsock` (`guest_cid`, `uds_path`), or `--vsock PATH` with CID 3,
 the guest gets a virtio-vsock device in the slot after the network
 interfaces (`src/vsock.egg`), and the host reaches it through Unix
 sockets as Firecracker's hybrid vsock does. A guest's connection to the
-host's (CID 2) port P goes to the socket `PATH_P`; a host program reaches
+host's (CID 2) port P goes to the socket named PATH, `_` and P in decimal
+(`/tmp/v.sock_5000` for port 5000 of `/tmp/v.sock`); a host program reaches
 the guest's port P by connecting to `PATH` and sending `CONNECT P\n`, and
 gets `OK L\n` back, L the host's port for it. The device keeps each
 connection's state and the protocol's credit: the guest is sent no more

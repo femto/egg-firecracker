@@ -28,6 +28,7 @@ const vnet = @import("net.egg")
 const virtq = @import("virtq.egg")
 const snapshot = @import("snapshot.egg")
 const virtio = @import("virtio.egg")
+const vsock = @import("vsock.egg")
 
 // A request, head and body, is no longer than this.
 const MAX_REQUEST = 65536
@@ -597,7 +598,7 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives and network interfaces are at most 19 together.")
+        return fault(a, "Drives, network interfaces and vsock are at most 19 together.")
     }
     const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root, .read_only = ro_now }
     if (at >= 0) {
@@ -651,7 +652,7 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives and network interfaces are at most 19 together.")
+        return fault(a, "Drives, network interfaces and vsock are at most 19 together.")
     }
     const f = Iface{ .id = a.concat(iface_id, ""), .tap = a.concat(tap, ""), .mac = mac }
     if (at >= 0) {
@@ -819,6 +820,9 @@ fn vsock_device(a: Allocator, inout cfg: Config, body: []u8) Reply {
     }
     if (@len(path) == 0) {
         return fault(a, "uds_path must not be empty.")
+    }
+    if (@len(path) > vsock.UDS_PATH_MAX) {
+        return fault(a, "uds_path must be at most 96 bytes, so that it and its _PORT sockets fit a Unix socket address.")
     }
     if (@len(cfg.vsock_path) == 0 and cfg.full()) {
         return fault(a, "Drives, network interfaces and vsock are at most 19 together.")
