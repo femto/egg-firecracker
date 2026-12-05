@@ -82,7 +82,8 @@ const SUN_PATH_BSD = 104
 const MSG_NOSIGNAL_LINUX: i32 = 0x4000
 const MSG_DONTWAIT_LINUX: i32 = 0x40
 const F_SETFL: i32 = 4
-const F_GETFL: i32 = 3
+const F_GETPIPE_SZ: i32 = 1032
+const FIONREAD: u64 = 0x541B
 const O_NONBLOCK_LINUX: i32 = 0x800
 const O_NONBLOCK_BSD: i32 = 0x4
 const O_APPEND_LINUX: i32 = 0x400
@@ -639,22 +640,27 @@ fn redirect_stderr(a: Allocator, fd: i32) bool {
 }
 
 // A line to fd, opened without blocking (open_append), whole or not at
-// all: when the first write takes none of it (a full FIFO), it is lost;
-// when it takes part, the rest is written blocking, as a reader is there,
-// so that no half line is left for it. Whether the line went. Linux only.
+// all, and never waiting: to a pipe (a FIFO), only when its free room
+// (its size, F_GETPIPE_SZ, less what waits in it, FIONREAD) holds the
+// line, so that a reader gone or stalled loses lines rather than stops
+// the VMM, and none is cut short; to a file, as one write. Whether the
+// line went. Linux only.
 fn write_line(a: Allocator, fd: i32, b: []u8) bool {
-    const n = write(fd, @strPtr(b), @as(usize, @len(b)))
-    if (n == @len(b)) {
-        return true
-    }
-    if (n <= 0 or !on_linux(a)) {
+    if (!on_linux(a)) {
         return false
     }
-    const flags = fcntl(fd, F_GETFL, 0)
-    _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK_LINUX)
-    const ok = write_text(fd, b[n..@len(b)])
-    _ = fcntl(fd, F_SETFL, flags)
-    return ok
+    const size = fcntl(fd, F_GETPIPE_SZ, 0)
+    if (size > 0) {
+        const queued = a.alloc(4, @as(u8, 0))
+        defer a.free(queued)
+        if (ioctl(fd, FIONREAD, @as(u64, @intFromPtr(@bufPtr(queued)))) < 0) {
+            return false
+        }
+        if (@len(b) > @as(i64, size) - @as(i64, le(queued[0..], 0, 4))) {
+            return false
+        }
+    }
+    return write(fd, @strPtr(b), @as(usize, @len(b))) == @len(b)
 }
 
 // Text to fd, all of it or as much as it takes; whether all went.

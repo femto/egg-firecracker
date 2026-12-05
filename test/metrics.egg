@@ -24,7 +24,7 @@ fn main(io: Io, a: Allocator) void {
     // A drive whose id has a quote and a backslash: escaped in the name.
     var odd = Buf(u8).empty
     defer a.free(odd)
-    metrics.group(a, &odd, "block_a\"b\\c", metrics.BALLOON_NAMES, metrics.zero())
+    metrics.group(a, &odd, "block_a\"b\\c", metrics.BLOCK_NAMES, metrics.zero())
     io.print("an id needing escapes:", odd)
 
     io.print("levels: ", log.level("Off"), " ", log.level("error"), " ", log.level("WARNING"), " ", log.level("Info"), " ", log.level("debug"), " ", log.level("Trace"), "; Verbose ", log.level("Verbose"), ", empty ", log.level(""))
