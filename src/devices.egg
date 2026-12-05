@@ -15,6 +15,7 @@ const input = @import("input.egg")
 const virtio = @import("virtio.egg")
 const vnet = @import("net.egg")
 const vsock = @import("vsock.egg")
+const balloon = @import("balloon.egg")
 const i8042 = @import("i8042.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
@@ -61,6 +62,8 @@ const Devices = owned struct {
     ports: Buf(vnet.RxPort)
     // The vsock device, when there is one (vsock.egg).
     vsocks: Buf(vsock.Vsock)
+    // The balloon, when there is one (balloon.egg).
+    balloons: Buf(balloon.Balloon)
     // What the guest wrote to the console, up to its newline.
     line: Buf(u8)
     live: bool
@@ -74,13 +77,13 @@ const Devices = owned struct {
     keys: Atomic
     kbd_on: Atomic
 
-    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), sink vsocks: Buf(vsock.Vsock), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
-        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .vsocks = vsocks, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
+    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), sink vsocks: Buf(vsock.Vsock), sink balloons: Buf(balloon.Balloon), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
+        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .vsocks = vsocks, .balloons = balloons, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
     }
 
     // A snapshot's device state (state.egg) onto these devices, made as the
-    // snapshot's were: the UART, the i8042, each drive and interface, and
-    // vsock, its connections reset (Vsock.restored). A
+    // snapshot's were: the UART, the i8042, each drive and interface,
+    // vsock, its connections reset (Vsock.restored), and the balloon. A
     // section that does not read whole, a queue whose rings are not in
     // guest memory, or another number of devices, refuses it. A drive whose
     // line was up has it raised again, as KVM's line levels are not in the
@@ -98,7 +101,7 @@ const Devices = owned struct {
         if (s.len < 0 or !r.ok or r.pos != s.at + s.len) {
             return error.BadState
         }
-        if (state.find(b, "BLK_", @as(u64, @len(self.blks))).len >= 0 or state.find(b, "NET_", @as(u64, @len(self.nets))).len >= 0 or state.find(b, "VSCK", @as(u64, @len(self.vsocks))).len >= 0) {
+        if (state.find(b, "BLK_", @as(u64, @len(self.blks))).len >= 0 or state.find(b, "NET_", @as(u64, @len(self.nets))).len >= 0 or state.find(b, "VSCK", @as(u64, @len(self.vsocks))).len >= 0 or state.find(b, "BALN", @as(u64, @len(self.balloons))).len >= 0) {
             return error.DevicesDiffer
         }
         var i = 0
@@ -137,6 +140,19 @@ const Devices = owned struct {
             }
             i = i + 1
         }
+        i = 0
+        while (i < @len(self.balloons)) {
+            s = state.find(b, "BALN", @as(u64, i))
+            r = state.Cursor.init(s.at, s.at + s.len)
+            self.balloons[i].load(b, &r)
+            if (s.len < 0 or !r.ok or r.pos != s.at + s.len or !rings_ok(self.balloons[i].t, self.mem)) {
+                return error.BadState
+            }
+            if (self.balloons[i].restored(self.mem)) {
+                try self.vm.irq_pulse(a, self.balloons[i].irq)
+            }
+            i = i + 1
+        }
         // What the restored UART and i8042 say for the input and API
         // threads, which raise their interrupts only when these are set.
         if (self.uart.rx_irq_on()) {
@@ -165,6 +181,7 @@ const Devices = owned struct {
         // and its Atomic (see it for why that close cannot panic).
         a.free(self.ports)
         a.free(self.vsocks)
+        a.free(self.balloons)
         a.free(self.line)
         self.rx.close()
         self.rx_on.close()
@@ -242,6 +259,20 @@ const Devices = owned struct {
                     }
                     if (self.vsocks[i].take_irq()) {
                         try self.vm.irq_pulse(a, self.vsocks[i].irq)
+                    }
+                    return GOES_ON
+                }
+                i = i + 1
+            }
+            i = 0
+            while (i < @len(self.balloons)) {
+                if (self.balloons[i].owns(exit.addr)) {
+                    const v = self.balloons[i].mmio(self.mem, a, exit.addr, exit.size, exit.write, exit.data)
+                    if (!exit.write) {
+                        try vcpu.complete_read(exit, v)
+                    }
+                    if (self.balloons[i].take_irq()) {
+                        try self.vm.irq_pulse(a, self.balloons[i].irq)
                     }
                     return GOES_ON
                 }

@@ -12,6 +12,7 @@ const kvm = @import("firecracker/kvm")
 const api = @import("firecracker/api")
 const state = @import("firecracker/state")
 const vsock = @import("firecracker/vsock")
+const balloon = @import("firecracker/balloon")
 const serial = @import("firecracker/serial")
 const i8042 = @import("firecracker/i8042")
 
@@ -107,6 +108,12 @@ fn devices(io: Io, a: Allocator, cfg: api.Config) void {
 // KVM's sections zeros: vsock 0 without a VSCK section, 1 with one, 2
 // with one whose device offered a feature more.
 fn state_file(a: Allocator, threads: Threads, path: str, vsk: i64) !void {
+    try state_file_with(a, threads, path, vsk, false)
+}
+
+// The same, with a balloon's section (deflate_on_oom, no statistics) when
+// bal.
+fn state_file_with(a: Allocator, threads: Threads, path: str, vsk: i64, bal: bool) !void {
     var f = Buf(u8).empty
     defer a.free(f)
     a.append_str(&f, state.MAGIC)
@@ -155,6 +162,16 @@ fn state_file(a: Allocator, threads: Threads, path: str, vsk: i64) !void {
             x[8] = x[8] | 1
         }
         state.put_section(a, &f, "VSCK", 0, x)
+    }
+    if (bal) {
+        const side = balloon.Link.init(threads, a, 0, 0)
+        defer side.deinit(a)
+        var x = Buf(u8).empty
+        defer a.free(x)
+        const b = balloon.Balloon.init(0, true, false, side.clone(a))
+        b.save(a, &x)
+        b.deinit(a)
+        state.put_section(a, &f, "BALN", 0, x)
     }
     kvm.remove_path(a, path)
     try kvm.write_file(a, path, f)
@@ -299,6 +316,55 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &withv, "PUT", "/snapshot/load", load)
     try state_file(a, threads, st, 1)
     one(io, a, &withv, "PUT", "/snapshot/load", load)
+    // A balloon in the snapshot (deflate_on_oom, no statistics): none
+    // configured; one without deflate_on_oom; one asking more than the
+    // snapshot's 512 MiB; one alike, refused only for the memory file.
+    try state_file_with(a, threads, st, 0, true)
+    one(io, a, &plain, "PUT", "/snapshot/load", load)
+    var withb = api.Config.init()
+    defer withb.deinit(a)
+    one(io, a, &withb, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": false}")
+    one(io, a, &withb, "PUT", "/snapshot/load", load)
+    one(io, a, &withb, "PUT", "/balloon", "{\"amount_mib\": 600, \"deflate_on_oom\": true}")
+    one(io, a, &withb, "PUT", "/snapshot/load", load)
+    one(io, a, &withb, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": true}")
+    one(io, a, &withb, "PUT", "/snapshot/load", load)
+
+    // The balloon: PUT before the start, its fields checked; GET; PATCH
+    // of the amount and the interval; statistics once running; the amount
+    // held to the memory at the start and after it.
+    var bl = api.Config.init()
+    defer bl.deinit(a)
+    one(io, a, &bl, "GET", "/balloon", "")
+    one(io, a, &bl, "PATCH", "/balloon", "{\"amount_mib\": 8}")
+    one(io, a, &bl, "PUT", "/balloon", "{\"amount_mib\": 64}")
+    one(io, a, &bl, "PUT", "/balloon", "{\"amount_mib\": -1, \"deflate_on_oom\": true}")
+    one(io, a, &bl, "PUT", "/balloon", "{\"amount_mib\": 64, \"deflate_on_oom\": 1}")
+    one(io, a, &bl, "PUT", "/balloon", "{\"amount_mib\": 64, \"deflate_on_oom\": true, \"stats_polling_interval_s\": 86401}")
+    one(io, a, &bl, "PUT", "/balloon", "{\"amount_mib\": 200, \"deflate_on_oom\": true, \"stats_polling_interval_s\": 2}")
+    one(io, a, &bl, "GET", "/balloon", "")
+    one(io, a, &bl, "PATCH", "/balloon/statistics", "{\"stats_polling_interval_s\": 5}")
+    one(io, a, &bl, "GET", "/balloon/statistics", "")
+    one(io, a, &bl, "PUT", "/balloon/statistics", "{}")
+    one(io, a, &bl, "DELETE", "/balloon", "")
+    one(io, a, &bl, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128}")
+    one(io, a, &bl, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &bl, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &bl, "PATCH", "/balloon", "{\"amount_mib\": 100}")
+    one(io, a, &bl, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &bl, "PUT", "/balloon", "{\"amount_mib\": 1, \"deflate_on_oom\": true}")
+    one(io, a, &bl, "PATCH", "/balloon", "{\"amount_mib\": 129}")
+    one(io, a, &bl, "PATCH", "/balloon/statistics", "{\"stats_polling_interval_s\": 0}")
+    one(io, a, &bl, "GET", "/balloon/statistics", "")
+    // Running, the device's Link attached as main does: PATCH reaches it.
+    const side = balloon.Link.init(threads, a, 100, 5)
+    defer side.deinit(a)
+    bl.attach_balloon(a, side.clone(a), 9)
+    one(io, a, &bl, "PATCH", "/balloon", "{\"amount_mib\": 64}")
+    one(io, a, &bl, "PATCH", "/balloon/statistics", "{\"stats_polling_interval_s\": 1}")
+    side.actual.store(16384)
+    io.print("PATCH reached the device: target ", side.target.load(), " pages, interval ", side.interval.load(), " s, interrupt to raise ", bl.balloon_kick)
+    one(io, a, &bl, "GET", "/balloon/statistics", "")
 
     // boot_args too long; and long enough that the root drive's
     // root=/dev/vda rw takes the line past the boot protocol's 2048:
@@ -372,6 +438,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &many, "PUT", "/drives/d3", "{\"drive_id\": \"d3\", \"path_on_host\": \"/d3b\", \"is_root_device\": true}")
     one(io, a, &many, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\"}")
     one(io, a, &many, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
+    one(io, a, &many, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": false}")
     const first = many.drive_paths(a)
     defer a.free(first)
     io.print(@len(first), " drives, the first ", first[0], ", the second ", first[1])

@@ -29,6 +29,7 @@ const virtio = @import("virtio.egg")
 const acpi = @import("acpi.egg")
 const vnet = @import("net.egg")
 const vsock = @import("vsock.egg")
+const balloon = @import("balloon.egg")
 const virtq = @import("virtq.egg")
 const api = @import("api.egg")
 const i8042 = @import("i8042.egg")
@@ -319,6 +320,21 @@ fn restore_guest(io: Io, a: Allocator, vm: kvm.Vm, mem: kvm.GuestMemory, inout c
     io.eprint("[vmm] restored from a snapshot in ", (time.monotonic() - start) / 1000000, " ms: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, memory mapped from ", snap_mem)
 }
 
+// A balloon device as configured (PUT /balloon): there, whether the guest
+// may deflate when out of memory, whether it has statistics.
+const BalloonCfg = struct {
+    on: bool
+    deflate: bool
+    stats: bool
+}
+
+fn balloon_count(b: BalloonCfg) i64 {
+    if (b.on) {
+        return 1
+    }
+    return 0
+}
+
 // 1 with a vsock device (its socket's path given), 0 without.
 fn vsock_count(path: str) i64 {
     if (@len(path) > 0) {
@@ -442,6 +458,14 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     const vsock_path = a.leak(cfg.vsock_path)
     const snap_state = a.leak(cfg.snap_state)
     const snap_mem_path = a.leak(cfg.snap_mem)
+    // The balloon's shared state: the API thread's handles in cfg, for
+    // PATCH /balloon and GET /balloon/statistics; the device's to run.
+    const bcfg = BalloonCfg{ .on = cfg.has_balloon, .deflate = cfg.balloon_deflate, .stats = cfg.balloon_interval > 0 }
+    const blink = balloon.Link.init(threads, a, cfg.balloon_mib, cfg.balloon_interval)
+    defer blink.deinit(a)
+    if (bcfg.on) {
+        cfg.attach_balloon(a, blink.clone(a), virtq.slot_irq(cfg.balloon_slot()))
+    }
     const keys = threads.atomic(0)
     defer keys.close()
     const kbd_on = threads.atomic(0)
@@ -459,7 +483,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
         snap_mem = snap_mem_path
     }
     defer a.free(snap)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume)
 }
 
 fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str) !void {
@@ -479,7 +503,10 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     defer answer.close()
     const none = Buf(u8).empty
     defer a.free(none)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, vcpus, MEM_SIZE, cmdline, none, "", true)
+    const off = BalloonCfg{ .on = false, .deflate = false, .stats = false }
+    const unused = balloon.Link.init(threads, a, 0, 0)
+    defer unused.deinit(a)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, vcpus, MEM_SIZE, cmdline, none, "", true)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
@@ -488,15 +515,16 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // answered on replies once done (steer).
 // drives: the disk images, the root's first, and whether each is
 // read-only; taps and macs: the network interfaces' TAP devices and MACs.
-// They take the slots in that order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
+// Then vsock and the balloon (bcfg, its state shared with the API thread
+// in blink). They take the slots in that order (virtq.slot_base).
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
     const start = time.monotonic()
     const mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
 
     var cpus = Buf(kvm.Vcpu).empty
     defer a.free(cpus)
     if (@len(snap) == 0) {
-        try boot_guest(io, a, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path), vcpus, cmdline)
+        try boot_guest(io, a, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path) + balloon_count(bcfg), vcpus, cmdline)
     } else {
         try restore_guest(io, a, vm, mem, &cpus, snap, snap_mem, vcpus, start)
     }
@@ -554,6 +582,16 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
         threads.spawn(vsock.mux_loop, events.sender(), events.clone(), orders, back, armed.clone(), a, threads, vm, virtq.slot_irq(slot), vwake.r, vwake.w, listener, vsock_path).detach()
         a.push(&vsocks, vsock.Vsock.init(vsock_cid, slot, events, orders_tx, vwake.w, armed))
     }
+    // The balloon, and with statistics the thread that has them sent
+    // (balloon.tick).
+    var balloons = Buf(balloon.Balloon).empty
+    if (bcfg.on) {
+        const slot = @len(opened.blks) + @len(opened.nets) + @len(vsocks)
+        if (bcfg.stats) {
+            threads.spawn(balloon.tick, blink.clone(a), a, threads, vm, virtq.slot_irq(slot)).detach()
+        }
+        a.push(&balloons, balloon.Balloon.init(slot, bcfg.deflate, bcfg.stats, blink.clone(a)))
+    }
     const rx = threads.channel(u8, 4096)
     // Whether the guest has the UART's received-data interrupt on: set by
     // the vCPU threads, read by the input thread before it raises IRQ 4.
@@ -573,7 +611,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     // Kept open: steer takes the devices for a snapshot and gives them back.
     const give = turns.sender()
     defer give.close()
-    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, live, rx, rx_on, keys.clone(), kbd_on.clone())
+    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, balloons, live, rx, rx_on, keys.clone(), kbd_on.clone())
     if (@len(snap) > 0) {
         d.restore(a, snap[0..]) catch |e| {
             io.eprint("[vmm] the snapshot's devices could not be restored: ", @errorName(e))

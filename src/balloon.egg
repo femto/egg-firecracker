@@ -1,0 +1,455 @@
+// A virtio balloon device (virtio 1.2, 5.5), as Firecracker's: the host
+// asks the guest for an amount of its memory (the target, in 4 KiB pages,
+// PUT and PATCH /balloon), and the guest's driver takes that many pages
+// from its own use and tells the device which (inflate); the device gives
+// them back to the host (madvise, MADV_DONTNEED), so the VMM's memory
+// shrinks. A smaller target has the driver give pages back to its own use
+// (deflate), which needs nothing of the host: a page given back is
+// memory again when the guest next touches it. With deflate_on_oom the
+// guest may deflate on its own when it runs out of memory.
+//
+// With statistics (stats_polling_interval_s), the driver hands the device
+// a buffer of its memory statistics, which the device holds; every
+// interval a thread of its own (tick) has the device give it back, and
+// the driver fills it anew and hands it over again.
+//
+// The device runs on the vCPU threads (one exit at a time). What the API
+// thread sets (the target, the interval) and reads (the pages the guest
+// holds, its statistics) are Atomics in a Link, which each side holds.
+// The API thread and the stats thread raise the device's interrupt after
+// changing what it sees, while the driver is up (armed); the device finds
+// the change at the guest's next access, the interrupt handler's read of
+// InterruptStatus among them.
+uses io, fs, alloc, thread
+const kvm = @import("kvm.egg")
+const virtq = @import("virtq.egg")
+const state = @import("state.egg")
+
+const DEVICE_BALLOON: u64 = 5
+const F_STATS_VQ: u64 = 2
+const F_DEFLATE_ON_OOM: u64 = 4
+
+const INFLATEQ = 0
+const DEFLATEQ = 1
+const STATSQ = 2
+
+const PAGE: u64 = 4096
+const PAGES_PER_MIB: u64 = 256
+// The longest list of page numbers taken from one chain (Linux sends 256).
+const PFNS_MAX: u64 = 16384
+// InterruptStatus: the configuration changed.
+const INT_CONFIG: u64 = 2
+// struct virtio_balloon_stat: tag (u16), val (u64), packed; the tags this
+// device keeps, 0 to 15.
+const STAT_SIZE: u64 = 10
+const STATS = 16
+
+// What the device offers, for a balloon configured so.
+fn features(deflate_on_oom: bool, stats: bool) u64 {
+    var f = virtq.F_VERSION_1
+    if (stats) {
+        f = f | F_STATS_VQ
+    }
+    if (deflate_on_oom) {
+        f = f | F_DEFLATE_ON_OOM
+    }
+    return f
+}
+
+// The shared state, each side's handles.
+const Link = owned struct {
+    // Pages asked of the guest; pages it says it holds (the driver's
+    // "actual").
+    target: Atomic
+    actual: Atomic
+    // The driver is up: the API and stats threads may raise the interrupt.
+    armed: Atomic
+    // Seconds between statistics (0: none), and that they are due.
+    interval: Atomic
+    due: Atomic
+    // The guest's last statistics, by tag; a bit per tag it sent.
+    have: Atomic
+    stats: Buf(Atomic)
+
+    fn init(threads: Threads, a: Allocator, target_mib: i64, interval: i64) Link {
+        var s = Buf(Atomic).empty
+        var i = 0
+        while (i < STATS) {
+            a.push(&s, threads.atomic(0))
+            i = i + 1
+        }
+        return Link{ .target = threads.atomic(target_mib * @as(i64, PAGES_PER_MIB)), .actual = threads.atomic(0), .armed = threads.atomic(0), .interval = threads.atomic(interval), .due = threads.atomic(0), .have = threads.atomic(0), .stats = s }
+    }
+
+    // Another side's handles on the same state.
+    fn clone(self: Link, a: Allocator) Link {
+        var s = Buf(Atomic).empty
+        var i = 0
+        while (i < @len(self.stats)) {
+            a.push(&s, self.stats[i].clone())
+            i = i + 1
+        }
+        return Link{ .target = self.target.clone(), .actual = self.actual.clone(), .armed = self.armed.clone(), .interval = self.interval.clone(), .due = self.due.clone(), .have = self.have.clone(), .stats = s }
+    }
+
+    fn deinit(sink self: Link, a: Allocator) void {
+        self.target.close()
+        self.actual.close()
+        self.armed.close()
+        self.interval.close()
+        self.due.close()
+        self.have.close()
+        a.free(self.stats)
+        @forget(self)
+    }
+
+    // GET /balloon/statistics's body: the pages asked and held, in pages
+    // and MiB, and each statistic the guest has sent, by Firecracker's
+    // names.
+    fn statistics(self: Link, a: Allocator) Buf(u8) {
+        const target = self.target.load()
+        const actual = self.actual.load()
+        var out = a.concat("{\"target_pages\": ", "")
+        a.append_int(&out, target)
+        a.append_str(&out, ", \"actual_pages\": ")
+        a.append_int(&out, actual)
+        a.append_str(&out, ", \"target_mib\": ")
+        a.append_int(&out, target / @as(i64, PAGES_PER_MIB))
+        a.append_str(&out, ", \"actual_mib\": ")
+        a.append_int(&out, actual / @as(i64, PAGES_PER_MIB))
+        const have = self.have.load()
+        var i = 0
+        while (i < STATS) {
+            if (have & (1 << i) != 0) {
+                a.append_str(&out, ", \"")
+                a.append_str(&out, stat_name(i))
+                a.append_str(&out, "\": ")
+                a.append_int(&out, self.stats[i].load())
+            }
+            i = i + 1
+        }
+        a.append_str(&out, "}")
+        return out
+    }
+}
+
+// VIRTIO_BALLOON_S_* by tag, as Firecracker names them.
+fn stat_name(tag: i64) str {
+    const names = "swap_in swap_out major_faults minor_faults free_memory total_memory available_memory disk_caches hugetlb_allocations hugetlb_failures oom_kill alloc_stall async_scan direct_scan async_reclaim direct_reclaim"
+    var word = 0
+    var start = 0
+    var i = 0
+    while (i <= @len(names)) {
+        if (i == @len(names) or names[i] == ' ') {
+            if (word == tag) {
+                return names[start..i]
+            }
+            word = word + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return "unknown"
+}
+
+const Balloon = owned struct {
+    t: virtq.Transport
+    base: u64
+    irq: u64
+    raise: bool
+    share: Link
+    // The target the driver was last told of (num_pages), and the
+    // configuration's generation, a step for each change.
+    told: u64
+    generation: u64
+    // The statistics buffer the device holds, until they are due; -1 for
+    // none.
+    stats_head: i64
+    // Pages the guest has handed over and taken back, since the start.
+    inflated: u64
+    deflated: u64
+
+    // The device at slot (virtq.slot_base, virtq.slot_irq).
+    fn init(slot: i64, deflate_on_oom: bool, stats: bool, sink share: Link) Balloon {
+        var nq: u64 = 2
+        if (stats) {
+            nq = 3
+        }
+        return Balloon{ .t = virtq.Transport.init(DEVICE_BALLOON, features(deflate_on_oom, stats), nq), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .share = share, .told = 0, .generation = 0, .stats_head = -1, .inflated = 0, .deflated = 0 }
+    }
+
+    fn deinit(sink self: Balloon, a: Allocator) void {
+        self.share.deinit(a)
+        @forget(self)
+    }
+
+    fn owns(self: Balloon, addr: u64) bool {
+        return addr >= self.base and addr < self.base + virtq.MMIO_SIZE
+    }
+
+    fn take_irq(inout self: Balloon) bool {
+        const r = self.raise
+        self.raise = false
+        return r
+    }
+
+    // An access the guest made: the value of a read (0 for a write). What
+    // the API and stats threads changed is taken before it, so that the
+    // interrupt handler's read of InterruptStatus finds it.
+    fn mmio(inout self: Balloon, mem: kvm.GuestMemory, a: Allocator, addr: u64, size: i64, write: bool, data: u64) u64 {
+        self.pump(mem)
+        var v: u64 = 0
+        const off = addr - self.base
+        if (write) {
+            if (off >= virtq.CONFIG) {
+                // struct virtio_balloon_config: num_pages, actual (u32);
+                // the driver writes actual.
+                if (off == virtq.CONFIG + 4 and size == 4) {
+                    self.share.actual.store(@as(i64, data & 0xffffffff))
+                }
+            } else if (size == 4) {
+                const q = self.t.write(mem, off, data)
+                if (q == INFLATEQ) {
+                    self.pages(mem, a, INFLATEQ)
+                } else if (q == DEFLATEQ) {
+                    self.pages(mem, a, DEFLATEQ)
+                } else if (q == STATSQ) {
+                    self.take_stats(mem)
+                }
+            }
+        } else if (off >= virtq.CONFIG) {
+            const cfg = self.told | (@as(u64, self.share.actual.load()) << 32)
+            var i: u64 = 0
+            while (i < @as(u64, size) and i < 8) {
+                const at = off - virtq.CONFIG + i
+                if (at < 8) {
+                    v = v | (((cfg >> (at * 8)) & 0xff) << (i * 8))
+                }
+                i = i + 1
+            }
+        } else if (off == virtq.CONFIG_GENERATION and size == 4) {
+            v = self.generation
+        } else if (size == 4) {
+            v = self.t.read(off)
+        }
+        if (self.t.driver_ok()) {
+            self.share.armed.store(1)
+        } else {
+            self.share.armed.store(0)
+            self.stats_head = -1
+        }
+        return v
+    }
+
+    // A new target, told the driver (a configuration change); a statistics
+    // buffer waiting, taken; statistics due, the buffer given back for the
+    // driver to fill.
+    fn pump(inout self: Balloon, mem: kvm.GuestMemory) void {
+        const target = @as(u64, self.share.target.load())
+        if (target != self.told) {
+            self.told = target
+            self.generation = self.generation + 1
+            if (self.t.driver_ok()) {
+                self.t.interrupt_status = self.t.interrupt_status | INT_CONFIG
+            }
+        }
+        // Linux hands over its first statistics before DRIVER_OK, when the
+        // transport ignores the notify: taken once the driver is up.
+        if (self.stats_head < 0 and self.t.nq == 3 and self.t.driver_ok() and self.t.qs[STATSQ].has_avail(mem)) {
+            self.take_stats(mem)
+        }
+        if (self.stats_head >= 0 and self.share.due.load() != 0 and self.t.driver_ok()) {
+            self.share.due.store(0)
+            const head = @as(u64, self.stats_head)
+            self.stats_head = -1
+            if (self.t.qs[STATSQ].push_used(mem, head, 0)) {
+                self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+            }
+        }
+    }
+
+    // Every chain on the inflate or deflate queue: page numbers (u32
+    // each). Inflated pages are given back to the host, a run of
+    // consecutive ones at once; deflated ones need nothing. Each chain
+    // given back with nothing written.
+    fn pages(inout self: Balloon, mem: kvm.GuestMemory, a: Allocator, qi: i64) void {
+        var done = false
+        while (true) {
+            const head = self.t.qs[qi].pop(mem)
+            if (head < 0) {
+                break
+            }
+            const q = self.t.qs[qi]
+            const c = q.chain(mem, @as(u64, head))
+            if (c.ok and c.ordered and c.readable % 4 == 0 and c.readable / 4 <= PFNS_MAX) {
+                var run_start: u64 = 0
+                var run_len: u64 = 0
+                var d = @as(u64, head)
+                var k: u64 = 0
+                while (k < c.count) {
+                    const x = q.desc_at(mem, d)
+                    if (x.flags & virtq.DESC_F_WRITE == 0) {
+                        var j: u64 = 0
+                        while (j + 4 <= x.len) {
+                            const pfn = mem.read_le(x.addr + j, 4) catch 0xffffffffffffffff
+                            if (qi == DEFLATEQ) {
+                                self.deflated = self.deflated + 1
+                            } else if (mem.offset(pfn * PAGE, @as(i64, PAGE)) >= 0) {
+                                self.inflated = self.inflated + 1
+                                if (run_len > 0 and pfn == run_start + run_len) {
+                                    run_len = run_len + 1
+                                } else {
+                                    if (run_len > 0) {
+                                        _ = mem.discard(a, run_start * PAGE, @as(i64, run_len * PAGE))
+                                    }
+                                    run_start = pfn
+                                    run_len = 1
+                                }
+                            }
+                            j = j + 4
+                        }
+                    }
+                    d = x.next
+                    k = k + 1
+                }
+                if (run_len > 0) {
+                    _ = mem.discard(a, run_start * PAGE, @as(i64, run_len * PAGE))
+                }
+            }
+            if (!self.t.qs[qi].push_used(mem, @as(u64, head), 0)) {
+                return
+            }
+            done = true
+        }
+        if (done) {
+            self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+            self.raise = true
+        }
+    }
+
+    // The driver's statistics buffer: each statistic read into the Link,
+    // and the buffer held until they are next due. One held already is
+    // given back first (a driver sends one at a time).
+    fn take_stats(inout self: Balloon, mem: kvm.GuestMemory) void {
+        while (true) {
+            const head = self.t.qs[STATSQ].pop(mem)
+            if (head < 0) {
+                return
+            }
+            if (self.stats_head >= 0) {
+                if (self.t.qs[STATSQ].push_used(mem, @as(u64, self.stats_head), 0)) {
+                    self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+                    self.raise = true
+                }
+            }
+            self.stats_head = head
+            const q = self.t.qs[STATSQ]
+            const c = q.chain(mem, @as(u64, head))
+            if (c.ok and c.ordered) {
+                var have = self.share.have.load()
+                var d = @as(u64, head)
+                var k: u64 = 0
+                while (k < c.count) {
+                    const x = q.desc_at(mem, d)
+                    if (x.flags & virtq.DESC_F_WRITE == 0) {
+                        var j: u64 = 0
+                        while (j + STAT_SIZE <= x.len) {
+                            const tag = mem.read_le(x.addr + j, 2) catch 0xffff
+                            const val = mem.read_le(x.addr + j + 2, 8) catch 0
+                            if (tag < @as(u64, STATS)) {
+                                // Kept as an i64: counts and bytes of a
+                                // guest's memory are far below 2^63.
+                                self.share.stats[@as(i64, tag)].store(@as(i64, val & 0x7fffffffffffffff))
+                                have = have | (1 << @as(i64, tag))
+                            }
+                            j = j + STAT_SIZE
+                        }
+                    }
+                    d = x.next
+                    k = k + 1
+                }
+                self.share.have.store(have)
+            }
+        }
+    }
+
+    // Its transport and what the driver was told, for a snapshot
+    // (state.egg): the target told, the generation, the statistics buffer
+    // held (plus 1; 0 for none), the pages the guest holds.
+    fn save(self: Balloon, a: Allocator, inout out: Buf(u8)) void {
+        self.t.save(a, &out)
+        state.put_u64(a, &out, self.told)
+        state.put_u64(a, &out, self.generation)
+        state.put_u64(a, &out, @as(u64, self.stats_head + 1))
+        state.put_u64(a, &out, @as(u64, self.share.actual.load()))
+    }
+
+    // Onto a device configured as the snapshot's was, its state as save
+    // wrote it; r.ok false when it is not one. The target stays the one
+    // configured; restored tells the driver when it differs.
+    fn load(inout self: Balloon, b: []u8, inout r: state.Cursor) void {
+        const want = self.t
+        self.t = virtq.Transport.load(b, &r)
+        if (self.t.features != want.features or self.t.device_id != want.device_id or self.t.nq != want.nq) {
+            r.ok = false
+        }
+        self.t.features = want.features
+        self.t.device_id = want.device_id
+        self.t.nq = want.nq
+        self.told = r.u64(b) & 0xffffffff
+        self.generation = r.u64(b) & 0xffffffff
+        const held = r.u64(b)
+        const actual = r.u64(b) & 0xffffffff
+        self.stats_head = -1
+        if (held > 0) {
+            const head = held - 1
+            if (self.t.nq < 3 or !self.t.qs[STATSQ].ready or head >= self.t.qs[STATSQ].num) {
+                r.ok = false
+            } else {
+                self.stats_head = @as(i64, head)
+            }
+        }
+        self.share.actual.store(@as(i64, actual))
+    }
+
+    // After a restore: the API and stats threads may raise the interrupt
+    // once the driver is up; a target other than the one the driver was
+    // told is told it. Whether to raise the interrupt now.
+    fn restored(inout self: Balloon, mem: kvm.GuestMemory) bool {
+        if (!self.t.driver_ok()) {
+            return false
+        }
+        self.share.armed.store(1)
+        const before = self.t.interrupt_status
+        self.pump(mem)
+        return self.t.interrupt_status != before
+    }
+}
+
+// The statistics thread: every interval, the statistics due, and the
+// device's interrupt raised while the driver is up, so that the device
+// gives its buffer back. It waits a second at a time and reads the
+// interval each time, so that a PATCH to a shorter one acts within a
+// second. Runs until the process ends; the channel only times it (its
+// sender, held here, never sends).
+fn tick(sink share: Link, a: Allocator, threads: Threads, vm: kvm.Vm, irq: u64) void {
+    defer share.deinit(a)
+    const clock = threads.channel(i64, 1)
+    defer clock.close()
+    const hold = clock.sender()
+    defer hold.close()
+    var waited = 0
+    while (true) {
+        _ = clock.recv_timeout(1000)
+        waited = waited + 1
+        const secs = share.interval.load()
+        if (secs <= 0 or waited < secs) {
+            continue
+        }
+        waited = 0
+        share.due.store(1)
+        if (share.armed.load() != 0) {
+            vm.irq_pulse(a, irq) catch {}
+        }
+    }
+}

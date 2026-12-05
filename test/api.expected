@@ -159,6 +159,69 @@ PUT /snapshot/load -> 400 {"fault_message": "The vsock device in the snapshot of
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
   (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The snapshot had a balloon device and none is configured, or the reverse."}
+  (0 bytes wait for more)
+PUT /balloon -> 204 
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The balloon in the snapshot had deflate_on_oom or statistics as not configured, or the reverse."}
+  (0 bytes wait for more)
+PUT /balloon -> 204 
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The balloon's amount_mib is more than the snapshot's memory."}
+  (0 bytes wait for more)
+PUT /balloon -> 204 
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
+  (0 bytes wait for more)
+GET /balloon -> 400 {"fault_message": "No balloon device is configured."}
+  (0 bytes wait for more)
+PATCH /balloon -> 400 {"fault_message": "No balloon device is configured."}
+  (0 bytes wait for more)
+PUT /balloon -> 400 {"fault_message": "deflate_on_oom is required."}
+  (0 bytes wait for more)
+PUT /balloon -> 400 {"fault_message": "amount_mib must be from 0 to 3072."}
+  (0 bytes wait for more)
+PUT /balloon -> 400 {"fault_message": "deflate_on_oom must be a boolean."}
+  (0 bytes wait for more)
+PUT /balloon -> 400 {"fault_message": "stats_polling_interval_s must be from 0 to 86400."}
+  (0 bytes wait for more)
+PUT /balloon -> 204 
+  (0 bytes wait for more)
+GET /balloon -> 200 {"amount_mib": 200, "deflate_on_oom": true, "stats_polling_interval_s": 2}
+  (0 bytes wait for more)
+PATCH /balloon/statistics -> 204 
+  (0 bytes wait for more)
+GET /balloon/statistics -> 400 {"fault_message": "The balloon's statistics are there once the microVM runs."}
+  (0 bytes wait for more)
+PUT /balloon/statistics -> 400 {"fault_message": "Invalid request method for /balloon/statistics."}
+  (0 bytes wait for more)
+DELETE /balloon -> 400 {"fault_message": "Invalid request method for /balloon."}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+PUT /boot-source -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 400 {"fault_message": "The balloon's amount_mib is more than the microVM's memory."}
+  (0 bytes wait for more)
+PATCH /balloon -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 204 
+  (0 bytes wait for more)
+PUT /balloon -> 400 {"fault_message": "The requested operation is not supported after starting the microVM."}
+  (0 bytes wait for more)
+PATCH /balloon -> 400 {"fault_message": "amount_mib must be from 0 to the microVM's memory."}
+  (0 bytes wait for more)
+PATCH /balloon/statistics -> 400 {"fault_message": "The balloon's statistics cannot be turned on or off once the microVM runs."}
+  (0 bytes wait for more)
+GET /balloon/statistics -> 400 {"fault_message": "The balloon's statistics are there once the microVM runs."}
+  (0 bytes wait for more)
+PATCH /balloon -> 204 
+  (0 bytes wait for more)
+PATCH /balloon/statistics -> 204 
+  (0 bytes wait for more)
+PATCH reached the device: target 16384 pages, interval 1 s, interrupt to raise true
+GET /balloon/statistics -> 200 {"target_pages": 16384, "actual_pages": 16384, "target_mib": 64, "actual_mib": 64}
+  (0 bytes wait for more)
 PUT /boot-source -> 400 {"fault_message": "boot_args is too long: it must be shorter than 2048 bytes."}
   (0 bytes wait for more)
 PUT /boot-source -> 204 
@@ -179,13 +242,15 @@ PUT /drives/c -> 400 {"fault_message": "path_on_host is another drive's, and not
   (0 bytes wait for more)
 PUT /drives/d18 -> 204 
   (0 bytes wait for more)
-PUT /drives/d19 -> 400 {"fault_message": "Drives, network interfaces and vsock are at most 19 together."}
+PUT /drives/d19 -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
   (0 bytes wait for more)
 PUT /drives/d3 -> 204 
   (0 bytes wait for more)
-PUT /network-interfaces/eth0 -> 400 {"fault_message": "Drives, network interfaces and vsock are at most 19 together."}
+PUT /network-interfaces/eth0 -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
   (0 bytes wait for more)
-PUT /vsock -> 400 {"fault_message": "Drives, network interfaces and vsock are at most 19 together."}
+PUT /vsock -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
+  (0 bytes wait for more)
+PUT /balloon -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
   (0 bytes wait for more)
 19 drives, the first /d3b, the second /d0
   (41 bytes wait for more)

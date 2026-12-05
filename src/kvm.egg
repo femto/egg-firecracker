@@ -83,6 +83,8 @@ const MSG_NOSIGNAL_LINUX: i32 = 0x4000
 const MSG_DONTWAIT_LINUX: i32 = 0x40
 const F_SETFL: i32 = 4
 const O_NONBLOCK_LINUX: i32 = 0x800
+const SYS_MADVISE = 28
+const MADV_DONTNEED = 4
 const SYS_POLL = 7
 const POLLIN: u64 = 0x1
 const POLLOUT: u64 = 0x4
@@ -102,6 +104,7 @@ const PROT_RW: i32 = 3
 const MAP_SHARED: i32 = 0x01
 const MAP_PRIVATE: i32 = 0x02
 const MAP_ANONYMOUS: i32 = 0x20
+const MAP_ANON_BSD: i32 = 0x1000
 const MAP_NORESERVE: i32 = 0x4000
 const MAP_FAILED: usize = 18446744073709551615
 const SEEK_END_: i32 = 2
@@ -365,6 +368,17 @@ fn set_struct(fd: i32, req: u64, b: []u8, size: i64) !void {
 
 fn close_fd(fd: i32) void {
     _ = close(fd)
+}
+
+// size bytes of anonymous memory, page-aligned and zero, as guest memory
+// at 0 that no VM has: for the tests, where madvise works as on a guest's.
+fn anon_memory(a: Allocator, size: i64) !GuestMemory {
+    var flags = MAP_PRIVATE | MAP_ANONYMOUS
+    if (!on_linux(a)) {
+        flags = MAP_PRIVATE | MAP_ANON_BSD
+    }
+    const p = try map(size, PROT_RW, flags, -1)
+    return GuestMemory{ .base = p, .gpa = 0, .size = size }
 }
 
 fn unmap(p: *u8, len: i64) void {
@@ -1200,6 +1214,28 @@ const GuestMemory = struct {
             return -1
         }
         return off
+    }
+
+    // The n bytes at addr, whole pages, given back to the host
+    // (madvise(MADV_DONTNEED)): the guest reads zeros there next, or, in
+    // memory mapped from a snapshot, the file's bytes. Whether they were;
+    // on a system other than Linux (the tests), they are zeroed instead,
+    // as the guest would find them.
+    fn discard(self: GuestMemory, a: Allocator, addr: u64, n: i64) bool {
+        const off = self.offset(addr, n)
+        if (off < 0) {
+            return false
+        }
+        if (!on_linux(a)) {
+            var i = 0
+            while (i < n) {
+                @ptrAdd(self.base, off + i).* = 0
+                i = i + 1
+            }
+            return true
+        }
+        const at = @as(i64, @intFromPtr(@ptrAdd(self.base, off)))
+        return syscall(SYS_MADVISE, at, n, MADV_DONTNEED, 0) == 0
     }
 
     // Copies bytes into guest memory at guest physical address addr.

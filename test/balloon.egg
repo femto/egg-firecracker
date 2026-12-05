@@ -1,0 +1,195 @@
+// The balloon device as Linux's virtio_balloon driver drives it, on 1 MiB
+// of guest memory (anonymous, page-aligned, so that madvise acts as on a
+// guest's), the test holding the API's side of the
+// shared state (balloon.Link): a target told the driver as a configuration
+// change; pages inflated, given back to the host (zero when read again,
+// a page beside them not; those outside guest memory skipped), and
+// deflated; the driver's actual; statistics, the first sent before
+// DRIVER_OK as Linux sends them, taken, held and given back when due; the device saved for a snapshot and restored, a new target
+// told; a driver reset. Needs no KVM.
+uses io, alloc, fs, thread
+allow unsafe
+const kvm = @import("firecracker/kvm")
+const balloon = @import("firecracker/balloon")
+const state = @import("firecracker/state")
+
+const MEM = 0x100000
+const N: u64 = 16
+const BASE: u64 = 0xc0000000
+const INF_DESC: u64 = 0x1000
+const INF_AVAIL: u64 = 0x1800
+const INF_USED: u64 = 0x1c00
+const DEF_DESC: u64 = 0x2000
+const DEF_AVAIL: u64 = 0x2800
+const DEF_USED: u64 = 0x2c00
+const ST_DESC: u64 = 0x3000
+const ST_AVAIL: u64 = 0x3800
+const ST_USED: u64 = 0x3c00
+const PFNS: u64 = 0x4000
+const STATS: u64 = 0x5000
+
+fn set(inout b: balloon.Balloon, mem: kvm.GuestMemory, a: Allocator, off: u64, x: u64) void {
+    _ = b.mmio(mem, a, BASE + off, 4, true, x)
+}
+
+fn get(inout b: balloon.Balloon, mem: kvm.GuestMemory, a: Allocator, off: u64) u64 {
+    return b.mmio(mem, a, BASE + off, 4, false, 0)
+}
+
+fn desc(mem: kvm.GuestMemory, table: u64, i: u64, addr: u64, len: u64) !void {
+    try mem.write_le(table + i * 16, 8, addr)
+    try mem.write_le(table + i * 16 + 8, 4, len)
+    try mem.write_le(table + i * 16 + 12, 2, 0)
+    try mem.write_le(table + i * 16 + 14, 2, 0)
+}
+
+fn offer(mem: kvm.GuestMemory, avail: u64, head: u64) !void {
+    const idx = try mem.read_le(avail + 2, 2)
+    try mem.write_le(avail + 4 + 2 * (idx % N), 2, head)
+    try mem.write_le(avail + 2, 2, (idx + 1) & 0xffff)
+}
+
+// Page numbers in one buffer, sent on queue q (0 inflate, 1 deflate).
+fn send_pfns(inout b: balloon.Balloon, mem: kvm.GuestMemory, a: Allocator, q: u64, pfns: []u64) !void {
+    var i: u64 = 0
+    while (i < @as(u64, @len(pfns))) {
+        try mem.write_le(PFNS + 4 * i, 4, pfns[@as(i64, i)])
+        i = i + 1
+    }
+    var table = INF_DESC
+    var avail = INF_AVAIL
+    if (q == 1) {
+        table = DEF_DESC
+        avail = DEF_AVAIL
+    }
+    try desc(mem, table, 0, PFNS, 4 * @as(u64, @len(pfns)))
+    try offer(mem, avail, 0)
+    set(&b, mem, a, 0x050, q)
+}
+
+// The driver's statistics: free and total memory, and a tag no device
+// knows.
+fn send_stats(inout b: balloon.Balloon, mem: kvm.GuestMemory, a: Allocator, free: u64) !void {
+    try mem.write_le(STATS, 2, 4)
+    try mem.write_le(STATS + 2, 8, free)
+    try mem.write_le(STATS + 10, 2, 5)
+    try mem.write_le(STATS + 12, 8, 1048576)
+    try mem.write_le(STATS + 20, 2, 99)
+    try mem.write_le(STATS + 22, 8, 7)
+    try desc(mem, ST_DESC, 0, STATS, 30)
+    try offer(mem, ST_AVAIL, 0)
+    set(&b, mem, a, 0x050, 2)
+}
+
+fn main(io: Io, a: Allocator, threads: Threads) !void {
+    const mem = try kvm.anon_memory(a, MEM)
+    defer kvm.unmap(mem.base, MEM)
+    const api_side = balloon.Link.init(threads, a, 0, 5)
+    defer api_side.deinit(a)
+    var b = balloon.Balloon.init(0, true, true, api_side.clone(a))
+    play(io, a, threads, &b, mem, api_side) catch |e| {
+        b.deinit(a)
+        return e
+    }
+    b.deinit(a)
+}
+
+fn play(io: Io, a: Allocator, threads: Threads, inout b: balloon.Balloon, mem: kvm.GuestMemory, api_side: balloon.Link) !void {
+    io.print("device ", get(&b, mem, a, 0x008), ", features ", get(&b, mem, a, 0x010), " (STATS_VQ 2, DEFLATE_ON_OOM 4); without either: ", balloon.features(false, false) & 0xffffffff)
+    // The driver's start: VERSION_1, three queues, DRIVER_OK.
+    set(&b, mem, a, 0x070, 3)
+    set(&b, mem, a, 0x024, 1)
+    set(&b, mem, a, 0x020, 1)
+    set(&b, mem, a, 0x024, 0)
+    set(&b, mem, a, 0x020, 6)
+    set(&b, mem, a, 0x070, 11)
+    var q: u64 = 0
+    while (q < 3) {
+        set(&b, mem, a, 0x030, q)
+        set(&b, mem, a, 0x038, N)
+        set(&b, mem, a, 0x080, INF_DESC + q * 0x1000)
+        set(&b, mem, a, 0x090, INF_AVAIL + q * 0x1000)
+        set(&b, mem, a, 0x0a0, INF_USED + q * 0x1000)
+        set(&b, mem, a, 0x044, 1)
+        q = q + 1
+    }
+    // Linux's first statistics, before DRIVER_OK: the notify ignored.
+    try send_stats(&b, mem, a, 524288)
+    const s0 = api_side.statistics(a)
+    defer a.free(s0)
+    io.print("statistics sent before DRIVER_OK: ", s0)
+    set(&b, mem, a, 0x070, 15)
+    io.print("driver up: the API and stats threads may raise the interrupt ", api_side.armed.load(), "; num_pages ", b.mmio(mem, a, BASE + 0x100, 4, false, 0), ", generation ", get(&b, mem, a, 0x0fc))
+
+    io.print("PATCH /balloon 1 MiB: at the interrupt handler's read, a configuration change")
+    api_side.target.store(256)
+    const status = get(&b, mem, a, 0x060)
+    set(&b, mem, a, 0x064, status)
+    io.print("  InterruptStatus ", status, " (CONFIG 2), num_pages ", b.mmio(mem, a, BASE + 0x100, 4, false, 0), ", generation ", get(&b, mem, a, 0x0fc), "; read as 8 bytes ", b.mmio(mem, a, BASE + 0x100, 8, false, 0))
+
+    io.print("inflate 0x80, 0x81, 0x82, 0x90 and 0x100 (past guest memory), each written to first, as is 0x91:")
+    const marked = [5]u64{ 0x80, 0x81, 0x82, 0x90, 0x91 }
+    var m = 0
+    while (m < 5) {
+        try mem.write_le(marked[m] * 0x1000 + 100, 8, 0xabababababababab)
+        m = m + 1
+    }
+    const up = [5]u64{ 0x80, 0x81, 0x82, 0x90, 0x100 }
+    try send_pfns(&b, mem, a, 0, up[0..])
+    io.print("  read again: ", try mem.read_le(0x80000 + 100, 8), " ", try mem.read_le(0x82000 + 100, 8), " ", try mem.read_le(0x90000 + 100, 8), "; 0x91, not given: ", try mem.read_le(0x91000 + 100, 8))
+    io.print("  pages given back ", b.inflated, ", inflate chains used ", try mem.read_le(INF_USED + 2, 2), ", interrupt ", b.take_irq(), ", InterruptStatus ", get(&b, mem, a, 0x060))
+    set(&b, mem, a, 0x064, 1)
+    set(&b, mem, a, 0x104, 4)
+    io.print("  the driver says it holds 4: actual ", api_side.actual.load(), ", read back ", b.mmio(mem, a, BASE + 0x104, 4, false, 0))
+
+    io.print("deflate 0x80 and 0x81:")
+    const down = [2]u64{ 0x80, 0x81 }
+    try send_pfns(&b, mem, a, 1, down[0..])
+    io.print("  pages taken back ", b.deflated, ", deflate chains used ", try mem.read_le(DEF_USED + 2, 2))
+
+    io.print("statistics: the driver's first buffer, taken once it was up, held")
+    const s1 = api_side.statistics(a)
+    defer a.free(s1)
+    io.print("  ", s1, "; stats chains used ", try mem.read_le(ST_USED + 2, 2))
+    io.print("statistics due (the stats thread): the buffer given back at the next access")
+    api_side.due.store(1)
+    const st = get(&b, mem, a, 0x060)
+    set(&b, mem, a, 0x064, st)
+    io.print("  InterruptStatus ", st, ", stats chains used ", try mem.read_le(ST_USED + 2, 2), ", still due ", api_side.due.load())
+    try send_stats(&b, mem, a, 262144)
+    const s2 = api_side.statistics(a)
+    defer a.free(s2)
+    io.print("  filled anew: ", s2)
+
+    io.print("saved for a snapshot, the statistics buffer held:")
+    var saved = Buf(u8).empty
+    defer a.free(saved)
+    b.save(a, &saved)
+    try restore(io, a, threads, mem, saved, true)
+    try restore(io, a, threads, mem, saved, false)
+
+    io.print("driver reset: the interrupt no longer raised, the buffer let go")
+    set(&b, mem, a, 0x070, 0)
+    io.print("  may raise ", api_side.armed.load(), ", status ", get(&b, mem, a, 0x070))
+}
+
+// saved loaded into a new device configured alike (same) or without
+// statistics, its target now 2 MiB, as a restore does.
+fn restore(io: Io, a: Allocator, threads: Threads, mem: kvm.GuestMemory, saved: Buf(u8), same: bool) !void {
+    const side = balloon.Link.init(threads, a, 2, 5)
+    defer side.deinit(a)
+    var b = balloon.Balloon.init(0, true, same, side.clone(a))
+    defer b.deinit(a)
+    var r = state.Cursor.init(0, @len(saved))
+    b.load(saved[0..], &r)
+    if (!same) {
+        io.print("  onto a balloon without statistics: read ", r.ok)
+        return
+    }
+    var again = Buf(u8).empty
+    defer a.free(again)
+    b.save(a, &again)
+    io.print("  ", @len(saved), " bytes; read whole ", r.ok and r.pos == @len(saved), ", again the same ", again == saved, ", actual ", side.actual.load())
+    const raised = b.restored(mem)
+    io.print("  restored with 2 MiB asked: interrupt ", raised, ", InterruptStatus ", b.mmio(mem, a, BASE + 0x060, 4, false, 0), ", num_pages ", b.mmio(mem, a, BASE + 0x100, 4, false, 0), ", may raise ", side.armed.load())
+}

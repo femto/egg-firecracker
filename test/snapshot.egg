@@ -15,6 +15,7 @@ const virtio = @import("firecracker/virtio")
 const vnet = @import("firecracker/net")
 const snapshot = @import("firecracker/snapshot")
 const vsock = @import("firecracker/vsock")
+const balloon = @import("firecracker/balloon")
 
 fn same(io: Io, what: str, x: Buf(u8), y: Buf(u8), ok: bool) void {
     io.print(what, ": ", @len(x), " bytes, again the same ", x == y, ", read whole ", ok)
@@ -140,12 +141,16 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     // With a vsock device's section; with one that is a drive's.
     const with = shaped(a, threads, 2, "+VSCK")
     io.print("with vsock: ", with.vcpus, " vCPUs, ", with.vsocks, " vsock; without: ", shaped(a, threads, 2, "").vsocks, "; VSCK a drive's: ", shaped(a, threads, 2, "BADVSCK").vcpus)
+    // With a balloon's section; with one offering statistics on two queues.
+    const bal = shaped(a, threads, 2, "+BALN")
+    io.print("with a balloon: ", bal.vcpus, " vCPUs, ", bal.balloons, " balloon; statistics offered, two queues: ", shaped(a, threads, 2, "BADBALN").vcpus)
 }
 
 // A state file with every section a restore wants, each of its size
 // (zeros for KVM's, the devices' as they save), but skip for vCPU 1: how
 // many vCPUs shape finds. skip "+VSCK" adds a vsock device's section,
-// "BADVSCK" a drive's under its tag.
+// "BADVSCK" a drive's under its tag; "+BALN" a balloon's, "BADBALN" one
+// that says it offered statistics with two queues.
 fn shaped(a: Allocator, threads: Threads, vcpus: u64, skip: str) snapshot.Shape {
     var f = Buf(u8).empty
     defer a.free(f)
@@ -186,6 +191,19 @@ fn shaped(a: Allocator, threads: Threads, vcpus: u64, skip: str) snapshot.Shape 
         state.put_section(a, &f, "VSCK", 0, x)
     } else if (skip == "BADVSCK") {
         state.put_section(a, &f, "VSCK", 0, d)
+    } else if (skip == "+BALN" or skip == "BADBALN") {
+        const side = balloon.Link.init(threads, a, 0, 0)
+        defer side.deinit(a)
+        var x = Buf(u8).empty
+        defer a.free(x)
+        const bb = balloon.Balloon.init(1, false, false, side.clone(a))
+        bb.save(a, &x)
+        bb.deinit(a)
+        if (skip == "BADBALN") {
+            // The transport's features, after its device type: STATS_VQ.
+            x[8] = x[8] | 2
+        }
+        state.put_section(a, &f, "BALN", 0, x)
     }
     var v: u64 = 0
     while (v < vcpus) {
