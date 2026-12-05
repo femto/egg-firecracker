@@ -82,6 +82,7 @@ const SUN_PATH_BSD = 104
 const MSG_NOSIGNAL_LINUX: i32 = 0x4000
 const MSG_DONTWAIT_LINUX: i32 = 0x40
 const F_SETFL: i32 = 4
+const F_GETFL: i32 = 3
 const O_NONBLOCK_LINUX: i32 = 0x800
 const O_NONBLOCK_BSD: i32 = 0x4
 const O_APPEND_LINUX: i32 = 0x400
@@ -635,6 +636,25 @@ fn redirect_stderr(a: Allocator, fd: i32) bool {
         return false
     }
     return syscall(SYS_DUP2, @as(i64, fd), 2, 0, 0) == 2
+}
+
+// A line to fd, opened without blocking (open_append), whole or not at
+// all: when the first write takes none of it (a full FIFO), it is lost;
+// when it takes part, the rest is written blocking, as a reader is there,
+// so that no half line is left for it. Whether the line went. Linux only.
+fn write_line(a: Allocator, fd: i32, b: []u8) bool {
+    const n = write(fd, @strPtr(b), @as(usize, @len(b)))
+    if (n == @len(b)) {
+        return true
+    }
+    if (n <= 0 or !on_linux(a)) {
+        return false
+    }
+    const flags = fcntl(fd, F_GETFL, 0)
+    _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK_LINUX)
+    const ok = write_text(fd, b[n..@len(b)])
+    _ = fcntl(fd, F_SETFL, flags)
+    return ok
 }
 
 // Text to fd, all of it or as much as it takes; whether all went.

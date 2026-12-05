@@ -14,6 +14,7 @@ statistics: the driver's first buffer, taken once it was up, held
 statistics due (the stats thread): the buffer given back at the next access
   InterruptStatus 1, stats chains used 1, still due 0
   filled anew: {"target_pages": 256, "actual_pages": 4, "target_mib": 1, "actual_mib": 0, "free_memory": 262144, "total_memory": 1048576}
+metrics: inflate 1, deflate 1, stats updates 2; taken again: 0
 saved for a snapshot, the statistics buffer held:
   251 bytes; read whole true, again the same true, actual 4
   restored with 2 MiB asked: interrupt true, InterruptStatus 2, num_pages 512, may raise 1

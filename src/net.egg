@@ -305,6 +305,8 @@ const NetDevice = struct {
                 self.tx_frames = self.tx_frames + 1
                 self.m.add(metrics.NET_TX_PACKETS, 1)
                 self.m.add(metrics.NET_TX_BYTES, @as(u64, bytes))
+            } else {
+                self.m.add(metrics.NET_TX_DROPPED, 1)
             }
             if (!self.t.qs[TXQ].push_used(mem, @as(u64, head), 0)) {
                 return

@@ -195,7 +195,9 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
         }
         if (kind == TICK) {
             if (mfd >= 0 and time.monotonic() >= next_flush) {
-                next_flush = next_flush + METRICS_MS * 1000000
+                // A minute from now, not from when it was due: a delay
+                // (a snapshot, say) brings one line late, not a burst.
+                next_flush = time.monotonic() + METRICS_MS * 1000000
                 const end = flush_metrics(a, mfd, turns, back, ends, rep)
                 if (end >= 0) {
                     return end
@@ -304,7 +306,9 @@ fn flush_metrics(a: Allocator, mfd: i32, turns: Receiver(devices.Devices), back:
             return devices.FAILED
         }
     }
-    if (!kvm.write_text(mfd, out[0..])) {
+    // A line the file does not take is lost, with its counts: they are
+    // cleared already, as Firecracker's are.
+    if (!kvm.write_line(a, mfd, out[0..])) {
         return -2
     }
     return -1
@@ -754,7 +758,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     // Whether the guest has the UART's received-data interrupt on: set by
     // the vCPU threads, read by the input thread before it raises IRQ 4.
     const rx_on = threads.atomic(0)
-    threads.spawn(input.run, rx.sender(), rx_on.clone(), io, a, vm, a.concat(saved, "")).detach()
+    threads.spawn(input.run, rx.sender(), rx_on.clone(), io, a, vm, a.concat(saved, ""), rep.lg).detach()
     if (live) {
         if (rep.lg.on(log.INFO)) {
             io.eprint(rep.lg.tag(log.INFO), "[vmm] the console takes the keyboard: ^A x stops")

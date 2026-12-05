@@ -275,8 +275,9 @@ const Vsock = owned struct {
         return n
     }
 
-    // Its counters for the metrics, taken and cleared (owned: only here
-    // may they change).
+    // Its counters for the metrics, which the device adds to as it goes:
+    // taken and cleared (a Vsock is owned, so the main thread clears them
+    // through this).
     fn take_metrics(inout self: Vsock) metrics.Counters {
         const c = self.m
         self.m = metrics.zero()

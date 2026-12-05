@@ -5,6 +5,7 @@
 // between exits, writes them out by the names of the device's kind and
 // clears them (devices.Devices.metrics).
 uses alloc
+const json = @import("json.egg")
 
 const SLOTS = 8
 
@@ -50,7 +51,8 @@ const NET_TX_PACKETS = 3
 const NET_RX_THROTTLED = 4
 const NET_TX_THROTTLED = 5
 const NET_RX_DROPPED = 6
-const NET_NAMES = "rx_bytes_count rx_packets_count tx_bytes_count tx_packets_count rx_rate_limiter_throttled tx_rate_limiter_throttled rx_dropped_count"
+const NET_TX_DROPPED = 7
+const NET_NAMES = "rx_bytes_count rx_packets_count tx_bytes_count tx_packets_count rx_rate_limiter_throttled tx_rate_limiter_throttled rx_dropped_count tx_dropped_count"
 
 const VCPU_IO_IN = 0
 const VCPU_IO_OUT = 1
@@ -72,11 +74,12 @@ const BALLOON_STATS = 2
 const BALLOON_NAMES = "inflate_count deflate_count stats_updates_count"
 
 // "name": {"counter": n, ...} at the end of out, after a comma; names
-// gives the counters' names in order.
+// gives the counters' names in order. name, which holds a drive's or
+// interface's id as configured, is written as a JSON string, escaped.
 fn group(a: Allocator, inout out: Buf(u8), name: []u8, names: str, c: Counters) void {
-    a.append_str(&out, ", \"")
-    a.append_str(&out, name)
-    a.append_str(&out, "\": {")
+    a.append_str(&out, ", ")
+    json.quote(a, &out, name)
+    a.append_str(&out, ": {")
     var i = 0
     var start = 0
     var k = 0

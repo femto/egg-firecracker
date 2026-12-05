@@ -68,7 +68,7 @@ limited, first: used 1 id 0 len 21, status 0, line true isr 1, after ack false
 limited, second: used 1, to be woken in 60 min, waiting true
   half an hour on: used 1
   an hour on: used 2, line true, to be woken 0
-metrics of the first drive: reads 17, writes 6, read bytes 9791, written bytes 3072, flushes 4, invalid 1; the limited one: throttled 1
+metrics of the first drive: reads 6, writes 5, read bytes 4096, written bytes 2560, flushes 4, invalid 13; the limited one: throttled 1
 locks: two read-only opens of one image: 4096 bytes each
   a writable open meanwhile: DiskInUse
   writable alone: open; a read-only open meanwhile: DiskInUse, another writable one: DiskInUse

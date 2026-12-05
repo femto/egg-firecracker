@@ -10,12 +10,13 @@
 // ^A x ends the VMM, as in QEMU; ^A ^A sends one ^A.
 // fs: KVM_IRQ_LINE, as kvm.egg declares ioctl.
 uses io, alloc, thread, fs
+const log = @import("log.egg")
 const kvm = @import("kvm.egg")
 const serial = @import("serial.egg")
 
 const CTRL_A: u8 = 0x01
 
-fn run(sink tx: Sender(u8), sink rx_on: Atomic, io: Io, a: Allocator, vm: kvm.Vm, sink saved: Buf(u8)) void {
+fn run(sink tx: Sender(u8), sink rx_on: Atomic, io: Io, a: Allocator, vm: kvm.Vm, sink saved: Buf(u8), lg: log.Log) void {
     defer tx.close()
     defer rx_on.close()
     defer a.free(saved)
@@ -34,7 +35,9 @@ fn run(sink tx: Sender(u8), sink rx_on: Atomic, io: Io, a: Allocator, vm: kvm.Vm
                 escape = false
                 if (c == 'x') {
                     kvm.restore_stdin(saved)
-                    io.eprint("\n[vmm] ^A x: stopped")
+                    if (lg.on(log.INFO)) {
+                        io.eprint("\n", lg.tag(log.INFO), "[vmm] ^A x: stopped")
+                    }
                     kvm.exit_now(0)
                 } else if (c == CTRL_A) {
                     tx.send(c)

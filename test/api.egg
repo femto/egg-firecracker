@@ -434,7 +434,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &lm, "PUT", "/logger", "{\"log_path\": \"/tmp/egg-firecracker-api-test.log\", \"module\": \"api\"}")
     one(io, a, &lm, "PUT", "/logger", "{\"log_path\": \"/tmp/egg-firecracker-api-test.log\", \"colour\": true}")
     one(io, a, &lm, "PUT", "/logger", "{\"log_path\": \"/tmp/egg-firecracker-api-test.log\", \"level\": \"warning\", \"show_level\": true, \"show_log_origin\": false, \"module\": \"\"}")
-    io.print("logger: level ", lm.log.level, " (WARN ", log.WARN, "), show_level ", lm.log.show_level, ", to apply ", lm.log_now)
+    io.print("logger: to apply ", lm.log_now, ", level ", lm.log_want.level, " (WARN ", log.WARN, "), show_level ", lm.log_want.show_level, "; until then the log's level ", lm.log.level, " (INFO ", log.INFO, ")")
     one(io, a, &lm, "PUT", "/metrics", "{}")
     one(io, a, &lm, "PUT", "/metrics", "{\"metrics_path\": \"/no/such/metrics\"}")
     one(io, a, &lm, "PUT", "/metrics", "{\"metrics_path\": \"/tmp/egg-firecracker-api-test.log\"}")

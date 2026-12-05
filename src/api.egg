@@ -144,16 +144,19 @@ const Config = owned struct {
     rates_set_tx: bool
     rates_tx: limiter.Rates
     // The log (PUT /logger): its file, none while empty; its level and
-    // whether levels are shown; log_now, set when it was just configured,
-    // for serve_conn to point standard error at it.
+    // whether levels are shown. A PUT sets log_now and the log_want ones,
+    // for serve_conn to point standard error at the file and only then
+    // take them.
     log_path: Buf(u8)
     log: log.Log
     log_now: bool
+    log_want_path: Buf(u8)
+    log_want: log.Log
     // The metrics file (PUT /metrics), none while empty.
     metrics_path: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .metrics_path = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -169,6 +172,7 @@ const Config = owned struct {
         a.free(self.vsock_path)
         a.free(self.balloon_link)
         a.free(self.log_path)
+        a.free(self.log_want_path)
         a.free(self.metrics_path)
         @forget(self)
     }
@@ -846,7 +850,8 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
 // (opened here, to refuse one that cannot be, and closed again); level
 // (Off, Error, Warning, Info, Debug, Trace; Info when left out);
 // show_level. The VMM's messages go there from this request's answer on
-// (serve_conn). show_log_origin and module, which Firecracker also takes,
+// (serve_conn, which takes the settings once standard error is the file;
+// a request it could not carry out changes nothing). show_log_origin and module, which Firecracker also takes,
 // are refused when they ask for what this log cannot do.
 fn logger(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (!json.only(body, "log_path level show_level show_log_origin module")) {
@@ -885,8 +890,8 @@ fn logger(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (!openable(a, path)) {
         return fault(a, "log_path cannot be opened: it must be a file or FIFO that is there.")
     }
-    set(a, &cfg.log_path, path)
-    cfg.log = log.Log{ .level = lv, .show_level = show }
+    set(a, &cfg.log_want_path, path)
+    cfg.log_want = log.Log{ .level = lv, .show_level = show }
     cfg.log_now = true
     return done()
 }
@@ -1560,10 +1565,13 @@ fn serve_conn(a: Allocator, conn: i32, inout cfg: Config, control: Control) bool
             // is its file from here on.
             if (cfg.log_now) {
                 cfg.log_now = false
-                const fd = kvm.open_append(a, a.leak(cfg.log_path)) catch -1
+                const fd = kvm.open_append(a, a.leak(cfg.log_want_path)) catch -1
                 if (fd < 0 or !kvm.redirect_stderr(a, fd)) {
                     r.deinit(a)
                     r = fault(a, "log_path could not be made the log.")
+                } else {
+                    set(a, &cfg.log_path, cfg.log_want_path)
+                    cfg.log = cfg.log_want
                 }
                 kvm.close_file(fd)
             }

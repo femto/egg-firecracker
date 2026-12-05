@@ -303,7 +303,7 @@ PUT /logger -> 400 {"fault_message": "The logger takes log_path, level, show_lev
   (0 bytes wait for more)
 PUT /logger -> 204 
   (0 bytes wait for more)
-logger: level 2 (WARN 2), show_level true, to apply true
+logger: to apply true, level 2 (WARN 2), show_level true; until then the log's level 3 (INFO 3)
 PUT /metrics -> 400 {"fault_message": "metrics_path is required."}
   (0 bytes wait for more)
 PUT /metrics -> 400 {"fault_message": "metrics_path cannot be opened: it must be a file or FIFO that is there."}
