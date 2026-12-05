@@ -1,0 +1,21 @@
+device 5, features 6 (STATS_VQ 2, DEFLATE_ON_OOM 4); without either: 0
+statistics sent before DRIVER_OK: {"target_pages": 0, "actual_pages": 0, "target_mib": 0, "actual_mib": 0}
+driver up: the API and stats threads may raise the interrupt 1; num_pages 0, generation 0
+PATCH /balloon 1 MiB: at the interrupt handler's read, a configuration change
+  InterruptStatus 2 (CONFIG 2), num_pages 256, generation 1; read as 8 bytes 256
+inflate 0x80, 0x81, 0x82, 0x90 and 0x100 (past guest memory):
+  pages given back 4, inflate chains used 1, interrupt true, InterruptStatus 1
+  the driver says it holds 4: actual 4, read back 4
+deflate 0x80 and 0x81:
+  pages taken back 2, deflate chains used 1
+statistics: the driver's first buffer, taken once it was up, held
+  {"target_pages": 256, "actual_pages": 4, "target_mib": 1, "actual_mib": 0, "free_memory": 524288, "total_memory": 1048576}; stats chains used 0
+statistics due (the stats thread): the buffer given back at the next access
+  InterruptStatus 1, stats chains used 1, still due 0
+  filled anew: {"target_pages": 256, "actual_pages": 4, "target_mib": 1, "actual_mib": 0, "free_memory": 262144, "total_memory": 1048576}
+saved for a snapshot, the statistics buffer held:
+  251 bytes; read whole true, again the same true, actual 4
+  restored with 2 MiB asked: interrupt true, InterruptStatus 2, num_pages 512, may raise 1
+  onto a balloon without statistics: read false
+driver reset: the interrupt no longer raised, the buffer let go
+  may raise 0, status 0

@@ -10,14 +10,20 @@
 //     PUT /actions                     action_type: InstanceStart,
 //                                      SendCtrlAltDel
 //     PUT /vsock                       guest_cid, uds_path
+//     PUT /balloon                     amount_mib, deflate_on_oom,
+//                                      stats_polling_interval_s
+//     PATCH /balloon                   amount_mib (running too)
+//     PATCH /balloon/statistics        stats_polling_interval_s
 //     PATCH /vm                        state: Paused, Resumed
 //     PUT /snapshot/create             snapshot_path, mem_file_path,
 //                                      snapshot_type: Full (paused)
 //     PUT /snapshot/load               snapshot_path, mem_file_path,
 //                                      resume_vm (before the start)
-//     GET /, GET /machine-config
+//     GET /, GET /machine-config, GET /balloon,
+//     GET /balloon/statistics (running)
 //
-// Drives and network interfaces, at most 19 together (virtq.SLOTS), one
+// Drives, network interfaces, vsock and balloon, at most 19 together
+// (virtq.SLOTS), one
 // drive the root; 1 to 32 vCPUs. Once the guest runs, the API still
 // answers, and a change to the configuration is refused.
 uses alloc, io, fs, thread
@@ -28,6 +34,7 @@ const vnet = @import("net.egg")
 const virtq = @import("virtq.egg")
 const snapshot = @import("snapshot.egg")
 const virtio = @import("virtio.egg")
+const balloon = @import("balloon.egg")
 const vsock = @import("vsock.egg")
 
 // A request, head and body, is no longer than this.
@@ -104,9 +111,21 @@ const Config = owned struct {
     // none while the path is empty.
     vsock_cid: u64
     vsock_path: Buf(u8)
+    // A balloon device (PUT /balloon): the MiB asked of the guest, whether
+    // it may deflate when out of memory, seconds between statistics (0:
+    // none). Once running, its Link (attach_balloon), through which a
+    // PATCH reaches the device, and balloon_kick, set when one has, for
+    // serve_running to raise the device's interrupt (balloon_irq).
+    has_balloon: bool
+    balloon_mib: i64
+    balloon_deflate: bool
+    balloon_interval: i64
+    balloon_link: Buf(balloon.Link)
+    balloon_irq: u64
+    balloon_kick: bool
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -120,6 +139,7 @@ const Config = owned struct {
         a.free(self.snap_state)
         a.free(self.snap_mem)
         a.free(self.vsock_path)
+        a.free(self.balloon_link)
         @forget(self)
     }
 
@@ -229,7 +249,26 @@ const Config = owned struct {
         if (@len(self.vsock_path) > 0) {
             n = n + 1
         }
+        if (self.has_balloon) {
+            n = n + 1
+        }
         return n >= virtq.SLOTS
+    }
+
+    // The balloon's slot: after the drives, the interfaces and vsock.
+    fn balloon_slot(self: Config) i64 {
+        var n = @len(self.drives) + @len(self.ifaces)
+        if (@len(self.vsock_path) > 0) {
+            n = n + 1
+        }
+        return n
+    }
+
+    // The running balloon's Link, for PATCH /balloon to reach the device
+    // and GET /balloon/statistics to read it; irq its interrupt.
+    fn attach_balloon(inout self: Config, a: Allocator, sink share: balloon.Link, irq: u64) void {
+        a.push(&self.balloon_link, share)
+        self.balloon_irq = irq
     }
 }
 
@@ -456,6 +495,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     if (m == "PUT" and p == "/snapshot/load") {
         return snapshot_load(a, &cfg, req.body)
     }
+    if (p == "/balloon" or p == "/balloon/statistics") {
+        return balloon_request(a, &cfg, m, p, req.body)
+    }
     if (m != "PUT") {
         return unknown(a, req)
     }
@@ -598,7 +640,7 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives, network interfaces and vsock are at most 19 together.")
+        return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
     }
     const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root, .read_only = ro_now }
     if (at >= 0) {
@@ -652,7 +694,7 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives, network interfaces and vsock are at most 19 together.")
+        return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
     }
     const f = Iface{ .id = a.concat(iface_id, ""), .tap = a.concat(tap, ""), .mac = mac }
     if (at >= 0) {
@@ -763,6 +805,12 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (shape.vsocks > 0 and snapshot.features(bytes[0..], "VSCK", 0) != @as(i64, vsock.FEATURES)) {
         return fault(a, "The vsock device in the snapshot offered other features than this VMM's.")
     }
+    if ((shape.balloons > 0) != cfg.has_balloon) {
+        return fault(a, "The snapshot had a balloon device and none is configured, or the reverse.")
+    }
+    if (shape.balloons > 0 and snapshot.features(bytes[0..], "BALN", 0) != @as(i64, balloon.features(cfg.balloon_deflate, cfg.balloon_interval > 0))) {
+        return fault(a, "The balloon in the snapshot had deflate_on_oom or statistics as not configured, or the reverse.")
+    }
     // Each device offering what the configured one does: a drive read-only
     // then and writable now, or the reverse, would have its driver expect
     // what this one does not offer.
@@ -825,7 +873,7 @@ fn vsock_device(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "uds_path must be at most 96 bytes, so that it and its _PORT sockets fit a Unix socket address.")
     }
     if (@len(cfg.vsock_path) == 0 and cfg.full()) {
-        return fault(a, "Drives, network interfaces and vsock are at most 19 together.")
+        return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
     }
     cfg.vsock_cid = @as(u64, cid)
     set(a, &cfg.vsock_path, path)
@@ -853,6 +901,9 @@ fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
         if (@len(line) >= boot.CMDLINE_MAX_SIZE) {
             return fault(a, "The kernel command line is too long.")
         }
+        if (cfg.has_balloon and cfg.balloon_mib > cfg.mem_mib) {
+            return fault(a, "The balloon's amount_mib is more than the microVM's memory.")
+        }
         // A default MAC can be one given to another interface.
         const macs = cfg.macs(a)
         defer a.free(macs)
@@ -879,6 +930,121 @@ fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
     }
     return fault(a, "action_type must be InstanceStart or SendCtrlAltDel.")
 }
+
+// /balloon and /balloon/statistics, as Firecracker serves them: PUT
+// before the start; PATCH of the amount at any time and of the interval
+// (not to or from 0 once running, as the statistics queue is there or not
+// from the start); GET of the configuration, and of the statistics once
+// running.
+fn balloon_request(a: Allocator, inout cfg: Config, m: []u8, p: []u8, body: []u8) Reply {
+    if (m == "GET" and p == "/balloon") {
+        if (!cfg.has_balloon) {
+            return fault(a, "No balloon device is configured.")
+        }
+        var out = a.concat("{\"amount_mib\": ", "")
+        a.append_int(&out, cfg.balloon_mib)
+        a.append_str(&out, ", \"deflate_on_oom\": ")
+        if (cfg.balloon_deflate) {
+            a.append_str(&out, "true")
+        } else {
+            a.append_str(&out, "false")
+        }
+        a.append_str(&out, ", \"stats_polling_interval_s\": ")
+        a.append_int(&out, cfg.balloon_interval)
+        a.append_str(&out, "}")
+        return Reply{ .status = 200, .body = out }
+    }
+    if (m == "GET") {
+        if (!cfg.has_balloon) {
+            return fault(a, "No balloon device is configured.")
+        }
+        if (cfg.balloon_interval == 0) {
+            return fault(a, "The balloon's statistics are not enabled: stats_polling_interval_s is 0.")
+        }
+        if (@len(cfg.balloon_link) == 0) {
+            return fault(a, "The balloon's statistics are there once the microVM runs.")
+        }
+        return Reply{ .status = 200, .body = cfg.balloon_link[0].statistics(a) }
+    }
+    if (m != "PUT" and m != "PATCH") {
+        return fault(a, "Invalid request method for /balloon.")
+    }
+    if (!json.check(body)) {
+        return fault(a, "The request body is not one JSON object.")
+    }
+    if (m == "PUT") {
+        if (p != "/balloon") {
+            return fault(a, "Invalid request method for /balloon/statistics.")
+        }
+        if (cfg.started) {
+            return fault(a, "The requested operation is not supported after starting the microVM.")
+        }
+        const mib = (json.int(body, "amount_mib") catch {
+            return fault(a, "amount_mib must be an integer.")
+        }) orelse {
+            return fault(a, "amount_mib is required.")
+        }
+        const deflate = (json.boolean(body, "deflate_on_oom") catch {
+            return fault(a, "deflate_on_oom must be a boolean.")
+        }) orelse {
+            return fault(a, "deflate_on_oom is required.")
+        }
+        const secs = (json.int(body, "stats_polling_interval_s") catch {
+            return fault(a, "stats_polling_interval_s must be an integer.")
+        }) orelse 0
+        if (mib < 0 or mib > MEM_MIB_MAX) {
+            return fault(a, "amount_mib must be from 0 to 3072.")
+        }
+        if (secs < 0 or secs > STATS_SECS_MAX) {
+            return fault(a, "stats_polling_interval_s must be from 0 to 86400.")
+        }
+        if (!cfg.has_balloon and cfg.full()) {
+            return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
+        }
+        cfg.has_balloon = true
+        cfg.balloon_mib = mib
+        cfg.balloon_deflate = deflate
+        cfg.balloon_interval = secs
+        return done()
+    }
+    if (!cfg.has_balloon) {
+        return fault(a, "No balloon device is configured.")
+    }
+    if (p == "/balloon") {
+        const mib = (json.int(body, "amount_mib") catch {
+            return fault(a, "amount_mib must be an integer.")
+        }) orelse {
+            return fault(a, "amount_mib is required.")
+        }
+        if (mib < 0 or (cfg.started and mib > cfg.mem_mib) or mib > MEM_MIB_MAX) {
+            return fault(a, "amount_mib must be from 0 to the microVM's memory.")
+        }
+        cfg.balloon_mib = mib
+        if (@len(cfg.balloon_link) > 0) {
+            cfg.balloon_link[0].target.store(mib * 256)
+            cfg.balloon_kick = true
+        }
+        return done()
+    }
+    const secs = (json.int(body, "stats_polling_interval_s") catch {
+        return fault(a, "stats_polling_interval_s must be an integer.")
+    }) orelse {
+        return fault(a, "stats_polling_interval_s is required.")
+    }
+    if (secs < 0 or secs > STATS_SECS_MAX) {
+        return fault(a, "stats_polling_interval_s must be from 0 to 86400.")
+    }
+    if (cfg.started and (secs == 0) != (cfg.balloon_interval == 0)) {
+        return fault(a, "The balloon's statistics cannot be turned on or off once the microVM runs.")
+    }
+    cfg.balloon_interval = secs
+    if (@len(cfg.balloon_link) > 0) {
+        cfg.balloon_link[0].interval.store(secs)
+    }
+    return done()
+}
+
+const STATS_SECS_MAX = 86400
 
 fn set(a: Allocator, inout b: Buf(u8), v: []u8) void {
     a.resize(&b, 0, 0)
@@ -1032,6 +1198,16 @@ fn serve_running(sink cfg: Config, sink control: Control, a: Allocator, sock: i3
         }
         _ = serve_conn(a, conn, &c, control)
         kvm.close_file(conn)
+        // A new balloon target: the device takes it at the guest's next
+        // access, which the interrupt brings, while the driver is up.
+        if (c.balloon_kick) {
+            c.balloon_kick = false
+            if (@len(c.balloon_link) > 0 and c.balloon_link[0].armed.load() != 0) {
+                vm.irq_pulse(a, c.balloon_irq) catch {
+                    return
+                }
+            }
+        }
         if (c.ctrl_alt_del) {
             c.ctrl_alt_del = false
             keys.store(1)

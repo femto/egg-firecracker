@@ -130,13 +130,14 @@ From the host, `ssh -i ubuntu-24.04.id_rsa root@172.16.0.2` logs in.
 With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
-`/machine-config`, `/vsock` and `/actions` with `InstanceStart` or `SendCtrlAltDel`,
-`PATCH /vm`, `PUT /snapshot/create`, `PUT /snapshot/load`, and `GET /`
-and `/machine-config`,
-answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces and vsock, at most 19
+`/machine-config`, `/vsock`, `/balloon` and `/actions` with `InstanceStart` or `SendCtrlAltDel`,
+`PATCH /vm`, `/balloon` and `/balloon/statistics`, `PUT /snapshot/create`,
+`PUT /snapshot/load`, and `GET /`, `/machine-config`, `/balloon` and
+`/balloon/statistics`,
+answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces, vsock and balloon, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
 While the guest runs the API still answers, and refuses configuration
-changes; `PATCH /vm` and `SendCtrlAltDel` act on the running guest. The
+changes; `PATCH /vm`, `PATCH /balloon` and `SendCtrlAltDel` act on the running guest. The
 requests are read by a small HTTP/1.1 reader and their bodies by a small
 JSON one (`src/json.egg`), as Egg's `std/http` would bring in socket
 headers that clash with the externs here:
@@ -279,6 +280,29 @@ guest program listening before the snapshot answers through the new
 VMM's socket, and a new guest connection reaches the new VMM's
 `PATH_5000`.
 
+With `PUT /balloon` (`amount_mib`, `deflate_on_oom`,
+`stats_polling_interval_s`), the guest gets a virtio balloon device in
+the slot after vsock (`src/balloon.egg`), as Firecracker's: the host asks
+the guest for `amount_mib` of its memory, at the start or at any time
+with `PATCH /balloon`, and Linux's driver takes that many pages from its
+own use and hands their numbers to the device, which gives them back to
+the host (`madvise(MADV_DONTNEED)`), so the VMM's memory shrinks. A
+smaller amount gives pages back to the guest, which needs nothing of the
+host. With `deflate_on_oom` the guest may take them back itself when out
+of memory. With statistics, the driver's memory statistics are fetched
+every interval (`PATCH /balloon/statistics` changes it) and served by
+`GET /balloon/statistics`, with the pages asked and held. What the API
+thread sets and reads is Atomics the device shares with it: the API
+thread stores the new amount and raises the device's interrupt, and the
+device tells the driver of it (a configuration change) at the access
+that brings. A thread of its own times the statistics in the same way.
+The balloon is in snapshots, and the VMM that loads one needs it
+configured alike. On Omarchy, Ubuntu with 1 GiB, after a program
+dirtied 700 MiB and exited: the VMM held 852 MB, and inflating to 700 MiB
+took 1.1 s and brought it to 152 MB; deflated, the guest used the 700
+MiB again. A snapshot of a guest with 500 MiB in the balloon writes a
+228 MB memory file, the pages given back being zeros.
+
 ## Running
 
 Needs x86_64 Linux with KVM (`/dev/kvm` readable and writable) and a C
@@ -296,10 +320,10 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg` and `test/api.egg` need no KVM (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg` and `test/api.egg` need no KVM (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
-device; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.
+device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.
 `run-omarchy.sh [--initramfs | --ubuntu]` syncs this and the Egg compiler
 to a Linux VM over ssh, builds there and boots; `--ubuntu` boots a copy of
 Firecracker's `ubuntu-24.04.ext4`, so the guest's writes never reach the

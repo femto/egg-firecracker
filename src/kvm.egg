@@ -83,6 +83,8 @@ const MSG_NOSIGNAL_LINUX: i32 = 0x4000
 const MSG_DONTWAIT_LINUX: i32 = 0x40
 const F_SETFL: i32 = 4
 const O_NONBLOCK_LINUX: i32 = 0x800
+const SYS_MADVISE = 28
+const MADV_DONTNEED = 4
 const SYS_POLL = 7
 const POLLIN: u64 = 0x1
 const POLLOUT: u64 = 0x4
@@ -1200,6 +1202,22 @@ const GuestMemory = struct {
             return -1
         }
         return off
+    }
+
+    // The n bytes at addr, whole pages, given back to the host
+    // (madvise(MADV_DONTNEED)): the guest reads zeros there next, or, in
+    // memory mapped from a snapshot, the file's bytes. Whether they were;
+    // on a system other than Linux (the tests), nothing is done.
+    fn discard(self: GuestMemory, a: Allocator, addr: u64, n: i64) bool {
+        const off = self.offset(addr, n)
+        if (off < 0) {
+            return false
+        }
+        if (!on_linux(a)) {
+            return true
+        }
+        const at = @as(i64, @intFromPtr(@ptrAdd(self.base, off)))
+        return syscall(SYS_MADVISE, at, n, MADV_DONTNEED, 0) == 0
     }
 
     // Copies bytes into guest memory at guest physical address addr.

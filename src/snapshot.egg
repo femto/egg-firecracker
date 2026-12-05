@@ -10,7 +10,8 @@
 //     MACH  vCPUs, memory size, drives, network interfaces
 //     CLCK PIC0 PIC1 IOAP PIT2
 //     per vCPU (index i): REGS SREG XSAV XCRS LAPC MPST EVTS DBGR MSRS CPID TSCK
-//     UART KBD_, per drive BLK_, per interface NET_, VSCK for vsock
+//     UART KBD_, per drive BLK_, per interface NET_, VSCK for vsock,
+//     BALN for the balloon
 uses alloc, io, fs, thread
 const kvm = @import("kvm.egg")
 const state = @import("state.egg")
@@ -19,6 +20,7 @@ const virtq = @import("virtq.egg")
 const serial = @import("serial.egg")
 const i8042 = @import("i8042.egg")
 const vsock = @import("vsock.egg")
+const balloon = @import("balloon.egg")
 
 fn save(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.GuestMemory, d: devices.Devices, state_path: str, mem_path: str) !void {
     var out = Buf(u8).empty
@@ -106,6 +108,14 @@ fn save(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gues
         state.put_section(a, &out, "VSCK", @as(u64, i), b)
         i = i + 1
     }
+    i = 0
+    while (i < @len(d.balloons)) {
+        var b = Buf(u8).empty
+        defer a.free(b)
+        d.balloons[i].save(a, &b)
+        state.put_section(a, &out, "BALN", @as(u64, i), b)
+        i = i + 1
+    }
 
     try publish(a, out, mem, state_path, mem_path)
 }
@@ -156,6 +166,8 @@ const Shape = struct {
     nets: i64
     // 1 with a VSCK section (MACH, from before vsock, does not count it).
     vsocks: i64
+    // 1 with a BALN section, likewise.
+    balloons: i64
 }
 
 // The shape of the state file b, or a shape of 0 vCPUs when it is not one:
@@ -164,17 +176,20 @@ const Shape = struct {
 // check is KVM taking the vCPUs' and VM's state, which the restore finds
 // out after PUT /snapshot/load has answered.
 fn shape(b: []u8) Shape {
-    const none = Shape{ .vcpus = 0, .mem_size = 0, .drives = 0, .nets = 0, .vsocks = 0 }
+    const none = Shape{ .vcpus = 0, .mem_size = 0, .drives = 0, .nets = 0, .vsocks = 0, .balloons = 0 }
     const m = state.find(b, "MACH", 0)
     if (m.len != 32) {
         return none
     }
     var r = state.Cursor.init(m.at, m.at + m.len)
-    var s = Shape{ .vcpus = @as(i64, r.u64(b)), .mem_size = @as(i64, r.u64(b)), .drives = @as(i64, r.u64(b)), .nets = @as(i64, r.u64(b)), .vsocks = 0 }
+    var s = Shape{ .vcpus = @as(i64, r.u64(b)), .mem_size = @as(i64, r.u64(b)), .drives = @as(i64, r.u64(b)), .nets = @as(i64, r.u64(b)), .vsocks = 0, .balloons = 0 }
     if (state.find(b, "VSCK", 0).len >= 0) {
         s.vsocks = 1
     }
-    if (!r.ok or s.vcpus < 1 or s.vcpus > 32 or s.mem_size <= 0 or s.mem_size % MIB != 0 or s.drives < 0 or s.nets < 0 or s.drives + s.nets + s.vsocks > virtq.SLOTS) {
+    if (state.find(b, "BALN", 0).len >= 0) {
+        s.balloons = 1
+    }
+    if (!r.ok or s.vcpus < 1 or s.vcpus > 32 or s.mem_size <= 0 or s.mem_size % MIB != 0 or s.drives < 0 or s.nets < 0 or s.drives + s.nets + s.vsocks + s.balloons > virtq.SLOTS) {
         return none
     }
     if (!sized(b, "CLCK", 0, kvm.CLOCK_SIZE) or !sized(b, "PIC0", 0, kvm.IRQCHIP_SIZE) or !sized(b, "PIC1", 0, kvm.IRQCHIP_SIZE) or !sized(b, "IOAP", 0, kvm.IRQCHIP_SIZE) or !sized(b, "PIT2", 0, kvm.PIT2_SIZE)) {
@@ -237,7 +252,8 @@ fn has_vcpu(b: []u8, i: u64) bool {
 
 // The devices' sections, each read as restore will read it, to its end:
 // the UART, the i8042, each drive's (one queue), each interface's (two)
-// and vsock's (three, and its CID).
+// vsock's (three, and its CID) and the balloon's (two or three, and four
+// numbers).
 fn devices_read(b: []u8, s: Shape) bool {
     var sec = state.find(b, "UART", 0)
     var r = state.Cursor.init(sec.at, sec.at + sec.len)
@@ -284,6 +300,18 @@ fn devices_read(b: []u8, s: Shape) bool {
         const t = virtq.Transport.load(b, &r)
         _ = r.u64(b)
         if (!r.ok or r.pos != sec.at + sec.len or t.nq != 3 or t.device_id != vsock.DEVICE_VSOCK) {
+            return false
+        }
+    }
+    if (s.balloons > 0) {
+        sec = state.find(b, "BALN", 0)
+        r = state.Cursor.init(sec.at, sec.at + sec.len)
+        const t = virtq.Transport.load(b, &r)
+        _ = r.u64(b)
+        _ = r.u64(b)
+        _ = r.u64(b)
+        _ = r.u64(b)
+        if (!r.ok or r.pos != sec.at + sec.len or (t.nq != 2 and t.nq != 3) or t.device_id != balloon.DEVICE_BALLOON) {
             return false
         }
     }
