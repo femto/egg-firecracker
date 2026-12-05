@@ -177,7 +177,10 @@ fn shaped(a: Allocator, threads: Threads, vcpus: u64, skip: str) snapshot.Shape 
     if (skip == "+VSCK") {
         var x = Buf(u8).empty
         defer a.free(x)
-        const vs = vsock.Vsock.init(3, 1, threads.channel(vsock.Msg, 4), threads.channel(vsock.Msg, 4).sender(), -1, threads.atomic(0))
+        const events = threads.channel(vsock.Msg, 4)
+        const cmds = threads.channel(vsock.Msg, 4)
+        defer cmds.close()
+        const vs = vsock.Vsock.init(3, 1, events, cmds.sender(), -1, threads.atomic(0))
         vs.save(a, &x)
         vs.deinit(a)
         state.put_section(a, &f, "VSCK", 0, x)

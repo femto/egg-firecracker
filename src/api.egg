@@ -760,6 +760,9 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if ((shape.vsocks > 0) != (@len(cfg.vsock_path) > 0)) {
         return fault(a, "The snapshot had a vsock device and none is configured, or the reverse.")
     }
+    if (shape.vsocks > 0 and snapshot.features(bytes[0..], "VSCK", 0) != @as(i64, vsock.FEATURES)) {
+        return fault(a, "The vsock device in the snapshot offered other features than this VMM's.")
+    }
     // Each device offering what the configured one does: a drive read-only
     // then and writable now, or the reverse, would have its driver expect
     // what this one does not offer.
