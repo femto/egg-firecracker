@@ -3,11 +3,14 @@
 // asks of it read from its channel, what it tells the device sent on the
 // other. A guest's connection made and refused; data both ways, held to
 // the guest's credit; credit told back; a host's connection; each side
-// stopping, and closing; packets that fit no connection. Needs no KVM.
+// stopping, and closing; packets that fit no connection; the device saved
+// for a snapshot and restored, its connections reset. Needs no KVM.
 uses io, alloc, fs, thread
 allow unsafe
 const kvm = @import("firecracker/kvm")
 const vsock = @import("firecracker/vsock")
+const state = @import("firecracker/state")
+const vnet = @import("firecracker/net")
 
 const MEM = 0x100000
 const N: u64 = 16
@@ -129,6 +132,30 @@ fn name(names: str, op: u64) str {
     return "?"
 }
 
+// saved, a device's state, loaded into a new device, as a restore does,
+// with an event buffer posted: its state again, the event it sends.
+fn restore(io: Io, a: Allocator, threads: Threads, mem: kvm.GuestMemory, saved: Buf(u8)) !void {
+    const events = threads.channel(vsock.Msg, 4)
+    const cmds = threads.channel(vsock.Msg, 4)
+    defer cmds.close()
+    const armed = threads.atomic(0)
+    defer armed.close()
+    var v = vsock.Vsock.init(GUEST, 0, events, cmds.sender(), -1, armed.clone())
+    defer v.deinit(a)
+    var r = state.Cursor.init(0, @len(saved))
+    v.load(saved[0..], &r)
+    var again = Buf(u8).empty
+    defer a.free(again)
+    v.save(a, &again)
+    io.print("  ", @len(saved), " bytes; read whole ", r.ok and r.pos == @len(saved), ", again the same ", again == saved)
+    const EV_BUF: u64 = 0x8000
+    try mem.write_le(EV_BUF, 4, 0xffffffff)
+    try desc(mem, EV_DESC, 0, EV_BUF, 8, F_WRITE)
+    try offer(mem, EV_AVAIL, 0)
+    const raised = v.restored(mem, a)
+    io.print("  restored: interrupt ", raised, ", event buffers used ", try mem.read_le(EV_USED + 2, 2), ", ", try mem.read_le(EV_USED + 8, 4), " bytes, id ", try mem.read_le(EV_BUF, 4), " (TRANSPORT_RESET 0); muxer may raise ", armed.load(), "; connections ", v.open_conns())
+}
+
 // Everything the device asked of the muxer since last asked, shown.
 fn asked(io: Io, a: Allocator, cmds: Receiver(vsock.Msg)) void {
     while (cmds.recv_timeout(0)) |m| {
@@ -159,7 +186,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     const cmds = threads.channel(vsock.Msg, 64)
     defer cmds.close()
     var v = vsock.Vsock.init(GUEST, 0, events, cmds.sender(), pipe.w, threads.atomic(0))
-    play(io, a, &v, mem, tell, cmds) catch |e| {
+    play(io, a, threads, &v, mem, tell, cmds) catch |e| {
         v.deinit(a)
         return e
     }
@@ -167,7 +194,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
 }
 
 // The driver, the guest and the muxer, in turn.
-fn play(io: Io, a: Allocator, inout v: vsock.Vsock, mem: kvm.GuestMemory, tell: Sender(vsock.Msg), cmds: Receiver(vsock.Msg)) !void {
+fn play(io: Io, a: Allocator, threads: Threads, inout v: vsock.Vsock, mem: kvm.GuestMemory, tell: Sender(vsock.Msg), cmds: Receiver(vsock.Msg)) !void {
     io.print("device ", v.mmio(mem, a, BASE + 0x008, 4, false, 0), ", guest_cid ", v.mmio(mem, a, BASE + 0x100, 8, false, 0), ", features ", v.mmio(mem, a, BASE + 0x010, 4, false, 0))
     // The driver's start: VERSION_1, three queues, DRIVER_OK; every rx
     // buffer posted.
@@ -300,6 +327,23 @@ fn play(io: Io, a: Allocator, inout v: vsock.Vsock, mem: kvm.GuestMemory, tell: 
     try send(&v, mem, a, 7002, 2, 82, 3, 0, 65536, 0, "")
     try received(io, &v, mem, a, &seen)
     asked(io, a, cmds)
+
+    io.print("saved for a snapshot, with the host's connection open:")
+    var saved = Buf(u8).empty
+    defer a.free(saved)
+    v.save(a, &saved)
+    try restore(io, a, threads, mem, saved)
+    // Another device's state: refused.
+    var other = Buf(u8).empty
+    defer a.free(other)
+    vnet.NetDevice.init(-1, vnet.DEFAULT_MAC, 1).save(a, &other)
+    var r = state.Cursor.init(0, @len(other))
+    const w_cmds = threads.channel(vsock.Msg, 4)
+    defer w_cmds.close()
+    var w = vsock.Vsock.init(GUEST, 0, threads.channel(vsock.Msg, 4), w_cmds.sender(), -1, threads.atomic(0))
+    w.load(other[0..], &r)
+    w.deinit(a)
+    io.print("  a network interface's state: read ", r.ok)
 
     io.print("driver reset: the host's side of each connection closed")
     set(&v, mem, a, 0x070, 0)

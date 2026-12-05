@@ -2,12 +2,18 @@
 // a connection sent (pipelined, partial, too large), each route and its
 // errors, the configuration they build, and round trips over a real Unix
 // socket: one that ends with InstanceStart, PATCH /vm carried out before
-// its answer, a client gone before its reply, and one that stalls.
+// its answer, a snapshot of it (with vsock), a client gone before its
+// reply, and one that stalls; snapshot loads checked against the vsock
+// configured, on state files written here.
 // SendCtrlAltDel, once started, is left for serve_running to pass on.
 // Needs no KVM.
 uses io, alloc, fs, thread
 const kvm = @import("firecracker/kvm")
 const api = @import("firecracker/api")
+const state = @import("firecracker/state")
+const vsock = @import("firecracker/vsock")
+const serial = @import("firecracker/serial")
+const i8042 = @import("firecracker/i8042")
 
 fn request(a: Allocator, inout inbox: Buf(u8), method: str, path: []u8, body: []u8) void {
     a.append_str(&inbox, method)
@@ -95,6 +101,70 @@ fn devices(io: Io, a: Allocator, cfg: api.Config) void {
         io.print("  interface ", i, ": ", taps[i], ", MAC ", macs[i])
         i = i + 1
     }
+}
+
+// A whole state file at path for 1 vCPU and no drive or interface,
+// KVM's sections zeros: vsock 0 without a VSCK section, 1 with one, 2
+// with one whose device offered a feature more.
+fn state_file(a: Allocator, threads: Threads, path: str, vsk: i64) !void {
+    var f = Buf(u8).empty
+    defer a.free(f)
+    a.append_str(&f, state.MAGIC)
+    var m = Buf(u8).empty
+    defer a.free(m)
+    state.put_u64(a, &m, 1)
+    state.put_u64(a, &m, 0x20000000)
+    state.put_u64(a, &m, 0)
+    state.put_u64(a, &m, 0)
+    state.put_section(a, &f, "MACH", 0, m)
+    zeros(a, &f, "CLCK", kvm.CLOCK_SIZE)
+    zeros(a, &f, "PIC0", kvm.IRQCHIP_SIZE)
+    zeros(a, &f, "PIC1", kvm.IRQCHIP_SIZE)
+    zeros(a, &f, "IOAP", kvm.IRQCHIP_SIZE)
+    zeros(a, &f, "PIT2", kvm.PIT2_SIZE)
+    zeros(a, &f, "REGS", kvm.REGS_SIZE)
+    zeros(a, &f, "SREG", kvm.SREGS_SIZE)
+    zeros(a, &f, "XSAV", kvm.XSAVE_SIZE)
+    zeros(a, &f, "XCRS", kvm.XCRS_SIZE)
+    zeros(a, &f, "LAPC", kvm.LAPIC_SIZE)
+    zeros(a, &f, "EVTS", kvm.EVENTS_SIZE)
+    zeros(a, &f, "DBGR", kvm.DEBUGREGS_SIZE)
+    zeros(a, &f, "MPST", 8)
+    zeros(a, &f, "TSCK", 8)
+    zeros(a, &f, "MSRS", 32)
+    zeros(a, &f, "CPID", 8)
+    var u = Buf(u8).empty
+    defer a.free(u)
+    serial.Serial.init().save(a, &u)
+    state.put_section(a, &f, "UART", 0, u)
+    var k = Buf(u8).empty
+    defer a.free(k)
+    i8042.I8042.init().save(a, &k)
+    state.put_section(a, &f, "KBD_", 0, k)
+    if (vsk > 0) {
+        const events = threads.channel(vsock.Msg, 4)
+        const cmds = threads.channel(vsock.Msg, 4)
+        defer cmds.close()
+        var x = Buf(u8).empty
+        defer a.free(x)
+        const v = vsock.Vsock.init(3, 0, events, cmds.sender(), -1, threads.atomic(0))
+        v.save(a, &x)
+        v.deinit(a)
+        if (vsk == 2) {
+            // The transport's features, after its device type: bit 0 too.
+            x[8] = x[8] | 1
+        }
+        state.put_section(a, &f, "VSCK", 0, x)
+    }
+    kvm.remove_path(a, path)
+    try kvm.write_file(a, path, f)
+}
+
+// A section of n zero bytes, for vCPU 0 or the VM.
+fn zeros(a: Allocator, inout f: Buf(u8), tag: str, n: i64) void {
+    const z = a.alloc(n, @as(u8, 0))
+    defer a.free(z)
+    state.put_section(a, &f, tag, 0, z)
 }
 
 fn main(io: Io, a: Allocator, threads: Threads) !void {
@@ -190,7 +260,8 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     io.print("no boot_args: cmdline [", dflt, "]")
 
     // A vsock device: a CID of 3 and up, a socket path; again, replaced.
-    // No snapshots with one, either way.
+    // Its snapshots go through the same checks as any (the files', here
+    // missing, and being paused); see below for both getting past them.
     var vs = api.Config.init()
     defer vs.deinit(a)
     one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 2, \"uds_path\": \"/v.sock\"}")
@@ -208,6 +279,26 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &vs, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
     one(io, a, &vs, "PATCH", "/vm", "{\"state\": \"Paused\"}")
     one(io, a, &vs, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\"}")
+
+    // Loads of real state files: a vsock in the snapshot and none
+    // configured, and the reverse; a vsock of other features; and one
+    // that agrees, refused only for its memory file, missing here.
+    const st = "/tmp/egg-firecracker-api-test.state"
+    defer kvm.remove_path(a, st)
+    const load = "{\"snapshot_path\": \"/tmp/egg-firecracker-api-test.state\", \"mem_file_path\": \"/no/such/mem\"}"
+    var plain = api.Config.init()
+    defer plain.deinit(a)
+    var withv = api.Config.init()
+    defer withv.deinit(a)
+    one(io, a, &withv, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
+    try state_file(a, threads, st, 1)
+    one(io, a, &plain, "PUT", "/snapshot/load", load)
+    try state_file(a, threads, st, 0)
+    one(io, a, &withv, "PUT", "/snapshot/load", load)
+    try state_file(a, threads, st, 2)
+    one(io, a, &withv, "PUT", "/snapshot/load", load)
+    try state_file(a, threads, st, 1)
+    one(io, a, &withv, "PUT", "/snapshot/load", load)
 
     // boot_args too long; and long enough that the root drive's
     // root=/dev/vda rw takes the line past the boot protocol's 2048:
@@ -315,6 +406,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     var out = Buf(u8).empty
     defer a.free(out)
     request(a, &out, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    request(a, &out, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/tmp/v.sock\"}")
     request(a, &out, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
     _ = kvm.send_all(a, client, out)
     // The main thread's side of PATCH /vm: commands come on cmds, replies

@@ -31,6 +31,7 @@
 uses io, fs, alloc, thread
 const kvm = @import("kvm.egg")
 const virtq = @import("virtq.egg")
+const state = @import("state.egg")
 
 const DEVICE_VSOCK: u64 = 19
 const FEATURES: u64 = virtq.F_VERSION_1
@@ -38,6 +39,9 @@ const FEATURES: u64 = virtq.F_VERSION_1
 const RXQ = 0
 const TXQ = 1
 const EVQ = 2
+
+// struct virtio_vsock_event: id (u32); the one id, a transport reset.
+const EVENT_TRANSPORT_RESET: u64 = 0
 
 const HOST_CID: u64 = 2
 const DEFAULT_CID: u64 = 3
@@ -202,6 +206,71 @@ const Vsock = owned struct {
         @forget(self)
     }
 
+    // Its transport and CID, for a snapshot (state.egg). Connections are
+    // not saved: their host sides are sockets of this process.
+    fn save(self: Vsock, a: Allocator, inout out: Buf(u8)) void {
+        self.t.save(a, &out)
+        state.put_u64(a, &out, self.cid)
+    }
+
+    // Onto a device made as the snapshot's was, its state as save wrote
+    // it; r.ok false when it is not one. The CID is the configured one:
+    // the guest reads it again on the reset event (restored).
+    fn load(inout self: Vsock, b: []u8, inout r: state.Cursor) void {
+        const want = self.t
+        self.t = virtq.Transport.load(b, &r)
+        if (self.t.features != want.features or self.t.device_id != want.device_id or self.t.nq != want.nq) {
+            r.ok = false
+        }
+        self.t.features = want.features
+        self.t.device_id = want.device_id
+        self.t.nq = want.nq
+        _ = r.u64(b)
+    }
+
+    // After a restore: the guest's connections were to host sockets of the
+    // VMM that took the snapshot, so they are gone. A TRANSPORT_RESET on
+    // the event queue has the guest drop them all and read its CID again,
+    // as Firecracker does; its listening sockets stay. Whether the device
+    // raised its interrupt for it. The muxer may raise it from now on.
+    fn restored(inout self: Vsock, mem: kvm.GuestMemory, a: Allocator) bool {
+        if (!self.t.driver_ok()) {
+            return false
+        }
+        self.armed.store(1)
+        const head = self.t.qs[EVQ].pop(mem)
+        if (head < 0) {
+            // Linux keeps its event buffers posted; one that has none
+            // finds its connections reset as they are used.
+            return false
+        }
+        var ev = Buf(u8).empty
+        defer a.free(ev)
+        le_put(a, &ev, EVENT_TRANSPORT_RESET, 4)
+        var written: u64 = 0
+        if (self.put(mem, EVQ, @as(u64, head), ev[0..])) {
+            written = 4
+        }
+        if (!self.t.qs[EVQ].push_used(mem, @as(u64, head), written)) {
+            return false
+        }
+        self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+        return true
+    }
+
+    // Connections not FREE.
+    fn open_conns(self: Vsock) i64 {
+        var n = 0
+        var i = 0
+        while (i < @len(self.conns)) {
+            if (self.conns[i].state != FREE) {
+                n = n + 1
+            }
+            i = i + 1
+        }
+        return n
+    }
+
     fn owns(self: Vsock, addr: u64) bool {
         return addr >= self.base and addr < self.base + virtq.MMIO_SIZE
     }
@@ -349,7 +418,7 @@ const Vsock = owned struct {
             }
             a.append_str(&hdr, payload)
             var written: u64 = 0
-            if (self.put(mem, @as(u64, head), hdr[0..])) {
+            if (self.put(mem, RXQ, @as(u64, head), hdr[0..])) {
                 written = @as(u64, @len(hdr))
             }
             if (!self.t.qs[RXQ].push_used(mem, @as(u64, head), written)) {
@@ -678,7 +747,7 @@ const Vsock = owned struct {
         }
     }
 
-    // The writable bytes of the chain at head; 0 for one that is no
+    // The writable bytes of the rx chain at head; 0 for one that is no
     // receive buffer.
     fn writable(self: Vsock, mem: kvm.GuestMemory, head: u64) u64 {
         const c = self.t.qs[RXQ].chain(mem, head)
@@ -688,10 +757,10 @@ const Vsock = owned struct {
         return c.writable
     }
 
-    // bytes into the writable stream of the rx chain at head, a copy per
-    // descriptor; false when they do not fit.
-    fn put(self: Vsock, mem: kvm.GuestMemory, head: u64, bytes: []u8) bool {
-        const q = self.t.qs[RXQ]
+    // bytes into the writable stream of queue qi's chain at head, a copy
+    // per descriptor; false when they do not fit.
+    fn put(self: Vsock, mem: kvm.GuestMemory, qi: i64, head: u64, bytes: []u8) bool {
+        const q = self.t.qs[qi]
         const c = q.chain(mem, head)
         const n = @as(u64, @len(bytes))
         if (!c.ok or c.readable != 0 or c.writable < n) {
