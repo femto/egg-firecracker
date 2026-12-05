@@ -385,6 +385,8 @@ fn main(io: Io, a: Allocator) !void {
     io.print("  half an hour on: used ", try mem.read_le(USED + 2, 2))
     lim.resume(mem, t0 + 3601000000000)
     io.print("  an hour on: used ", try mem.read_le(USED + 2, 2), ", line ", lim.line(), ", to be woken ", lim.wake_at(t0 + 3601000000000))
+    // What the drives counted for the metrics (metrics.BLOCK_*).
+    io.print("metrics of the first drive: reads ", b.m.v[0], ", writes ", b.m.v[1], ", read bytes ", b.m.v[2], ", written bytes ", b.m.v[3], ", flushes ", b.m.v[4], ", invalid ", b.m.v[5], "; the limited one: throttled ", lim.m.v[6])
 
     // The locks on an image file: read-only opens share it, a writable one
     // has it alone, either way round.

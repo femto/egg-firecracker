@@ -32,6 +32,7 @@ uses io, fs, alloc, thread
 const kvm = @import("kvm.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
+const metrics = @import("metrics.egg")
 
 const DEVICE_VSOCK: u64 = 19
 const FEATURES: u64 = virtq.F_VERSION_1
@@ -183,10 +184,13 @@ const Vsock = owned struct {
     wake: i32
     // Whether the muxer may raise the interrupt: the driver is up.
     armed: Atomic
+    // What it did since the metrics were last written (metrics.VSOCK_*):
+    // rx is to the guest, tx from it.
+    m: metrics.Counters
 
     // The device at slot (virtq.slot_base, virtq.slot_irq).
     fn init(cid: u64, slot: i64, sink events: Receiver(Msg), sink cmds: Sender(Msg), wake: i32, sink armed: Atomic) Vsock {
-        return Vsock{ .t = virtq.Transport.init(DEVICE_VSOCK, FEATURES, 3), .cid = cid, .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .conns = Buf(Conn).empty, .ctl = Buf(Ctl).empty, .ctl_head = 0, .next_id = 1, .events = events, .cmds = cmds, .wake = wake, .armed = armed }
+        return Vsock{ .t = virtq.Transport.init(DEVICE_VSOCK, FEATURES, 3), .cid = cid, .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .conns = Buf(Conn).empty, .ctl = Buf(Ctl).empty, .ctl_head = 0, .next_id = 1, .events = events, .cmds = cmds, .wake = wake, .armed = armed, .m = metrics.zero() }
     }
 
     // The muxer holds a receiver of events too (mux_loop), so this close is
@@ -269,6 +273,14 @@ const Vsock = owned struct {
             i = i + 1
         }
         return n
+    }
+
+    // Its counters for the metrics, taken and cleared (owned: only here
+    // may they change).
+    fn take_metrics(inout self: Vsock) metrics.Counters {
+        const c = self.m
+        self.m = metrics.zero()
+        return c
     }
 
     fn owns(self: Vsock, addr: u64) bool {
@@ -354,6 +366,7 @@ const Vsock = owned struct {
                 return
             }
             self.conns[i].state = HOST_CONNECTING
+            self.m.add(metrics.VSOCK_CONNS_ADDED, 1)
             self.conns[i].id = m.id
             self.conns[i].local_port = m.n
             self.conns[i].peer_port = m.port
@@ -416,6 +429,8 @@ const Vsock = owned struct {
                 self.t.qs[RXQ].rewind(1)
                 break
             }
+            self.m.add(metrics.VSOCK_RX_PACKETS, 1)
+            self.m.add(metrics.VSOCK_RX_BYTES, @as(u64, @len(payload)))
             a.append_str(&hdr, payload)
             var written: u64 = 0
             if (self.put(mem, RXQ, @as(u64, head), hdr[0..])) {
@@ -549,6 +564,8 @@ const Vsock = owned struct {
         const kind = kvm.le(p, 28, 2)
         const op = kvm.le(p, 30, 2)
         const flags = kvm.le(p, 32, 4)
+        self.m.add(metrics.VSOCK_TX_PACKETS, 1)
+        self.m.add(metrics.VSOCK_TX_BYTES, @as(u64, @len(p)) - HDR)
         if (src_cid != self.cid or dst_cid != HOST_CID or kind != TYPE_STREAM or len > @as(u64, @len(p)) - HDR) {
             if (op != OP_RST) {
                 self.reply_rst(a, dst_port, src_port)
@@ -571,6 +588,7 @@ const Vsock = owned struct {
                 return
             }
             self.conns[j].state = GUEST_CONNECTING
+            self.m.add(metrics.VSOCK_CONNS_ADDED, 1)
             self.conns[j].id = self.next_id
             self.next_id = self.next_id + 2
             self.conns[j].local_port = dst_port
@@ -716,6 +734,9 @@ const Vsock = owned struct {
     }
 
     fn free_slot(inout self: Vsock, a: Allocator, i: i64) void {
+        if (self.conns[i].state != FREE) {
+            self.m.add(metrics.VSOCK_CONNS_REMOVED, 1)
+        }
         self.conns[i].state = FREE
         self.conns[i].peer_buf_alloc = 0
         self.conns[i].peer_fwd_cnt = 0

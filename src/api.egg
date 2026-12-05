@@ -12,7 +12,9 @@
 //                                      tx_rate_limiter (running)
 //     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib
 //     PUT /actions                     action_type: InstanceStart,
-//                                      SendCtrlAltDel
+//                                      SendCtrlAltDel, FlushMetrics
+//     PUT /logger                      log_path, level, show_level
+//     PUT /metrics                     metrics_path
 //     PUT /vsock                       guest_cid, uds_path
 //     PUT /balloon                     amount_mib, deflate_on_oom,
 //                                      stats_polling_interval_s
@@ -40,6 +42,7 @@ const snapshot = @import("snapshot.egg")
 const virtio = @import("virtio.egg")
 const balloon = @import("balloon.egg")
 const limiter = @import("limiter.egg")
+const log = @import("log.egg")
 const vsock = @import("vsock.egg")
 
 // A request, head and body, is no longer than this.
@@ -140,9 +143,17 @@ const Config = owned struct {
     rates_rx: limiter.Rates
     rates_set_tx: bool
     rates_tx: limiter.Rates
+    // The log (PUT /logger): its file, none while empty; its level and
+    // whether levels are shown; log_now, set when it was just configured,
+    // for serve_conn to point standard error at it.
+    log_path: Buf(u8)
+    log: log.Log
+    log_now: bool
+    // The metrics file (PUT /metrics), none while empty.
+    metrics_path: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates() }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .metrics_path = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -157,6 +168,8 @@ const Config = owned struct {
         a.free(self.snap_mem)
         a.free(self.vsock_path)
         a.free(self.balloon_link)
+        a.free(self.log_path)
+        a.free(self.metrics_path)
         @forget(self)
     }
 
@@ -229,6 +242,30 @@ const Config = owned struct {
         var i = 0
         while (i < @len(order)) {
             a.push(&out, self.drives[order[i]].read_only)
+            i = i + 1
+        }
+        return out
+    }
+
+    // The drives' ids, in that order; kept for the whole run.
+    fn drive_ids(self: Config, a: Allocator) Buf(str) {
+        const order = self.drive_order(a)
+        defer a.free(order)
+        var out = Buf(str).empty
+        var i = 0
+        while (i < @len(order)) {
+            a.push(&out, a.leak(self.drives[order[i]].id))
+            i = i + 1
+        }
+        return out
+    }
+
+    // The interfaces' ids, in order; kept for the whole run.
+    fn iface_ids(self: Config, a: Allocator) Buf(str) {
+        var out = Buf(str).empty
+        var i = 0
+        while (i < @len(self.ifaces)) {
+            a.push(&out, a.leak(self.ifaces[i].id))
             i = i + 1
         }
         return out
@@ -323,6 +360,7 @@ const PAUSE = 1
 const RESUME = 2
 const SNAPSHOT = 3
 const RATES = 4
+const FLUSH = 5
 
 // One of them, with a snapshot's files.
 // RATES: new rate limiters for a device (Config's rates_ fields).
@@ -567,6 +605,18 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     if (m == "PUT" and p == "/snapshot/load") {
         return snapshot_load(a, &cfg, req.body)
     }
+    if (m == "PUT" and (p == "/logger" or p == "/metrics")) {
+        if (!json.check(req.body)) {
+            return fault(a, "The request body is not one JSON object.")
+        }
+        if (cfg.started) {
+            return fault(a, "The requested operation is not supported after starting the microVM.")
+        }
+        if (p == "/logger") {
+            return logger(a, &cfg, req.body)
+        }
+        return metrics_file(a, &cfg, req.body)
+    }
     if (p == "/balloon" or p == "/balloon/statistics") {
         return balloon_request(a, &cfg, m, p, req.body)
     }
@@ -790,6 +840,86 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         a.push(&cfg.ifaces, f)
     }
     return done()
+}
+
+// PUT /logger, before the start: log_path, a file or FIFO that is there
+// (opened here, to refuse one that cannot be, and closed again); level
+// (Off, Error, Warning, Info, Debug, Trace; Info when left out);
+// show_level. The VMM's messages go there from this request's answer on
+// (serve_conn). show_log_origin and module, which Firecracker also takes,
+// are refused when they ask for what this log cannot do.
+fn logger(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    if (!json.only(body, "log_path level show_level show_log_origin module")) {
+        return fault(a, "The logger takes log_path, level, show_level, show_log_origin and module, each once.")
+    }
+    const path = (json.string(a, body, "log_path") catch {
+        return fault(a, "log_path must be a string.")
+    }) orelse {
+        return fault(a, "log_path is required.")
+    }
+    defer a.free(path)
+    const name = (json.string(a, body, "level") catch {
+        return fault(a, "level must be a string.")
+    }) orelse a.concat("Info", "")
+    defer a.free(name)
+    const lv = log.level(name)
+    if (lv < 0) {
+        return fault(a, "level must be Off, Error, Warning, Info, Debug or Trace.")
+    }
+    const show = (json.boolean(body, "show_level") catch {
+        return fault(a, "show_level must be a boolean.")
+    }) orelse false
+    const origin = (json.boolean(body, "show_log_origin") catch {
+        return fault(a, "show_log_origin must be a boolean.")
+    }) orelse false
+    if (origin) {
+        return fault(a, "show_log_origin is not supported.")
+    }
+    const module = (json.string(a, body, "module") catch {
+        return fault(a, "module must be a string.")
+    }) orelse Buf(u8).empty
+    defer a.free(module)
+    if (@len(module) > 0) {
+        return fault(a, "Filtering the log by module is not supported.")
+    }
+    if (!openable(a, path)) {
+        return fault(a, "log_path cannot be opened: it must be a file or FIFO that is there.")
+    }
+    set(a, &cfg.log_path, path)
+    cfg.log = log.Log{ .level = lv, .show_level = show }
+    cfg.log_now = true
+    return done()
+}
+
+// PUT /metrics, before the start: metrics_path, a file or FIFO that is
+// there; a line of metrics goes to it every minute, and at FlushMetrics.
+fn metrics_file(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    if (!json.only(body, "metrics_path")) {
+        return fault(a, "The metrics take metrics_path, once.")
+    }
+    const path = (json.string(a, body, "metrics_path") catch {
+        return fault(a, "metrics_path must be a string.")
+    }) orelse {
+        return fault(a, "metrics_path is required.")
+    }
+    defer a.free(path)
+    if (!openable(a, path)) {
+        return fault(a, "metrics_path cannot be opened: it must be a file or FIFO that is there.")
+    }
+    set(a, &cfg.metrics_path, path)
+    return done()
+}
+
+// Whether path opens as the log and metrics files are opened.
+fn openable(a: Allocator, path: []u8) bool {
+    if (@len(path) == 0) {
+        return false
+    }
+    const fd = kvm.open_append(a, a.leak(path)) catch {
+        return false
+    }
+    kvm.close_file(fd)
+    return true
 }
 
 // A rate limiter, as Firecracker takes it, at key in body: an object of
@@ -1197,6 +1327,16 @@ fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
         cfg.started = true
         return done()
     }
+    if (kind == "FlushMetrics") {
+        if (@len(cfg.metrics_path) == 0) {
+            return fault(a, "No metrics file is configured: PUT /metrics first.")
+        }
+        if (!cfg.started) {
+            return fault(a, "FlushMetrics needs the microVM running.")
+        }
+        cfg.want = FLUSH
+        return done()
+    }
     if (kind == "SendCtrlAltDel") {
         if (!cfg.started) {
             return fault(a, "SendCtrlAltDel needs the microVM running.")
@@ -1204,7 +1344,7 @@ fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
         cfg.ctrl_alt_del = true
         return done()
     }
-    return fault(a, "action_type must be InstanceStart or SendCtrlAltDel.")
+    return fault(a, "action_type must be InstanceStart, SendCtrlAltDel or FlushMetrics.")
 }
 
 // /balloon and /balloon/statistics, as Firecracker serves them: PUT
@@ -1416,6 +1556,17 @@ fn serve_conn(a: Allocator, conn: i32, inout cfg: Config, control: Control) bool
             const was = cfg.started
             var r = handle(a, &cfg, req)
             defer r.deinit(a)
+            // A logger just configured: standard error, the VMM's messages,
+            // is its file from here on.
+            if (cfg.log_now) {
+                cfg.log_now = false
+                const fd = kvm.open_append(a, a.leak(cfg.log_path)) catch -1
+                if (fd < 0 or !kvm.redirect_stderr(a, fd)) {
+                    r.deinit(a)
+                    r = fault(a, "log_path could not be made the log.")
+                }
+                kvm.close_file(fd)
+            }
             if (cfg.want != 0) {
                 const why = control.apply(a, Command.of(a, cfg))
                 defer a.free(why)

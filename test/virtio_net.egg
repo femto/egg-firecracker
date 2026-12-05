@@ -284,6 +284,8 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     io.print("limited receive of two: ", n.rx_frames - before, " in, ", @len(port.pending), " bytes waiting, to be woken in ", (n.wake_at(t0) - t0) / 60000000000, " min (both ways the same hour)")
     n.receive_at(mem, a, &port, t0 + 3601000000000)
     io.print("  an hour on: ", n.rx_frames - before, " in, the second's first byte ", try mem.read_le(RX_BUF + 0x1000 + 12, 1), ", waiting ", @len(port.pending))
+    // What the interface counted for the metrics (metrics.NET_*).
+    io.print("metrics: rx bytes ", n.m.v[0], ", packets ", n.m.v[1], "; tx bytes ", n.m.v[2], ", packets ", n.m.v[3], "; throttled rx ", n.m.v[4], ", tx ", n.m.v[5], "; rx dropped ", n.m.v[6])
     n.set_rates(mem, a, &port, true, limiter.no_rates(), true, limiter.no_rates(), t0)
     _ = n.take_irq()
 

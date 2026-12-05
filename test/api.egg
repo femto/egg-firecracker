@@ -14,6 +14,7 @@ const state = @import("firecracker/state")
 const vsock = @import("firecracker/vsock")
 const balloon = @import("firecracker/balloon")
 const limiter = @import("firecracker/limiter")
+const log = @import("firecracker/log")
 const serial = @import("firecracker/serial")
 const i8042 = @import("firecracker/i8042")
 
@@ -415,6 +416,34 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"bandwidth\": {\"size\": 4294967297, \"refill_time\": 1}}}")
     one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"ops\": {\"size\": 1, \"refill_time\": 1}, \"ops\": {\"size\": 2, \"refill_time\": 1}}}")
     one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"ops\": {\"size\": 1, \"size\": 2, \"refill_time\": 1}}}")
+
+    // The log and metrics files: there already, opened to check; the
+    // logger's level and fields checked; FlushMetrics only with a metrics
+    // file and a running microVM.
+    const logf = "/tmp/egg-firecracker-api-test.log"
+    kvm.remove_path(a, logf)
+    defer kvm.remove_path(a, logf)
+    try kvm.write_file(a, logf, Buf(u8).empty)
+    var lm = api.Config.init()
+    defer lm.deinit(a)
+    one(io, a, &lm, "PUT", "/actions", "{\"action_type\": \"FlushMetrics\"}")
+    one(io, a, &lm, "PUT", "/logger", "{}")
+    one(io, a, &lm, "PUT", "/logger", "{\"log_path\": \"/no/such/log\"}")
+    one(io, a, &lm, "PUT", "/logger", "{\"log_path\": \"/tmp/egg-firecracker-api-test.log\", \"level\": \"Loud\"}")
+    one(io, a, &lm, "PUT", "/logger", "{\"log_path\": \"/tmp/egg-firecracker-api-test.log\", \"show_log_origin\": true}")
+    one(io, a, &lm, "PUT", "/logger", "{\"log_path\": \"/tmp/egg-firecracker-api-test.log\", \"module\": \"api\"}")
+    one(io, a, &lm, "PUT", "/logger", "{\"log_path\": \"/tmp/egg-firecracker-api-test.log\", \"colour\": true}")
+    one(io, a, &lm, "PUT", "/logger", "{\"log_path\": \"/tmp/egg-firecracker-api-test.log\", \"level\": \"warning\", \"show_level\": true, \"show_log_origin\": false, \"module\": \"\"}")
+    io.print("logger: level ", lm.log.level, " (WARN ", log.WARN, "), show_level ", lm.log.show_level, ", to apply ", lm.log_now)
+    one(io, a, &lm, "PUT", "/metrics", "{}")
+    one(io, a, &lm, "PUT", "/metrics", "{\"metrics_path\": \"/no/such/metrics\"}")
+    one(io, a, &lm, "PUT", "/metrics", "{\"metrics_path\": \"/tmp/egg-firecracker-api-test.log\"}")
+    one(io, a, &lm, "PUT", "/actions", "{\"action_type\": \"FlushMetrics\"}")
+    one(io, a, &lm, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &lm, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &lm, "PUT", "/actions", "{\"action_type\": \"FlushMetrics\"}")
+    io.print("FlushMetrics: to carry out ", lm.want, " (FLUSH ", api.FLUSH, ")")
+    one(io, a, &lm, "PUT", "/metrics", "{\"metrics_path\": \"/tmp/egg-firecracker-api-test.log\"}")
 
     // boot_args too long; and long enough that the root drive's
     // root=/dev/vda rw takes the line past the boot protocol's 2048:

@@ -24,6 +24,7 @@ uses io, fs, alloc, thread
 const kvm = @import("kvm.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
+const metrics = @import("metrics.egg")
 
 const DEVICE_BALLOON: u64 = 5
 const F_STATS_VQ: u64 = 2
@@ -168,6 +169,8 @@ const Balloon = owned struct {
     // Pages the guest has handed over and taken back, since the start.
     inflated: u64
     deflated: u64
+    // What it did since the metrics were last written (metrics.BALLOON_*).
+    m: metrics.Counters
 
     // The device at slot (virtq.slot_base, virtq.slot_irq).
     fn init(slot: i64, deflate_on_oom: bool, stats: bool, sink share: Link) Balloon {
@@ -175,12 +178,20 @@ const Balloon = owned struct {
         if (stats) {
             nq = 3
         }
-        return Balloon{ .t = virtq.Transport.init(DEVICE_BALLOON, features(deflate_on_oom, stats), nq), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .share = share, .told = 0, .generation = 0, .stats_head = -1, .inflated = 0, .deflated = 0 }
+        return Balloon{ .t = virtq.Transport.init(DEVICE_BALLOON, features(deflate_on_oom, stats), nq), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .share = share, .told = 0, .generation = 0, .stats_head = -1, .inflated = 0, .deflated = 0, .m = metrics.zero() }
     }
 
     fn deinit(sink self: Balloon, a: Allocator) void {
         self.share.deinit(a)
         @forget(self)
+    }
+
+    // Its counters for the metrics, taken and cleared (owned: only here
+    // may they change).
+    fn take_metrics(inout self: Balloon) metrics.Counters {
+        const c = self.m
+        self.m = metrics.zero()
+        return c
     }
 
     fn owns(self: Balloon, addr: u64) bool {
@@ -316,6 +327,11 @@ const Balloon = owned struct {
                     _ = mem.discard(a, run_start * PAGE, @as(i64, run_len * PAGE))
                 }
             }
+            if (qi == DEFLATEQ) {
+                self.m.add(metrics.BALLOON_DEFLATE, 1)
+            } else {
+                self.m.add(metrics.BALLOON_INFLATE, 1)
+            }
             if (!self.t.qs[qi].push_used(mem, @as(u64, head), 0)) {
                 return
             }
@@ -343,6 +359,7 @@ const Balloon = owned struct {
                 }
             }
             self.stats_head = head
+            self.m.add(metrics.BALLOON_STATS, 1)
             const q = self.t.qs[STATSQ]
             const c = q.chain(mem, @as(u64, head))
             if (c.ok and c.ordered) {

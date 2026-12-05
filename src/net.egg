@@ -33,6 +33,7 @@ uses io, fs, alloc, thread
 const time = @import("std/time")
 const kvm = @import("kvm.egg")
 const limiter = @import("limiter.egg")
+const metrics = @import("metrics.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
 
@@ -94,10 +95,12 @@ const NetDevice = struct {
     // Rate limiters, each way.
     rx_lim: limiter.Limiter
     tx_lim: limiter.Limiter
+    // What it did since the metrics were last written (metrics.NET_*).
+    m: metrics.Counters
 
     // The device at slot (virtq.slot_base, virtq.slot_irq).
     fn init(tap: i32, mac: u64, slot: i64) NetDevice {
-        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0, .rx_lim = limiter.Limiter.none(), .tx_lim = limiter.Limiter.none() }
+        return NetDevice{ .tap = tap, .mac = mac, .t = virtq.Transport.init(DEVICE_NET, FEATURES, 2), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .offload = 0, .tx_frames = 0, .rx_frames = 0, .rx_dropped = 0, .rx_lim = limiter.Limiter.none(), .tx_lim = limiter.Limiter.none(), .m = metrics.zero() }
     }
 
     // Its transport and what it has done, for a snapshot (state.egg):
@@ -295,10 +298,13 @@ const NetDevice = struct {
             }
             if (!self.tx_lim.admit(bytes, now)) {
                 self.t.qs[TXQ].rewind(1)
+                self.m.add(metrics.NET_TX_THROTTLED, 1)
                 break
             }
             if (self.send(mem, a, @as(u64, head))) {
                 self.tx_frames = self.tx_frames + 1
+                self.m.add(metrics.NET_TX_PACKETS, 1)
+                self.m.add(metrics.NET_TX_BYTES, @as(u64, bytes))
             }
             if (!self.t.qs[TXQ].push_used(mem, @as(u64, head), 0)) {
                 return
@@ -368,6 +374,7 @@ const NetDevice = struct {
             if (!paid and !self.rx_lim.admit(bytes, now)) {
                 a.free(@replace(&port.pending, frame))
                 port.paid = false
+                self.m.add(metrics.NET_RX_THROTTLED, 1)
                 break
             }
             const r = self.deliver(mem, a, frame[0..])
@@ -381,8 +388,11 @@ const NetDevice = struct {
             a.free(frame)
             if (r == DELIVERED) {
                 self.rx_frames = self.rx_frames + 1
+                self.m.add(metrics.NET_RX_PACKETS, 1)
+                self.m.add(metrics.NET_RX_BYTES, @as(u64, bytes))
             } else {
                 self.rx_dropped = self.rx_dropped + 1
+                self.m.add(metrics.NET_RX_DROPPED, 1)
             }
             done = true
         }
