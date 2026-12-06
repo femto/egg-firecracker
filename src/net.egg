@@ -28,12 +28,18 @@
 // a frame it does not admit, left on the ring; receive at one, left
 // waiting in the port as one with no room is. Either takes up again at an
 // access once its wait has passed, which the interface's timer brings.
+//
+// On an interface of the metadata service's (mmds.egg), each frame the
+// guest sends goes to it first, and the ones for its address are answered
+// there, not sent on; its answers go into the guest's buffers ahead of
+// the TAP's frames, outside the rate limiters, as Firecracker's do.
 // io: the TAP device's file, written as kvm.egg declares write.
 uses io, fs, alloc, thread
 const time = @import("std/time")
 const kvm = @import("kvm.egg")
 const limiter = @import("limiter.egg")
 const metrics = @import("metrics.egg")
+const mmds = @import("mmds.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
 
@@ -195,7 +201,7 @@ const NetDevice = struct {
         // Frames left on the transmit ring by its limiter, once it has
         // waited.
         if (self.tx_lim.until > 0 and self.t.driver_ok()) {
-            self.transmit_at(mem, a, now)
+            self.transmit_at(mem, a, &port, now)
         }
         set_kick(port.kick, self.wants_rx(mem))
         self.receive(mem, a, &port)
@@ -222,7 +228,7 @@ const NetDevice = struct {
         const q = self.t.write(mem, off, v)
         self.set_offload()
         if (q == TXQ) {
-            self.transmit(mem, a)
+            self.transmit(mem, a, &port)
         } else if (q == RXQ) {
             self.receive(mem, a, &port)
         }
@@ -264,7 +270,7 @@ const NetDevice = struct {
             self.tx_lim = limiter.Limiter.init(tx, now)
         }
         if (self.t.driver_ok()) {
-            self.transmit_at(mem, a, now)
+            self.transmit_at(mem, a, &port, now)
             self.receive_at(mem, a, &port, now)
         }
     }
@@ -280,11 +286,11 @@ const NetDevice = struct {
     // the TAP device, each chain given back with nothing written, while
     // the transmit limiter admits them; one it does not is left on the
     // ring.
-    fn transmit(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator) void {
-        self.transmit_at(mem, a, time.monotonic())
+    fn transmit(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort) void {
+        self.transmit_at(mem, a, &port, time.monotonic())
     }
 
-    fn transmit_at(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, now: i64) void {
+    fn transmit_at(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort, now: i64) void {
         var done = false
         while (!self.tx_lim.waiting(now)) {
             const head = self.t.qs[TXQ].pop(mem)
@@ -301,7 +307,7 @@ const NetDevice = struct {
                 self.m.add(metrics.NET_TX_THROTTLED, 1)
                 break
             }
-            if (self.send(mem, a, @as(u64, head))) {
+            if (self.send(mem, a, @as(u64, head), &port, now)) {
                 self.tx_frames = self.tx_frames + 1
                 self.m.add(metrics.NET_TX_PACKETS, 1)
                 self.m.add(metrics.NET_TX_BYTES, @as(u64, bytes))
@@ -319,9 +325,10 @@ const NetDevice = struct {
         }
     }
 
-    // The frame in the chain at head: its readable bytes after the header,
-    // gathered across its descriptors.
-    fn send(self: NetDevice, mem: kvm.GuestMemory, a: Allocator, head: u64) bool {
+    // The frame in the chain at head: its readable bytes, the header and
+    // the frame, gathered across its descriptors; to the metadata service
+    // when it is for it, else to the TAP device.
+    fn send(self: NetDevice, mem: kvm.GuestMemory, a: Allocator, head: u64, inout port: RxPort, now: i64) bool {
         const q = self.t.qs[TXQ]
         const c = q.chain(mem, head)
         if (!c.ok or !c.ordered or c.readable <= HDR_LEN or c.readable > PACKET_MAX) {
@@ -343,6 +350,9 @@ const NetDevice = struct {
             d = x.next
             k = k + 1
         }
+        if (@len(port.mmds) > 0 and port.mmds[0].intercept(a, frame[@as(i64, HDR_LEN)..@len(frame)], now)) {
+            return true
+        }
         return kvm.write_frame(self.tap, frame)
     }
 
@@ -360,8 +370,15 @@ const NetDevice = struct {
     fn receive_at(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort, now: i64) void {
         var done = false
         while (self.wants_rx(mem) and !self.rx_lim.waiting(now)) {
+            // A frame waiting for room first, as it only waits for that;
+            // then the metadata service's answers, outside the limiter (as
+            // admitted already); then the TAP's.
             var frame = @replace(&port.pending, Buf(u8).empty)
             var paid = port.paid
+            if (@len(frame) == 0 and @len(port.mmds) > 0 and port.mmds[0].has_out()) {
+                a.free(@replace(&frame, port.mmds[0].take_out(a)))
+                paid = true
+            }
             if (@len(frame) == 0) {
                 a.free(frame)
                 paid = false
@@ -536,9 +553,23 @@ const RxPort = owned struct {
     pending: Buf(u8)
     // The frame waiting was admitted by the receive limiter already.
     paid: bool
+    // The metadata service, on an interface of its own (mmds.egg).
+    mmds: Buf(mmds.Stack)
 
     fn init(sink frames: Receiver(Buf(u8)), sink kick: Atomic, sink gone: Atomic) RxPort {
-        return RxPort{ .frames = frames, .kick = kick, .gone = gone, .pending = Buf(u8).empty, .paid = false }
+        return RxPort{ .frames = frames, .kick = kick, .gone = gone, .pending = Buf(u8).empty, .paid = false, .mmds = Buf(mmds.Stack).empty }
+    }
+
+    // The metadata service answering on this interface.
+    fn serve_mmds(inout self: RxPort, a: Allocator, sink s: mmds.Stack) void {
+        a.push(&self.mmds, s)
+    }
+
+    // A new data store for it (PUT, PATCH /mmds), when it has one.
+    fn set_mmds(inout self: RxPort, a: Allocator, store: []u8) void {
+        if (@len(self.mmds) > 0) {
+            self.mmds[0].set_store(a, store)
+        }
     }
 
     // Frames waiting are freed; rx_loop may send more after, but its own
@@ -551,6 +582,7 @@ const RxPort = owned struct {
         self.gone.close()
         self.kick.close()
         a.free(self.pending)
+        a.free(self.mmds)
         @forget(self)
     }
 }

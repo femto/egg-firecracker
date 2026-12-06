@@ -33,6 +33,7 @@ const balloon = @import("balloon.egg")
 const limiter = @import("limiter.egg")
 const log = @import("log.egg")
 const metrics = @import("metrics.egg")
+const mmds = @import("mmds.egg")
 const virtq = @import("virtq.egg")
 const api = @import("api.egg")
 const i8042 = @import("i8042.egg")
@@ -161,6 +162,8 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
         }
         var kind: i64 = 0
         var diff = false
+        var data = Buf(u8).empty
+        defer a.free(data)
         var target: i64 = 0
         var index: i64 = 0
         var set_rx = false
@@ -178,6 +181,7 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
             cmds => |c| {
                 kind = c.kind
                 diff = c.diff
+                a.append_str(&data, c.data)
                 target = c.target
                 index = c.index
                 set_rx = c.set_rx
@@ -264,6 +268,14 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
                 a.append_str(&why, "The snapshot failed: ")
                 a.append_str(&why, @errorName(e))
             }
+            back.send(d)
+        } else if (kind == api.MMDS) {
+            // The metadata store, to each interface's service.
+            var d = turns.recv() orelse {
+                a.free(why)
+                return devices.FAILED
+            }
+            d.set_mmds(a, data[0..])
             back.send(d)
         } else if (kind == api.RATES) {
             // Running or paused: the devices taken between exits.
@@ -456,19 +468,26 @@ const Limits = owned struct {
 // What the VMM reports, and where (PUT /logger, /metrics): which of its
 // messages to write, the metrics file (none when ""), and the drives' and
 // interfaces' ids, for the metrics' names.
+// The metadata service (PUT /mmds/config, /mmds) too: the interfaces it
+// answers on, in order, its version, address and store.
 const Report = owned struct {
     lg: log.Log
     metrics_path: str
     drive_ids: Buf(str)
     iface_ids: Buf(str)
+    mmds_on: Buf(bool)
+    mmds_v2: bool
+    mmds_ip: u64
+    mmds_store: str
 
     fn none() Report {
-        return Report{ .lg = log.default(), .metrics_path = "", .drive_ids = Buf(str).empty, .iface_ids = Buf(str).empty }
+        return Report{ .lg = log.default(), .metrics_path = "", .drive_ids = Buf(str).empty, .iface_ids = Buf(str).empty, .mmds_on = Buf(bool).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = "{}" }
     }
 
     fn deinit(sink self: Report, a: Allocator) void {
         a.free(self.drive_ids)
         a.free(self.iface_ids)
+        a.free(self.mmds_on)
         @forget(self)
     }
 }
@@ -606,7 +625,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     const lims = Limits{ .drives = cfg.drive_rates(a), .rx = cfg.iface_rates(a, true), .tx = cfg.iface_rates(a, false) }
     defer lims.deinit(a)
     // The log and metrics as configured, and the ids the metrics name.
-    const report = Report{ .lg = cfg.log, .metrics_path = a.leak(cfg.metrics_path), .drive_ids = cfg.drive_ids(a), .iface_ids = cfg.iface_ids(a) }
+    const report = Report{ .lg = cfg.log, .metrics_path = a.leak(cfg.metrics_path), .drive_ids = cfg.drive_ids(a), .iface_ids = cfg.iface_ids(a), .mmds_on = api.mmds_ifaces_of(cfg, a), .mmds_v2 = cfg.mmds_v2, .mmds_ip = cfg.mmds_ip, .mmds_store = a.leak(api.mmds_text(cfg)) }
     defer report.deinit(a)
     const mem_size = cfg.mem_mib * api.MIB
     const vcpus = cfg.vcpus
@@ -735,7 +754,12 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
         const kick = threads.atomic(0)
         const gone = threads.atomic(0)
         threads.spawn(vnet.rx_loop, frames.sender(), frames.clone(), kick.clone(), gone.clone(), a, vm, opened.nets[t].tap, opened.nets[t].irq).detach()
-        a.push(&ports, vnet.RxPort.init(frames, kick, gone))
+        var port = vnet.RxPort.init(frames, kick, gone)
+        // The metadata service, on the interfaces it answers on.
+        if (t < @len(rep.mmds_on) and rep.mmds_on[t]) {
+            port.serve_mmds(a, mmds.Stack.init(rep.mmds_ip, rep.mmds_v2, rep.mmds_store, a))
+        }
+        a.push(&ports, port)
         t = t + 1
     }
     // The vsock device and its muxer, holding the host's sockets

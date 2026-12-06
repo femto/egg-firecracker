@@ -1,0 +1,879 @@
+// The microVM metadata service (MMDS), as Firecracker's: a JSON data
+// store the host sets through the API (PUT, PATCH /mmds), which the guest
+// reads over HTTP at a link-local address (169.254.169.254 by default) on
+// the network interfaces chosen (PUT /mmds/config). Frames the guest sends
+// to that address never reach the TAP device: this answers them itself,
+// ARP for the address and a TCP connection to its port 80, with a small
+// TCP stack of its own, and its frames go into the guest's receive
+// buffers ahead of the TAP's (net.egg).
+//
+// GET /a/b walks the store: a string comes back as it is, an object as
+// its keys one per line, "/" after those whose values are objects (the
+// IMDS format); with "Accept: application/json", any value as JSON. V2
+// asks for a session token first (PUT /latest/api/token, with
+// X-metadata-token-ttl-seconds) and wants it on every GET
+// (X-metadata-token); V1 does not.
+uses alloc, fs, io
+const json = @import("json.egg")
+const kvm = @import("kvm.egg")
+
+const DEFAULT_IP: u64 = 0xa9fea9fe     // 169.254.169.254
+// The MMDS's own MAC, as Firecracker's: 06:01:23:45:67:01.
+const MAC = "\x06\x01\x23\x45\x67\x01"
+const HDR_LEN = 12          // the virtio-net header before each frame
+const PORT: u64 = 80
+const MSS = 1400            // the most data in one segment to the guest
+const WINDOW: u64 = 65535
+const CONNS_MAX = 32
+const REQUEST_MAX = 8192
+const TOKENS_MAX = 64
+const TTL_MAX: i64 = 21600
+
+const FIN: u64 = 1
+const SYN: u64 = 2
+const RST: u64 = 4
+const PSH: u64 = 8
+const ACK: u64 = 16
+
+// A guest's TCP connection to the MMDS: whose (its address, port and MAC),
+// the next sequence numbers each way, a request read in part, and whether
+// the MMDS has sent its FIN (the guest's having come) and waits for its
+// last ACK.
+const Conn = struct {
+    ip: u64
+    port: u64
+    mac: [6]u8
+    rcv_nxt: u64
+    snd_nxt: u64
+    closing: bool
+    req: Buf(u8)
+}
+
+// A V2 session token: 128 random bits, and when it stops being one (ns,
+// monotonic).
+const Token = struct {
+    hi: u64
+    lo: u64
+    expires: i64
+}
+
+const Stack = owned struct {
+    ip: u64
+    v2: bool
+    store: Buf(u8)
+    conns: Buf(Conn)
+    // Frames for the guest, a virtio-net header before each, from out_at
+    // on.
+    out: Buf(Buf(u8))
+    out_at: i64
+    tokens: Buf(Token)
+    // The next connection's first sequence number.
+    iss: u64
+
+    fn init(ip: u64, v2: bool, store: []u8, a: Allocator) Stack {
+        return Stack{ .ip = ip, .v2 = v2, .store = a.concat(store, ""), .conns = Buf(Conn).empty, .out = Buf(Buf(u8)).empty, .out_at = 0, .tokens = Buf(Token).empty, .iss = 1000 }
+    }
+
+    fn deinit(sink self: Stack, a: Allocator) void {
+        a.free(self.store)
+        a.free(self.conns)
+        a.free(self.out)
+        a.free(self.tokens)
+        @forget(self)
+    }
+
+    fn set_store(inout self: Stack, a: Allocator, store: []u8) void {
+        a.resize(&self.store, 0, 0)
+        a.append_str(&self.store, store)
+    }
+
+    // Whether frames wait for the guest.
+    fn has_out(self: Stack) bool {
+        return self.out_at < @len(self.out)
+    }
+
+    // The next frame for the guest, taken.
+    fn take_out(inout self: Stack, a: Allocator) Buf(u8) {
+        const f = @replace(&self.out[self.out_at], Buf(u8).empty)
+        self.out_at = self.out_at + 1
+        if (self.out_at == @len(self.out)) {
+            a.resize(&self.out, 0, Buf(u8).empty)
+            self.out_at = 0
+        }
+        return f
+    }
+
+    // A frame the guest sent (from its Ethernet header on): whether it is
+    // the MMDS's, ARP for its address or IPv4 to it, and then answered
+    // here, not sent on. now is the monotonic clock, for tokens.
+    fn intercept(inout self: Stack, a: Allocator, f: []u8, now: i64) bool {
+        if (@len(f) < 14) {
+            return false
+        }
+        const kind = be(f, 12, 2)
+        if (kind == 0x0806) {
+            if (@len(f) < 42 or be(f, 38, 4) != self.ip) {
+                return false
+            }
+            if (be(f, 20, 2) == 1) {
+                self.arp_reply(a, f)
+            }
+            return true
+        }
+        if (kind != 0x0800 or @len(f) < 34 or be(f, 30, 4) != self.ip) {
+            return false
+        }
+        const ihl = @as(i64, f[14] & 0xf) * 4
+        const total = @as(i64, be(f, 16, 2))
+        if (f[23] != 6 or ihl < 20 or 14 + total > @len(f) or total < ihl + 20) {
+            // Not TCP, or not whole: the MMDS's still, and dropped.
+            return true
+        }
+        self.tcp(a, f, 14 + ihl, 14 + total, now)
+        return true
+    }
+
+    fn arp_reply(inout self: Stack, a: Allocator, f: []u8) void {
+        var r = Buf(u8).empty
+        frame_head(a, &r, f[22..28], 0x0806)
+        put_be(a, &r, 1, 2)          // Ethernet
+        put_be(a, &r, 0x0800, 2)     // IPv4
+        a.push(&r, 6)
+        a.push(&r, 4)
+        put_be(a, &r, 2, 2)          // reply
+        a.append_str(&r, MAC)
+        put_be(a, &r, self.ip, 4)
+        a.append_str(&r, f[22..28])
+        a.append_str(&r, f[28..32])
+        a.push(&self.out, r)
+    }
+
+    // A TCP segment, from its header at at to the end of its IP packet at
+    // end.
+    fn tcp(inout self: Stack, a: Allocator, f: []u8, at: i64, end: i64, now: i64) void {
+        const peer_ip = be(f, 26, 4)
+        const sport = be(f, at, 2)
+        const dport = be(f, at + 2, 2)
+        const seq = be(f, at + 4, 4)
+        const ack = be(f, at + 8, 4)
+        const off = @as(i64, f[at + 12] >> 4) * 4
+        const flags = @as(u64, f[at + 13])
+        if (off < 20 or at + off > end) {
+            return
+        }
+        const data = f[at + off..end]
+        const mac = [6]u8{ f[6], f[7], f[8], f[9], f[10], f[11] }
+        const i = self.find(peer_ip, sport)
+        if (flags & RST != 0) {
+            if (i >= 0) {
+                self.drop(a, i)
+            }
+            return
+        }
+        if (dport != PORT) {
+            self.reset(a, peer_ip, sport, dport, mac, seq, ack, flags, @len(data))
+            return
+        }
+        if (flags & SYN != 0 and flags & ACK == 0) {
+            // A new connection, or the guest's SYN again: answered anew.
+            var k = i
+            if (k < 0) {
+                if (@len(self.conns) >= CONNS_MAX) {
+                    self.reset(a, peer_ip, sport, dport, mac, seq, ack, flags, 0)
+                    return
+                }
+                a.push(&self.conns, Conn{ .ip = peer_ip, .port = sport, .mac = mac, .rcv_nxt = 0, .snd_nxt = 0, .closing = false, .req = Buf(u8).empty })
+                k = @len(self.conns) - 1
+            }
+            const iss = self.iss
+            self.iss = (self.iss + 64000) & 0xffffffff
+            self.conns[k].rcv_nxt = (seq + 1) & 0xffffffff
+            self.conns[k].snd_nxt = (iss + 1) & 0xffffffff
+            self.conns[k].closing = false
+            a.resize(&self.conns[k].req, 0, 0)
+            self.segment(a, k, SYN | ACK, iss, "")
+            return
+        }
+        if (i < 0) {
+            self.reset(a, peer_ip, sport, dport, mac, seq, ack, flags, @len(data))
+            return
+        }
+        if (self.conns[i].closing) {
+            // The guest's ACK of the MMDS's FIN: done.
+            if (flags & ACK != 0 and ack == self.conns[i].snd_nxt) {
+                self.drop(a, i)
+            }
+            return
+        }
+        var answered = false
+        if (@len(data) > 0 and seq == self.conns[i].rcv_nxt and @len(self.conns[i].req) + @len(data) > REQUEST_MAX) {
+            // A request past REQUEST_MAX: refused, the connection reset and
+            // let go, so that such ones cannot hold every slot.
+            self.reset(a, peer_ip, sport, dport, mac, seq, ack, flags, @len(data))
+            self.drop(a, i)
+            return
+        }
+        if (@len(data) > 0) {
+            if (seq == self.conns[i].rcv_nxt) {
+                a.append_str(&self.conns[i].req, data)
+                self.conns[i].rcv_nxt = (seq + @as(u64, @len(data))) & 0xffffffff
+                answered = self.serve(a, i, now)
+            }
+            if (!answered) {
+                // A segment out of order, or a request not yet whole: the
+                // guest told what is expected.
+                self.segment(a, i, ACK, self.conns[i].snd_nxt, "")
+            }
+        }
+        if (flags & FIN != 0 and (seq + @as(u64, @len(data))) & 0xffffffff == self.conns[i].rcv_nxt) {
+            self.conns[i].rcv_nxt = (self.conns[i].rcv_nxt + 1) & 0xffffffff
+            self.segment(a, i, FIN | ACK, self.conns[i].snd_nxt, "")
+            self.conns[i].snd_nxt = (self.conns[i].snd_nxt + 1) & 0xffffffff
+            self.conns[i].closing = true
+        }
+    }
+
+    // Each whole request in connection i's, answered in segments of up to
+    // MSS, the last pushed; whether any was.
+    fn serve(inout self: Stack, a: Allocator, i: i64, now: i64) bool {
+        var any = false
+        while (true) {
+            const n = request_end(self.conns[i].req[0..])
+            if (n < 0) {
+                return any
+            }
+            var reply = Buf(u8).empty
+            defer a.free(reply)
+            const one = a.concat(self.conns[i].req[0..n], "")
+            defer a.free(one)
+            self.answer(a, one[0..], now, &reply)
+            var rest = Buf(u8).empty
+            a.append_str(&rest, self.conns[i].req[n..@len(self.conns[i].req)])
+            a.free(@replace(&self.conns[i].req, rest))
+            var at = 0
+            while (at < @len(reply)) {
+                var m = @len(reply) - at
+                var flags = ACK
+                if (m > MSS) {
+                    m = MSS
+                } else {
+                    flags = ACK | PSH
+                }
+                self.segment(a, i, flags, self.conns[i].snd_nxt, reply[at..at + m])
+                self.conns[i].snd_nxt = (self.conns[i].snd_nxt + @as(u64, m)) & 0xffffffff
+                at = at + m
+            }
+            any = true
+        }
+        return any
+    }
+
+    // One HTTP request, whole, answered into out.
+    fn answer(inout self: Stack, a: Allocator, req: []u8, now: i64, inout out: Buf(u8)) void {
+        const sp1 = index_of(req, " ", 0)
+        const sp2 = index_of(req, " ", sp1 + 1)
+        if (sp1 <= 0 or sp2 < 0) {
+            respond(a, &out, 400, "text/plain", "Malformed request.")
+            return
+        }
+        const method = req[0..sp1]
+        var path_end = sp2
+        const q = index_of(req[0..sp2], "?", sp1 + 1)
+        if (q >= 0) {
+            path_end = q
+        }
+        const path = req[sp1 + 1..path_end]
+        if (method == "PUT") {
+            if (path != "/latest/api/token") {
+                respond(a, &out, 405, "text/plain", "Not allowed HTTP method.")
+                return
+            }
+            if (header(req, "x-forwarded-for") >= 0) {
+                respond(a, &out, 400, "text/plain", "Invalid header: X-Forwarded-For is not accepted.")
+                return
+            }
+            const ttl = header_int(req, "x-metadata-token-ttl-seconds")
+            if (ttl < 1 or ttl > TTL_MAX) {
+                respond(a, &out, 400, "text/plain", "Token time to live must be from 1 to 21600 seconds (X-metadata-token-ttl-seconds).")
+                return
+            }
+            var tok = Buf(u8).empty
+            defer a.free(tok)
+            if (!self.new_token(a, now + ttl * 1000000000, &tok)) {
+                respond(a, &out, 500, "text/plain", "No token could be made: the random source failed.")
+                return
+            }
+            respond(a, &out, 200, "text/plain", tok[0..])
+            return
+        }
+        if (method != "GET") {
+            respond(a, &out, 405, "text/plain", "Not allowed HTTP method.")
+            return
+        }
+        if (self.v2 and !self.token_ok(req, now)) {
+            respond(a, &out, 401, "text/plain", "No MMDS token provided, or not a valid one: get one with PUT /latest/api/token, and give it as X-metadata-token.")
+            return
+        }
+        const v = lookup(a, self.store[0..], path)
+        if (v.at < 0) {
+            var msg = a.concat("Resource not found: ", "")
+            defer a.free(msg)
+            a.append_str(&msg, path)
+            a.append_str(&msg, ".")
+            respond(a, &out, 404, "text/plain", msg[0..])
+            return
+        }
+        const value = self.store[v.at..v.end]
+        if (accepts_json(req)) {
+            respond(a, &out, 200, "application/json", value)
+            return
+        }
+        var body = Buf(u8).empty
+        defer a.free(body)
+        if (!imds(a, value, &body)) {
+            respond(a, &out, 400, "text/plain", "Cannot retrieve value. The value has an unsupported type.")
+            return
+        }
+        respond(a, &out, 200, "text/plain", body[0..])
+    }
+
+    // A new token into out, kept until expires; false, and none, when the
+    // random source fails, rather than one that could be guessed.
+    fn new_token(inout self: Stack, a: Allocator, expires: i64, inout out: Buf(u8)) bool {
+        var r = a.alloc(16, @as(u8, 0))
+        defer a.free(r)
+        if (!kvm.random_bytes(a, &r)) {
+            return false
+        }
+        var hi: u64 = 0
+        var lo: u64 = 0
+        var i = 0
+        while (i < 8) {
+            hi = (hi << 8) | @as(u64, r[i])
+            lo = (lo << 8) | @as(u64, r[8 + i])
+            i = i + 1
+        }
+        // Expired ones go; the oldest, so that with the new one there are
+        // at most TOKENS_MAX.
+        var kept = Buf(Token).empty
+        var k = 0
+        while (k < @len(self.tokens)) {
+            if (self.tokens[k].expires > expires - TTL_MAX * 1000000000 and @len(self.tokens) - k < TOKENS_MAX) {
+                a.push(&kept, self.tokens[k])
+            }
+            k = k + 1
+        }
+        a.free(@replace(&self.tokens, kept))
+        a.push(&self.tokens, Token{ .hi = hi, .lo = lo, .expires = expires })
+        hex(a, &out, hi)
+        hex(a, &out, lo)
+        return true
+    }
+
+    // Whether req has a token given here, not yet expired at now.
+    fn token_ok(self: Stack, req: []u8, now: i64) bool {
+        const at = header(req, "x-metadata-token")
+        if (at < 0) {
+            return false
+        }
+        const end = line_end(req, at)
+        const t = trim(req[at..end])
+        var k = 0
+        while (k < @len(self.tokens)) {
+            if (self.tokens[k].expires > now and same_token(t, self.tokens[k])) {
+                return true
+            }
+            k = k + 1
+        }
+        return false
+    }
+
+    // A segment to connection i's guest: flags, seq, the ACK of all it
+    // sent, the data.
+    fn segment(inout self: Stack, a: Allocator, i: i64, flags: u64, seq: u64, data: []u8) void {
+        var r = Buf(u8).empty
+        frame_head(a, &r, self.conns[i].mac[0..], 0x0800)
+        ip_tcp(a, &r, self.ip, self.conns[i].ip, PORT, self.conns[i].port, seq, self.conns[i].rcv_nxt, flags, data)
+        a.push(&self.out, r)
+    }
+
+    // An RST for a segment of no connection (RFC 793's reset generation).
+    fn reset(inout self: Stack, a: Allocator, peer_ip: u64, sport: u64, dport: u64, mac: [6]u8, seq: u64, ack: u64, flags: u64, n: i64) void {
+        var r = Buf(u8).empty
+        frame_head(a, &r, mac[0..], 0x0800)
+        if (flags & ACK != 0) {
+            ip_tcp(a, &r, self.ip, peer_ip, dport, sport, ack, 0, RST, "")
+        } else {
+            var len = @as(u64, n)
+            if (flags & SYN != 0) {
+                len = len + 1
+            }
+            if (flags & FIN != 0) {
+                len = len + 1
+            }
+            ip_tcp(a, &r, self.ip, peer_ip, dport, sport, 0, (seq + len) & 0xffffffff, RST | ACK, "")
+        }
+        a.push(&self.out, r)
+    }
+
+    fn find(self: Stack, ip: u64, port: u64) i64 {
+        var i = 0
+        while (i < @len(self.conns)) {
+            if (self.conns[i].ip == ip and self.conns[i].port == port) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn drop(inout self: Stack, a: Allocator, i: i64) void {
+        const last = @len(self.conns) - 1
+        if (i != last) {
+            const moved = @replace(&self.conns[last], Conn{ .ip = 0, .port = 0, .mac = [6]u8{ 0, 0, 0, 0, 0, 0 }, .rcv_nxt = 0, .snd_nxt = 0, .closing = false, .req = Buf(u8).empty })
+            a.free(@replace(&self.conns[i], moved))
+        }
+        a.resize(&self.conns, last, Conn{ .ip = 0, .port = 0, .mac = [6]u8{ 0, 0, 0, 0, 0, 0 }, .rcv_nxt = 0, .snd_nxt = 0, .closing = false, .req = Buf(u8).empty })
+    }
+}
+
+// Where a value is in a store: from at to end; at -1 for none.
+const Span = struct {
+    at: i64
+    end: i64
+}
+
+// The value at path ("/a/b", empty parts skipped) in the store s, an
+// object: each part a member of the object before it.
+fn lookup(a: Allocator, s: []u8, path: []u8) Span {
+    const none = Span{ .at = -1, .end = -1 }
+    var at = json.skip_blank(s, 0)
+    var end = json.skip_value(s, at, 0)
+    if (end < 0) {
+        return none
+    }
+    var i = 0
+    while (i < @len(path)) {
+        while (i < @len(path) and path[i] == '/') {
+            i = i + 1
+        }
+        if (i == @len(path)) {
+            break
+        }
+        var j = i
+        while (j < @len(path) and path[j] != '/') {
+            j = j + 1
+        }
+        if (s[at] != '{') {
+            return none
+        }
+        const v = named_member(a, s[at..end], path[i..j])
+        if (v < 0) {
+            return none
+        }
+        at = at + v
+        end = json.skip_value(s, at, 0)
+        i = j
+    }
+    return Span{ .at = at, .end = end }
+}
+
+// A value in the IMDS format into out: a string as it is, an object as its
+// keys, one per line, "/" after an object's; false for another kind.
+fn imds(a: Allocator, v: []u8, inout out: Buf(u8)) bool {
+    if (@len(v) > 0 and v[0] == '"') {
+        const s = json.decode_at(a, v, 0) catch {
+            return false
+        }
+        a.append_str(&out, s)
+        a.free(s)
+        return true
+    }
+    if (@len(v) == 0 or v[0] != '{') {
+        return false
+    }
+    const ms = json.members(a, v)
+    defer a.free(ms)
+    var i = 0
+    while (i < @len(ms)) {
+        if (i > 0) {
+            a.push(&out, '\n')
+        }
+        const k = json.decode_at(a, v, ms[i].key) catch Buf(u8).empty
+        a.append_str(&out, k)
+        a.free(k)
+        if (v[ms[i].val] == '{') {
+            a.push(&out, '/')
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// patch merged into target, as JSON merge patch (RFC 7396) has it, into
+// out: an object patch merges member by member, null removing one;
+// anything else replaces the target.
+fn merge(a: Allocator, target: []u8, patch: []u8, inout out: Buf(u8)) void {
+    const p0 = json.skip_blank(patch, 0)
+    if (p0 >= @len(patch) or patch[p0] != '{') {
+        a.append_str(&out, patch[p0..json.skip_value(patch, p0, 0)])
+        return
+    }
+    const t0 = json.skip_blank(target, 0)
+    const t = "{}"
+    var tm = Buf(json.Member).empty
+    defer a.free(tm)
+    if (t0 < @len(target) and target[t0] == '{') {
+        a.free(@replace(&tm, json.members(a, target)))
+    }
+    const pm = json.members(a, patch)
+    defer a.free(pm)
+    a.push(&out, '{')
+    var first = true
+    var i = 0
+    while (i < @len(tm)) {
+        const key = target[tm[i].key..tm[i].key_end]
+        const p = member_of(a, patch, pm, target, tm[i].key)
+        if (p < 0) {
+            sep(a, &out, &first)
+            a.append_str(&out, key)
+            a.append_str(&out, ": ")
+            a.append_str(&out, target[tm[i].val..tm[i].val_end])
+        } else if (!json.word(patch, pm[p].val, "null")) {
+            sep(a, &out, &first)
+            a.append_str(&out, key)
+            a.append_str(&out, ": ")
+            merge(a, target[tm[i].val..tm[i].val_end], patch[pm[p].val..pm[p].val_end], &out)
+        }
+        i = i + 1
+    }
+    i = 0
+    while (i < @len(pm)) {
+        const key = patch[pm[i].key..pm[i].key_end]
+        if (member_of(a, target, tm, patch, pm[i].key) < 0 and !json.word(patch, pm[i].val, "null")) {
+            sep(a, &out, &first)
+            a.append_str(&out, key)
+            a.append_str(&out, ": ")
+            merge(a, t, patch[pm[i].val..pm[i].val_end], &out)
+        }
+        i = i + 1
+    }
+    a.push(&out, '}')
+}
+
+fn sep(a: Allocator, inout out: Buf(u8), inout first: bool) void {
+    if (!first) {
+        a.append_str(&out, ", ")
+    }
+    first = false
+}
+
+// The member of s (among ms) whose key, decoded, is that of key (a JSON
+// string, quotes and all, from where its key is in t); -1 for none. Keys
+// are compared decoded, so "a" and "\u0061" are one.
+fn member_of(a: Allocator, s: []u8, ms: Buf(json.Member), t: []u8, key: i64) i64 {
+    const want = json.decode_at(a, t, key) catch Buf(u8).empty
+    defer a.free(want)
+    var i = 0
+    while (i < @len(ms)) {
+        const k = json.decode_at(a, s, ms[i].key) catch Buf(u8).empty
+        const same = k == want
+        a.free(k)
+        if (same) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Where the value of the member of the object s named name (decoded)
+// starts; -1 for none.
+fn named_member(a: Allocator, s: []u8, name: []u8) i64 {
+    const ms = json.members(a, s)
+    defer a.free(ms)
+    var i = 0
+    while (i < @len(ms)) {
+        const k = json.decode_at(a, s, ms[i].key) catch Buf(u8).empty
+        const same = k == name
+        a.free(k)
+        if (same) {
+            return ms[i].val
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Where the first whole request in b ends (its headers, and a body of its
+// Content-Length); -1 when it has not all come.
+fn request_end(b: []u8) i64 {
+    const h = index_of(b, "\r\n\r\n", 0)
+    if (h < 0) {
+        return -1
+    }
+    var n = header_int(b[0..h + 2], "content-length")
+    if (n < 0) {
+        n = 0
+    }
+    if (h + 4 + n > @len(b)) {
+        return -1
+    }
+    return h + 4 + n
+}
+
+// Where the value of header name (lower case) starts in req's headers; -1
+// for none.
+fn header(req: []u8, name: str) i64 {
+    var i = index_of(req, "\r\n", 0)
+    while (i >= 0 and i + 2 < @len(req)) {
+        const start = i + 2
+        const end = line_end(req, start)
+        if (end == start) {
+            return -1
+        }
+        if (end - start > @len(name) and req[start + @len(name)] == ':' and same_lower(req[start..start + @len(name)], name)) {
+            return start + @len(name) + 1
+        }
+        i = end
+    }
+    return -1
+}
+
+// A header's value as a whole number; -1 for none or another.
+fn header_int(req: []u8, name: str) i64 {
+    const at = header(req, name)
+    if (at < 0) {
+        return -1
+    }
+    const v = trim(req[at..line_end(req, at)])
+    if (@len(v) == 0 or @len(v) > 12) {
+        return -1
+    }
+    var n: i64 = 0
+    var i = 0
+    while (i < @len(v)) {
+        if (v[i] < '0' or v[i] > '9') {
+            return -1
+        }
+        n = n * 10 + @as(i64, v[i] - '0')
+        i = i + 1
+    }
+    return n
+}
+
+fn accepts_json(req: []u8) bool {
+    const at = header(req, "accept")
+    if (at < 0) {
+        return false
+    }
+    return index_of(req[at..line_end(req, at)], "application/json", 0) >= 0
+}
+
+// "HTTP/1.1 status", its type and length, and the body.
+fn respond(a: Allocator, inout out: Buf(u8), status: i64, kind: str, body: []u8) void {
+    a.append_str(&out, "HTTP/1.1 ")
+    a.append_int(&out, status)
+    if (status == 200) {
+        a.append_str(&out, " OK")
+    } else if (status == 400) {
+        a.append_str(&out, " Bad Request")
+    } else if (status == 401) {
+        a.append_str(&out, " Unauthorized")
+    } else if (status == 404) {
+        a.append_str(&out, " Not Found")
+    } else if (status == 500) {
+        a.append_str(&out, " Internal Server Error")
+    } else {
+        a.append_str(&out, " Method Not Allowed")
+    }
+    a.append_str(&out, "\r\nServer: Firecracker API\r\nConnection: keep-alive\r\nContent-Type: ")
+    a.append_str(&out, kind)
+    a.append_str(&out, "\r\nContent-Length: ")
+    a.append_int(&out, @len(body))
+    a.append_str(&out, "\r\n\r\n")
+    a.append_str(&out, body)
+}
+
+// An Ethernet header to dst from the MMDS, after a virtio-net header of
+// zeros: no offloads, the checksums whole.
+fn frame_head(a: Allocator, inout r: Buf(u8), dst: []u8, kind: u64) void {
+    var i = 0
+    while (i < HDR_LEN) {
+        a.push(&r, 0)
+        i = i + 1
+    }
+    a.append_str(&r, dst)
+    a.append_str(&r, MAC)
+    put_be(a, &r, kind, 2)
+}
+
+// An IPv4 packet with a TCP segment in it, at the end of r, both
+// checksums made.
+fn ip_tcp(a: Allocator, inout r: Buf(u8), src: u64, dst: u64, sport: u64, dport: u64, seq: u64, ack: u64, flags: u64, data: []u8) void {
+    const ip_at = @len(r)
+    const tcp_len = 20 + @len(data)
+    a.push(&r, 0x45)
+    a.push(&r, 0)
+    put_be(a, &r, @as(u64, 20 + tcp_len), 2)
+    put_be(a, &r, 0, 2)
+    put_be(a, &r, 0x4000, 2)     // don't fragment
+    a.push(&r, 64)
+    a.push(&r, 6)
+    put_be(a, &r, 0, 2)
+    put_be(a, &r, src, 4)
+    put_be(a, &r, dst, 4)
+    const ipsum = fold(sum(r[ip_at..ip_at + 20], 0))
+    r[ip_at + 10] = @as(u8, ipsum >> 8)
+    r[ip_at + 11] = @as(u8, ipsum & 0xff)
+    const t = @len(r)
+    put_be(a, &r, sport, 2)
+    put_be(a, &r, dport, 2)
+    put_be(a, &r, seq, 4)
+    put_be(a, &r, ack, 4)
+    a.push(&r, 0x50)
+    a.push(&r, @as(u8, flags))
+    put_be(a, &r, WINDOW, 2)
+    put_be(a, &r, 0, 2)
+    put_be(a, &r, 0, 2)
+    a.append_str(&r, data)
+    // The pseudo-header: both addresses, the protocol, the length.
+    const pseudo = (src >> 16) + (src & 0xffff) + (dst >> 16) + (dst & 0xffff) + 6 + @as(u64, tcp_len)
+    const tsum = fold(sum(r[t..@len(r)], pseudo))
+    r[t + 16] = @as(u8, tsum >> 8)
+    r[t + 17] = @as(u8, tsum & 0xff)
+}
+
+// The ones' complement sum of b's 16-bit words (a last byte padded), with
+// start.
+fn sum(b: []u8, start: u64) u64 {
+    var s = start
+    var i = 0
+    while (i + 1 < @len(b)) {
+        s = s + (@as(u64, b[i]) << 8) + @as(u64, b[i + 1])
+        i = i + 2
+    }
+    if (i < @len(b)) {
+        s = s + (@as(u64, b[i]) << 8)
+    }
+    return s
+}
+
+// The checksum of a sum: folded to 16 bits and inverted.
+fn fold(s: u64) u64 {
+    var x = s
+    while (x > 0xffff) {
+        x = (x & 0xffff) + (x >> 16)
+    }
+    return ~x & 0xffff
+}
+
+fn be(b: []u8, at: i64, n: i64) u64 {
+    var v: u64 = 0
+    var i = 0
+    while (i < n) {
+        v = (v << 8) | @as(u64, b[at + i])
+        i = i + 1
+    }
+    return v
+}
+
+fn put_be(a: Allocator, inout b: Buf(u8), v: u64, n: i64) void {
+    var i = n - 1
+    while (i >= 0) {
+        a.push(&b, @as(u8, (v >> @as(u64, i * 8)) & 0xff))
+        i = i - 1
+    }
+}
+
+fn hex(a: Allocator, inout out: Buf(u8), v: u64) void {
+    const digits = "0123456789abcdef"
+    var i = 15
+    while (i >= 0) {
+        a.push(&out, digits[@as(i64, (v >> @as(u64, i * 4)) & 0xf)])
+        i = i - 1
+    }
+}
+
+fn same_token(t: []u8, tok: Token) bool {
+    if (@len(t) != 32) {
+        return false
+    }
+    return parse_hex(t[0..16]) == tok.hi and parse_hex(t[16..32]) == tok.lo and valid_hex(t)
+}
+
+fn parse_hex(t: []u8) u64 {
+    var v: u64 = 0
+    var i = 0
+    while (i < @len(t)) {
+        var d: u64 = 0
+        const c = t[i]
+        if (c >= '0' and c <= '9') {
+            d = @as(u64, c - '0')
+        } else if (c >= 'a' and c <= 'f') {
+            d = @as(u64, c - 'a') + 10
+        }
+        v = (v << 4) | d
+        i = i + 1
+    }
+    return v
+}
+
+fn valid_hex(t: []u8) bool {
+    var i = 0
+    while (i < @len(t)) {
+        const c = t[i]
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn index_of(b: []u8, w: str, from: i64) i64 {
+    var i = from
+    while (i >= 0 and i + @len(w) <= @len(b)) {
+        if (b[i..i + @len(w)] == w) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Where the line at from ends: its "\r\n", or the end of b.
+fn line_end(b: []u8, from: i64) i64 {
+    const e = index_of(b, "\r\n", from)
+    if (e < 0) {
+        return @len(b)
+    }
+    return e
+}
+
+fn trim(b: []u8) []u8 {
+    var i = 0
+    var j = @len(b)
+    while (i < j and (b[i] == ' ' or b[i] == '\t')) {
+        i = i + 1
+    }
+    while (j > i and (b[j - 1] == ' ' or b[j - 1] == '\t')) {
+        j = j - 1
+    }
+    return b[i..j]
+}
+
+fn same_lower(t: []u8, low: str) bool {
+    var i = 0
+    while (i < @len(t)) {
+        var c = t[i]
+        if (c >= 'A' and c <= 'Z') {
+            c = c + 32
+        }
+        if (c != low[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}

@@ -32,6 +32,11 @@ fn string(a: Allocator, s: []u8, key: str) !?Buf(u8) {
     if (s[at] != '"') {
         return error.NotAString
     }
+    return try decode_at(a, s, at)
+}
+
+// The string whose quote is at at, its escapes decoded.
+fn decode_at(a: Allocator, s: []u8, at: i64) !Buf(u8) {
     var out = Buf(u8).empty
     errdefer a.free(out)
     var i = at + 1
@@ -220,6 +225,84 @@ fn named(names: str, s: []u8, from: i64, to: i64) bool {
         i = i + 1
     }
     return false
+}
+
+// The member key, an array of strings, each decoded; error.NotAList for
+// anything else in it.
+fn string_list(a: Allocator, s: []u8, key: str) !?Buf(Buf(u8)) {
+    const at = find(s, key)
+    if (at == -1) {
+        return null
+    }
+    if (at < 0) {
+        return error.BadJson
+    }
+    if (s[at] != '[') {
+        return error.NotAList
+    }
+    var out = Buf(Buf(u8)).empty
+    errdefer a.free(out)
+    var i = skip_blank(s, at + 1)
+    if (s[i] == ']') {
+        return out
+    }
+    while (true) {
+        if (s[i] != '"') {
+            return error.NotAList
+        }
+        a.push(&out, try decode_at(a, s, i))
+        i = skip_blank(s, skip_string(s, i))
+        if (s[i] == ']') {
+            return out
+        }
+        i = skip_blank(s, i + 1)
+    }
+    return out
+}
+
+// One member of an object: its key's quotes at key and key_end - 1, its
+// value from val to val_end.
+const Member = struct {
+    key: i64
+    key_end: i64
+    val: i64
+    val_end: i64
+}
+
+// The members of the object s, in order; none for no well-formed object.
+fn members(a: Allocator, s: []u8) Buf(Member) {
+    var out = Buf(Member).empty
+    if (!check(s)) {
+        return out
+    }
+    var i = skip_blank(s, 0) + 1
+    i = skip_blank(s, i)
+    if (s[i] == '}') {
+        return out
+    }
+    while (true) {
+        const k_end = skip_string(s, i)
+        var v = skip_blank(s, k_end)
+        v = skip_blank(s, v + 1)
+        const v_end = skip_value(s, v, 0)
+        a.push(&out, Member{ .key = i, .key_end = k_end, .val = v, .val_end = v_end })
+        i = skip_blank(s, v_end)
+        if (s[i] == '}') {
+            return out
+        }
+        i = skip_blank(s, i + 1)
+    }
+    return out
+}
+
+// Whether s is one JSON value of any kind, blanks around it allowed.
+fn check_value(s: []u8) bool {
+    const i = skip_blank(s, 0)
+    if (i >= @len(s)) {
+        return false
+    }
+    const end = skip_value(s, i, 0)
+    return end >= 0 and skip_blank(s, end) == @len(s)
 }
 
 fn same_bytes(s: []u8, at: i64, key: []u8) bool {

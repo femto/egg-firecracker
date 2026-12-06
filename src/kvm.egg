@@ -671,6 +671,24 @@ fn write_line(a: Allocator, fd: i32, b: []u8) bool {
     return write_text(fd, b)
 }
 
+// b filled with random bytes from /dev/urandom; whether it was.
+fn random_bytes(a: Allocator, inout b: Buf(u8)) bool {
+    const fd = open(a.cstr("/dev/urandom"), O_RDONLY | O_CLOEXEC, 0)
+    if (fd < 0) {
+        return false
+    }
+    defer close_fd(fd)
+    var done = 0
+    while (done < @len(b)) {
+        const n = read(fd, @ptrAdd(@bufPtr(b), done), @as(usize, @len(b) - done))
+        if (n <= 0) {
+            return false
+        }
+        done = done + n
+    }
+    return true
+}
+
 // Text to fd, all of it or as much as it takes; whether all went.
 fn write_text(fd: i32, b: []u8) bool {
     var done = 0

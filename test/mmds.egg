@@ -1,0 +1,314 @@
+// The MMDS without a VMM: the data store looked up by path, shown in the
+// IMDS format and as JSON, and merged with a JSON merge patch; then the
+// guest's side played with real frames: ARP for the address, a TCP
+// handshake, GETs (a string, an object, a value as JSON, a path that is
+// not there), several on one connection, the close; V2's token, refused
+// without it, taken with PUT, and accepted; a segment to another port
+// reset. Each frame back has its IP and TCP checksums checked. Needs no
+// KVM.
+uses io, alloc, fs
+const mmds = @import("firecracker/mmds")
+
+const GUEST_IP: u64 = 0xac100002       // 172.16.0.2
+const GUEST_MAC = "\x06\x00\xac\x10\x00\x02"
+const STORE = "{\"latest\": {\"meta-data\": {\"ami-id\": \"ami-12345678\", \"reservation-id\": \"r-fea54097\", \"local-hostname\": \"ip-10-251-50-12.ec2.internal\", \"network\": {\"interfaces\": {\"macs\": {}}}}}, \"count\": 7}"
+
+fn main(io: Io, a: Allocator) void {
+    store(io, a)
+    var s = mmds.Stack.init(mmds.DEFAULT_IP, false, STORE, a)
+    defer s.deinit(a)
+
+    io.print("ARP for 169.254.169.254:")
+    var arp = Buf(u8).empty
+    defer a.free(arp)
+    eth(a, &arp, 0x0806)
+    mmds.put_be(a, &arp, 1, 2)
+    mmds.put_be(a, &arp, 0x0800, 2)
+    a.push(&arp, 6)
+    a.push(&arp, 4)
+    mmds.put_be(a, &arp, 1, 2)
+    a.append_str(&arp, GUEST_MAC)
+    mmds.put_be(a, &arp, GUEST_IP, 4)
+    a.append_str(&arp, "\x00\x00\x00\x00\x00\x00")
+    mmds.put_be(a, &arp, mmds.DEFAULT_IP, 4)
+    io.print("  taken: ", s.intercept(a, arp[0..], 0))
+    var none = Client{ .sport = 0, .seq = 0, .ack = 0 }
+    replies(io, a, &s, &none)
+    const other = other_arp(a)
+    defer a.free(other)
+    io.print("ARP for another address: taken ", s.intercept(a, other[0..], 0))
+
+    var c = Client{ .sport = 40000, .seq = 5000, .ack = 0 }
+    io.print("SYN from port 40000:")
+    syn(io, a, &s, &c)
+    io.print("the handshake's ACK, then GET /latest/meta-data/ami-id:")
+    send(io, a, &s, &c, mmds.ACK, "")
+    send(io, a, &s, &c, mmds.ACK | mmds.PSH, "GET /latest/meta-data/ami-id HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n")
+    io.print("GET /latest/meta-data/ (an object) on the same connection:")
+    send(io, a, &s, &c, mmds.ACK | mmds.PSH, "GET /latest/meta-data/ HTTP/1.1\r\n\r\n")
+    io.print("GET /count with Accept: application/json, and without:")
+    send(io, a, &s, &c, mmds.ACK | mmds.PSH, "GET /count HTTP/1.1\r\nAccept: application/json\r\n\r\n")
+    send(io, a, &s, &c, mmds.ACK | mmds.PSH, "GET /count HTTP/1.1\r\n\r\n")
+    io.print("GET /latest/user-data, not there; then POST:")
+    send(io, a, &s, &c, mmds.ACK | mmds.PSH, "GET /latest/user-data HTTP/1.1\r\n\r\n")
+    send(io, a, &s, &c, mmds.ACK | mmds.PSH, "POST /latest HTTP/1.1\r\nContent-Length: 2\r\n\r\nhi")
+    io.print("a segment out of order: only an ACK of what came")
+    const at = c.seq
+    c.seq = c.seq + 10
+    send(io, a, &s, &c, mmds.ACK | mmds.PSH, "GET / HTTP/1.1\r\n\r\n")
+    c.seq = at
+    io.print("a request in two segments:")
+    send(io, a, &s, &c, mmds.ACK | mmds.PSH, "GET /latest/meta-data/reser")
+    send(io, a, &s, &c, mmds.ACK | mmds.PSH, "vation-id HTTP/1.1\r\n\r\n")
+    io.print("the guest's FIN, then its last ACK:")
+    send(io, a, &s, &c, mmds.FIN | mmds.ACK, "")
+    send(io, a, &s, &c, mmds.ACK, "")
+    io.print("  connections left ", @len(s.conns))
+    io.print("a request past 8 KiB: reset, the connection let go")
+    var big = Client{ .sport = 40003, .seq = 7000, .ack = 0 }
+    syn(io, a, &s, &big)
+    var long = a.concat("GET /", "")
+    defer a.free(long)
+    var k = 0
+    while (k < 8200) {
+        a.push(&long, 'x')
+        k = k + 1
+    }
+    send(io, a, &s, &big, mmds.ACK, long[0..])
+    io.print("  connections left ", @len(s.conns))
+    io.print("a SYN to port 81, and an ACK of no connection:")
+    var c81 = Client{ .sport = 40001, .seq = 9000, .ack = 0 }
+    segment_to(io, a, &s, &c81, 81, mmds.SYN, "", 0)
+    send(io, a, &s, &c81, mmds.ACK, "")
+
+    // V2: tokens.
+    var v2 = mmds.Stack.init(mmds.DEFAULT_IP, true, STORE, a)
+    defer v2.deinit(a)
+    var c2 = Client{ .sport = 40002, .seq = 100, .ack = 0 }
+    syn(io, a, &v2, &c2)
+    io.print("V2, GET without a token:")
+    send(io, a, &v2, &c2, mmds.ACK | mmds.PSH, "GET /count HTTP/1.1\r\n\r\n")
+    io.print("V2, PUT for a token, without a ttl, and with X-Forwarded-For:")
+    send(io, a, &v2, &c2, mmds.ACK | mmds.PSH, "PUT /latest/api/token HTTP/1.1\r\n\r\n")
+    send(io, a, &v2, &c2, mmds.ACK | mmds.PSH, "PUT /latest/api/token HTTP/1.1\r\nX-metadata-token-ttl-seconds: 60\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n")
+    io.print("V2, PUT for a token of 60 s:")
+    var tok = Buf(u8).empty
+    defer a.free(tok)
+    get_token(a, &v2, &c2, &tok)
+    io.print("  a token of ", @len(tok), " hex digits, kept ", @len(v2.tokens))
+    io.print("V2, GET with it, at 59 s and at 61 s; with another:")
+    var get = a.concat("GET /latest/meta-data/ami-id HTTP/1.1\r\nX-metadata-token: ", "")
+    defer a.free(get)
+    a.append_str(&get, tok)
+    a.append_str(&get, "\r\n\r\n")
+    segment_to(io, a, &v2, &c2, 80, mmds.ACK | mmds.PSH, get[0..], 59000000000)
+    segment_to(io, a, &v2, &c2, 80, mmds.ACK | mmds.PSH, get[0..], 61000000000)
+    send(io, a, &v2, &c2, mmds.ACK | mmds.PSH, "GET /latest/meta-data/ami-id HTTP/1.1\r\nX-metadata-token: 0123456789abcdef0123456789abcdef\r\n\r\n")
+    io.print("V2, 70 tokens more:")
+    var t = 0
+    while (t < 70) {
+        var more = Buf(u8).empty
+        get_token(a, &v2, &c2, &more)
+        a.free(more)
+        t = t + 1
+    }
+    io.print("  70 more: kept ", @len(v2.tokens), " (at most 64)")
+}
+
+// The guest's side of a connection: its port, its next sequence number,
+// and the MMDS's (the guest's ACK).
+const Client = struct {
+    sport: u64
+    seq: u64
+    ack: u64
+}
+
+// The store: lookups, the IMDS format, JSON, merge patches.
+fn store(io: Io, a: Allocator) void {
+    show(io, a, "/latest/meta-data/ami-id")
+    show(io, a, "/latest/meta-data/")
+    show(io, a, "/")
+    show(io, a, "/latest//meta-data/network")
+    show(io, a, "/count")
+    show(io, a, "/latest/nothing")
+    show(io, a, "/count/more")
+    var m = Buf(u8).empty
+    defer a.free(m)
+    mmds.merge(a, STORE, "{\"count\": null, \"latest\": {\"meta-data\": {\"ami-id\": \"ami-87654321\", \"network\": null}, \"user-data\": \"#!/bin/sh\"}, \"new\": {\"a\": 1, \"b\": null}}", &m)
+    io.print("merged: ", m)
+    var n = Buf(u8).empty
+    defer a.free(n)
+    mmds.merge(a, STORE, "[1, 2]", &n)
+    io.print("merged with an array: ", n)
+    // Keys compared decoded: "\u0063ount" is "count".
+    const esc = "{\"\\u0061\": \"by an escape\"}"
+    const e = mmds.lookup(a, esc, "/a")
+    io.print("an escaped key at /a: ", esc[e.at..e.end])
+    var p = Buf(u8).empty
+    defer a.free(p)
+    mmds.merge(a, "{\"count\": 7, \"x\": 1}", "{\"\\u0063ount\": 8}", &p)
+    io.print("merged with an escaped key: ", p)
+}
+
+fn show(io: Io, a: Allocator, path: str) void {
+    const v = mmds.lookup(a, STORE, path)
+    if (v.at < 0) {
+        io.print("store ", path, ": not there")
+        return
+    }
+    var out = Buf(u8).empty
+    defer a.free(out)
+    const ok = mmds.imds(a, STORE[v.at..v.end], &out)
+    io.print("store ", path, ": json ", STORE[v.at..v.end], " | imds ", ok, " [", out, "]")
+}
+
+fn eth(a: Allocator, inout f: Buf(u8), kind: u64) void {
+    a.append_str(&f, "\xff\xff\xff\xff\xff\xff")
+    a.append_str(&f, GUEST_MAC)
+    mmds.put_be(a, &f, kind, 2)
+}
+
+fn other_arp(a: Allocator) Buf(u8) {
+    var f = Buf(u8).empty
+    eth(a, &f, 0x0806)
+    a.append_str(&f, "\x00\x01\x08\x00\x06\x04\x00\x01")
+    a.append_str(&f, GUEST_MAC)
+    mmds.put_be(a, &f, GUEST_IP, 4)
+    a.append_str(&f, "\x00\x00\x00\x00\x00\x00")
+    mmds.put_be(a, &f, 0xac100001, 4)
+    return f
+}
+
+fn syn(io: Io, a: Allocator, inout s: mmds.Stack, inout c: Client) void {
+    segment_to(io, a, &s, &c, 80, mmds.SYN, "", 0)
+}
+
+// A TCP segment from the guest to port 80, intercepted, what comes back
+// shown, and the client's numbers moved on.
+fn send(io: Io, a: Allocator, inout s: mmds.Stack, inout c: Client, flags: u64, data: []u8) void {
+    segment_to(io, a, &s, &c, 80, flags, data, 0)
+}
+
+fn segment_to(io: Io, a: Allocator, inout s: mmds.Stack, inout c: Client, dport: u64, flags: u64, data: []u8, now: i64) void {
+    var f = Buf(u8).empty
+    defer a.free(f)
+    a.append_str(&f, "\x06\x01\x23\x45\x67\x01")
+    a.append_str(&f, GUEST_MAC)
+    mmds.put_be(a, &f, 0x0800, 2)
+    mmds.ip_tcp(a, &f, GUEST_IP, mmds.DEFAULT_IP, c.sport, dport, c.seq, c.ack, flags, data)
+    _ = s.intercept(a, f[0..], now)
+    c.seq = c.seq + @as(u64, @len(data))
+    if (flags & (mmds.SYN | mmds.FIN) != 0) {
+        c.seq = c.seq + 1
+    }
+    replies(io, a, &s, &c)
+}
+
+// The token PUT, quietly, its token kept.
+fn get_token(a: Allocator, inout s: mmds.Stack, inout c: Client, inout tok: Buf(u8)) void {
+    const put = "PUT /latest/api/token HTTP/1.1\r\nX-metadata-token-ttl-seconds: 60\r\n\r\n"
+    var f = Buf(u8).empty
+    defer a.free(f)
+    a.append_str(&f, "\x06\x01\x23\x45\x67\x01")
+    a.append_str(&f, GUEST_MAC)
+    mmds.put_be(a, &f, 0x0800, 2)
+    mmds.ip_tcp(a, &f, GUEST_IP, mmds.DEFAULT_IP, c.sport, 80, c.seq, c.ack, mmds.ACK | mmds.PSH, put)
+    _ = s.intercept(a, f[0..], 0)
+    c.seq = c.seq + @as(u64, @len(put))
+    while (s.has_out()) {
+        const r = s.take_out(a)
+        const t = r[12 + 34..@len(r)]
+        c.ack = mmds.be(t, 4, 4) + @as(u64, @len(t) - 20)
+        const body = mmds.index_of(r[0..], "\r\n\r\n", 0)
+        if (body >= 0) {
+            a.append_str(&tok, r[body + 4..@len(r)])
+        }
+        a.free(r)
+    }
+}
+
+// Every frame the MMDS has for the guest, shown: ARP replies' addresses;
+// TCP segments' flags, numbers and data (an HTTP reply's status line and
+// body); each checksum checked. The client's ACK moved past them.
+fn replies(io: Io, a: Allocator, inout s: mmds.Stack, inout c: Client) void {
+    while (s.has_out()) {
+        const r = s.take_out(a)
+        const f = r[12..@len(r)]
+        if (mmds.be(f, 12, 2) == 0x0806) {
+            io.print("  ARP op ", mmds.be(f, 20, 2), ": ", ip4(a, mmds.be(f, 28, 4)), " is at ", mmds.be(f, 22, 6), ", to ", ip4(a, mmds.be(f, 38, 4)))
+        } else {
+            const t = f[34..@len(f)]
+            const ipok = mmds.fold(mmds.sum(f[14..34], 0)) == 0
+            const pseudo = (mmds.be(f, 26, 2) + mmds.be(f, 28, 2) + mmds.be(f, 30, 2) + mmds.be(f, 32, 2) + 6 + @as(u64, @len(t)))
+            const tcpok = mmds.fold(mmds.sum(t, pseudo)) == 0
+            const data = t[20..@len(t)]
+            var shown = Buf(u8).empty
+            defer a.free(shown)
+            describe(a, data, &shown)
+            var next = mmds.be(t, 4, 4) + @as(u64, @len(data))
+            if (mmds.be(t, 13, 1) & (mmds.SYN | mmds.FIN) != 0) {
+                next = next + 1
+            }
+            if (mmds.be(t, 13, 1) & mmds.RST == 0) {
+                c.ack = next & 0xffffffff
+            }
+            io.print("  TCP ", flag_names(mmds.be(t, 13, 1)), " ", mmds.be(t, 0, 2), " -> ", mmds.be(t, 2, 2), " seq ", mmds.be(t, 4, 4), " ack ", mmds.be(t, 8, 4), ", ", @len(data), " bytes", shown, "; checksums ", ipok and tcpok)
+        }
+        a.free(r)
+    }
+}
+
+// An HTTP reply's status line and body, or nothing for no data.
+fn describe(a: Allocator, d: []u8, inout out: Buf(u8)) void {
+    if (@len(d) == 0) {
+        return
+    }
+    const nl = mmds.index_of(d, "\r\n", 0)
+    const body = mmds.index_of(d, "\r\n\r\n", 0)
+    a.append_str(&out, " [")
+    a.append_str(&out, d[0..nl])
+    const ct = mmds.index_of(d, "Content-Type: ", 0)
+    if (ct >= 0) {
+        a.append_str(&out, ", ")
+        a.append_str(&out, d[ct + 14..mmds.line_end(d, ct)])
+    }
+    a.append_str(&out, "] ")
+    var i = body + 4
+    while (i < @len(d)) {
+        if (d[i] == '\n') {
+            a.append_str(&out, "\\n")
+        } else {
+            a.push(&out, d[i])
+        }
+        i = i + 1
+    }
+}
+
+fn flag_names(f: u64) str {
+    if (f == mmds.SYN | mmds.ACK) {
+        return "SYN|ACK"
+    } else if (f == mmds.ACK | mmds.PSH) {
+        return "ACK|PSH"
+    } else if (f == mmds.FIN | mmds.ACK) {
+        return "FIN|ACK"
+    } else if (f == mmds.RST | mmds.ACK) {
+        return "RST|ACK"
+    } else if (f == mmds.RST) {
+        return "RST"
+    }
+    return "ACK"
+}
+
+fn ip4(a: Allocator, v: u64) str {
+    var b = Buf(u8).empty
+    a.append_int(&b, @as(i64, v >> 24))
+    a.push(&b, '.')
+    a.append_int(&b, @as(i64, (v >> 16) & 0xff))
+    a.push(&b, '.')
+    a.append_int(&b, @as(i64, (v >> 8) & 0xff))
+    a.push(&b, '.')
+    a.append_int(&b, @as(i64, v & 0xff))
+    const s = a.leak(b)
+    a.free(b)
+    return s
+}

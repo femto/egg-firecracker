@@ -1,0 +1,60 @@
+store /latest/meta-data/ami-id: json "ami-12345678" | imds true [ami-12345678]
+store /latest/meta-data/: json {"ami-id": "ami-12345678", "reservation-id": "r-fea54097", "local-hostname": "ip-10-251-50-12.ec2.internal", "network": {"interfaces": {"macs": {}}}} | imds true [ami-id
+reservation-id
+local-hostname
+network/]
+store /: json {"latest": {"meta-data": {"ami-id": "ami-12345678", "reservation-id": "r-fea54097", "local-hostname": "ip-10-251-50-12.ec2.internal", "network": {"interfaces": {"macs": {}}}}}, "count": 7} | imds true [latest/
+count]
+store /latest//meta-data/network: json {"interfaces": {"macs": {}}} | imds true [interfaces/]
+store /count: json 7 | imds false []
+store /latest/nothing: not there
+store /count/more: not there
+merged: {"latest": {"meta-data": {"ami-id": "ami-87654321", "reservation-id": "r-fea54097", "local-hostname": "ip-10-251-50-12.ec2.internal"}, "user-data": "#!/bin/sh"}, "new": {"a": 1}}
+merged with an array: [1, 2]
+an escaped key at /a: "by an escape"
+merged with an escaped key: {"count": 8, "x": 1}
+ARP for 169.254.169.254:
+  taken: true
+  ARP op 2: 169.254.169.254 is at 6601956484865, to 172.16.0.2
+ARP for another address: taken false
+SYN from port 40000:
+  TCP SYN|ACK 80 -> 40000 seq 1000 ack 5001, 0 bytes; checksums true
+the handshake's ACK, then GET /latest/meta-data/ami-id:
+  TCP ACK|PSH 80 -> 40000 seq 1001 ack 5065, 126 bytes [HTTP/1.1 200 OK, text/plain] ami-12345678; checksums true
+GET /latest/meta-data/ (an object) on the same connection:
+  TCP ACK|PSH 80 -> 40000 seq 1127 ack 5100, 159 bytes [HTTP/1.1 200 OK, text/plain] ami-id\nreservation-id\nlocal-hostname\nnetwork/; checksums true
+GET /count with Accept: application/json, and without:
+  TCP ACK|PSH 80 -> 40000 seq 1286 ack 5149, 120 bytes [HTTP/1.1 200 OK, application/json] 7; checksums true
+  TCP ACK|PSH 80 -> 40000 seq 1406 ack 5172, 180 bytes [HTTP/1.1 400 Bad Request, text/plain] Cannot retrieve value. The value has an unsupported type.; checksums true
+GET /latest/user-data, not there; then POST:
+  TCP ACK|PSH 80 -> 40000 seq 1586 ack 5206, 159 bytes [HTTP/1.1 404 Not Found, text/plain] Resource not found: /latest/user-data.; checksums true
+  TCP ACK|PSH 80 -> 40000 seq 1745 ack 5252, 154 bytes [HTTP/1.1 405 Method Not Allowed, text/plain] Not allowed HTTP method.; checksums true
+a segment out of order: only an ACK of what came
+  TCP ACK 80 -> 40000 seq 1899 ack 5252, 0 bytes; checksums true
+a request in two segments:
+  TCP ACK 80 -> 40000 seq 1899 ack 5279, 0 bytes; checksums true
+  TCP ACK|PSH 80 -> 40000 seq 1899 ack 5301, 124 bytes [HTTP/1.1 200 OK, text/plain] r-fea54097; checksums true
+the guest's FIN, then its last ACK:
+  TCP FIN|ACK 80 -> 40000 seq 2023 ack 5302, 0 bytes; checksums true
+  connections left 0
+a request past 8 KiB: reset, the connection let go
+  TCP SYN|ACK 80 -> 40003 seq 65000 ack 7001, 0 bytes; checksums true
+  TCP RST 80 -> 40003 seq 65001 ack 0, 0 bytes; checksums true
+  connections left 0
+a SYN to port 81, and an ACK of no connection:
+  TCP RST|ACK 81 -> 40001 seq 0 ack 9001, 0 bytes; checksums true
+  TCP RST 80 -> 40001 seq 0 ack 0, 0 bytes; checksums true
+  TCP SYN|ACK 80 -> 40002 seq 1000 ack 101, 0 bytes; checksums true
+V2, GET without a token:
+  TCP ACK|PSH 80 -> 40002 seq 1001 ack 124, 237 bytes [HTTP/1.1 401 Unauthorized, text/plain] No MMDS token provided, or not a valid one: get one with PUT /latest/api/token, and give it as X-metadata-token.; checksums true
+V2, PUT for a token, without a ttl, and with X-Forwarded-For:
+  TCP ACK|PSH 80 -> 40002 seq 1238 ack 158, 205 bytes [HTTP/1.1 400 Bad Request, text/plain] Token time to live must be from 1 to 21600 seconds (X-metadata-token-ttl-seconds).; checksums true
+  TCP ACK|PSH 80 -> 40002 seq 1443 ack 252, 171 bytes [HTTP/1.1 400 Bad Request, text/plain] Invalid header: X-Forwarded-For is not accepted.; checksums true
+V2, PUT for a token of 60 s:
+  a token of 32 hex digits, kept 1
+V2, GET with it, at 59 s and at 61 s; with another:
+  TCP ACK|PSH 80 -> 40002 seq 1760 ack 413, 126 bytes [HTTP/1.1 200 OK, text/plain] ami-12345678; checksums true
+  TCP ACK|PSH 80 -> 40002 seq 1886 ack 506, 237 bytes [HTTP/1.1 401 Unauthorized, text/plain] No MMDS token provided, or not a valid one: get one with PUT /latest/api/token, and give it as X-metadata-token.; checksums true
+  TCP ACK|PSH 80 -> 40002 seq 2123 ack 599, 237 bytes [HTTP/1.1 401 Unauthorized, text/plain] No MMDS token provided, or not a valid one: get one with PUT /latest/api/token, and give it as X-metadata-token.; checksums true
+V2, 70 tokens more:
+  70 more: kept 64 (at most 64)

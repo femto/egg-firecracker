@@ -150,7 +150,7 @@ const Devices = owned struct {
             }
             // Frames its transmit limiter held on the ring, likewise.
             if (self.nets[i].t.driver_ok()) {
-                self.nets[i].transmit_at(self.mem, a, time.monotonic())
+                self.nets[i].transmit_at(self.mem, a, &self.ports[i], time.monotonic())
                 self.timers[@len(self.blks) + i].want(self.nets[i].wake_at(time.monotonic()))
                 if (self.nets[i].take_irq()) {
                     try self.vm.irq_pulse(a, self.nets[i].irq)
@@ -443,6 +443,16 @@ const Devices = owned struct {
             i = i + 1
         }
         a.append_str(&out, "}\n")
+    }
+
+    // A new metadata store (PUT, PATCH /mmds), from the main thread, for
+    // each interface's metadata service.
+    fn set_mmds(inout self: Devices, a: Allocator, store: []u8) void {
+        var i = 0
+        while (i < @len(self.ports)) {
+            self.ports[i].set_mmds(a, store)
+            i = i + 1
+        }
     }
 
     // New rate limiters (PATCH), from the main thread: drive index's
