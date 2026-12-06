@@ -95,7 +95,7 @@ fn dump(io: Io, a: Allocator, mem: kvm.GuestMemory, what: str, vcpus: i64, drive
 fn main(io: Io, a: Allocator) !void {
     const buf = a.alloc(MEM, @as(u8, 0))
     defer a.free(buf)
-    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
+    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM, .dirty = @bufPtr(buf), .track = false }
     try dump(io, a, mem, "no drive", 1, 0, 0)
     try dump(io, a, mem, "with a drive", 1, 1, 0)
     try dump(io, a, mem, "with a drive and a tap", 1, 1, 1)

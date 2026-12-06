@@ -35,7 +35,7 @@ fn zero_page_u32(mem: kvm.GuestMemory, off: u64) u64 {
 fn main(io: Io, a: Allocator) !void {
     const buf = a.alloc(MEM, @as(u8, 0))
     defer a.free(buf)
-    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
+    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM, .dirty = @bufPtr(buf), .track = false }
 
     // Rounded down to a page from the top of memory.
     place(io, a, mem, KERNEL_END, 5000)

@@ -417,6 +417,18 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"ops\": {\"size\": 1, \"refill_time\": 1}, \"ops\": {\"size\": 2, \"refill_time\": 1}}}")
     one(io, a, &rl, "PATCH", "/drives/a", "{\"drive_id\": \"a\", \"rate_limiter\": {\"ops\": {\"size\": 1, \"size\": 2, \"refill_time\": 1}}}")
 
+    // Diff snapshots: only with track_dirty_pages (machine-config, or at
+    // a load), which GET /machine-config shows.
+    var df = api.Config.init()
+    defer df.deinit(a)
+    one(io, a, &df, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 256, \"track_dirty_pages\": 1}")
+    one(io, a, &df, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\", \"snapshot_type\": \"Diff\"}")
+    one(io, a, &df, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\", \"snapshot_type\": \"Partial\"}")
+    one(io, a, &df, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 256, \"track_dirty_pages\": true}")
+    one(io, a, &df, "GET", "/machine-config", "")
+    one(io, a, &df, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\", \"snapshot_type\": \"Diff\"}")
+    one(io, a, &df, "PUT", "/snapshot/load", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\", \"track_dirty_pages\": \"yes\"}")
+
     // The log and metrics files: there already, opened to check; the
     // logger's level and fields checked; FlushMetrics only with a metrics
     // file and a running microVM.

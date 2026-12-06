@@ -10,7 +10,8 @@
 //     PATCH /drives/{drive_id}         drive_id, rate_limiter (running)
 //     PATCH /network-interfaces/{id}   iface_id, rx_rate_limiter,
 //                                      tx_rate_limiter (running)
-//     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib
+//     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib,
+//                                      track_dirty_pages
 //     PUT /actions                     action_type: InstanceStart,
 //                                      SendCtrlAltDel, FlushMetrics
 //     PUT /logger                      log_path, level, show_level
@@ -22,7 +23,8 @@
 //     PATCH /balloon/statistics        stats_polling_interval_s
 //     PATCH /vm                        state: Paused, Resumed
 //     PUT /snapshot/create             snapshot_path, mem_file_path,
-//                                      snapshot_type: Full (paused)
+//                                      snapshot_type: Full, or Diff with
+//                                      track_dirty_pages (paused)
 //     PUT /snapshot/load               snapshot_path, mem_file_path,
 //                                      resume_vm (before the start)
 //     GET /, GET /machine-config, GET /balloon,
@@ -118,6 +120,10 @@ const Config = owned struct {
     snap_mem: Buf(u8)
     // Started from a snapshot (PUT /snapshot/load): its files.
     restoring: bool
+    // Pages written tracked, for diff snapshots (PUT /machine-config, or
+    // /snapshot/load); the snapshot asked for a diff.
+    track_dirty: bool
+    snap_diff: bool
     // A vsock device (PUT /vsock): the guest's CID and the host's socket;
     // none while the path is empty.
     vsock_cid: u64
@@ -156,7 +162,7 @@ const Config = owned struct {
     metrics_path: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -378,9 +384,11 @@ const Command = owned struct {
     rx: limiter.Rates
     set_tx: bool
     tx: limiter.Rates
+    // SNAPSHOT: only the pages written since the last.
+    diff: bool
 
     fn init(a: Allocator, kind: i64, state_path: []u8, mem_path: []u8) Command {
-        return Command{ .kind = kind, .state_path = a.concat(state_path, ""), .mem_path = a.concat(mem_path, ""), .target = 0, .index = 0, .set_rx = false, .rx = limiter.no_rates(), .set_tx = false, .tx = limiter.no_rates() }
+        return Command{ .kind = kind, .state_path = a.concat(state_path, ""), .mem_path = a.concat(mem_path, ""), .diff = false, .target = 0, .index = 0, .set_rx = false, .rx = limiter.no_rates(), .set_tx = false, .tx = limiter.no_rates() }
     }
 
     // What cfg asks of the main thread.
@@ -392,6 +400,7 @@ const Command = owned struct {
         c.rx = cfg.rates_rx
         c.set_tx = cfg.rates_set_tx
         c.tx = cfg.rates_tx
+        c.diff = cfg.snap_diff
         return c
     }
 
@@ -591,7 +600,12 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
         a.append_int(&body, cfg.vcpus)
         a.append_str(&body, ", \"mem_size_mib\": ")
         a.append_int(&body, cfg.mem_mib)
-        a.append_str(&body, ", \"smt\": false}")
+        a.append_str(&body, ", \"smt\": false, \"track_dirty_pages\": ")
+        if (cfg.track_dirty) {
+            a.append_str(&body, "true}")
+        } else {
+            a.append_str(&body, "false}")
+        }
         return Reply{ .status = 200, .body = body }
     }
     if (m == "PATCH" and under(p, "/drives/")) {
@@ -718,8 +732,12 @@ fn machine_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (mem < MEM_MIB_MIN or mem > MEM_MIB_MAX) {
         return fault(a, "mem_size_mib must be from 128 to 3072.")
     }
+    const track = (json.boolean(body, "track_dirty_pages") catch {
+        return fault(a, "track_dirty_pages must be a boolean.")
+    }) orelse false
     cfg.vcpus = vcpus
     cfg.mem_mib = mem
+    cfg.track_dirty = track
     return done()
 }
 
@@ -1155,8 +1173,11 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "snapshot_type must be a string.")
     }) orelse a.concat("Full", "")
     defer a.free(kind)
-    if (kind != "Full") {
-        return fault(a, "snapshot_type must be Full: diff snapshots are not supported.")
+    if (kind != "Full" and kind != "Diff") {
+        return fault(a, "snapshot_type must be Full or Diff.")
+    }
+    if (kind == "Diff" and !cfg.track_dirty) {
+        return fault(a, "A Diff snapshot needs track_dirty_pages: set it in PUT /machine-config, or at PUT /snapshot/load.")
     }
     if (@len(state_path) == 0 or @len(mem_path) == 0 or state_path == mem_path) {
         return fault(a, "snapshot_path and mem_file_path must be two files.")
@@ -1166,6 +1187,7 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
     }
     set(a, &cfg.snap_state, state_path)
     set(a, &cfg.snap_mem, mem_path)
+    cfg.snap_diff = kind == "Diff"
     cfg.want = SNAPSHOT
     return done()
 }
@@ -1194,6 +1216,11 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     defer a.free(mem_path)
     const resume = (json.boolean(body, "resume_vm") catch {
         return fault(a, "resume_vm must be a boolean.")
+    }) orelse false
+    // Tracked from the load on, for diffs against the memory file loaded
+    // (Firecracker's enable_diff_snapshots, by its newer name).
+    const track = (json.boolean(body, "track_dirty_pages") catch {
+        return fault(a, "track_dirty_pages must be a boolean.")
     }) orelse false
     const sp = a.leak(state_path)
     const bytes = kvm.read_file(a, sp) catch {
@@ -1253,6 +1280,7 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     cfg.vcpus = shape.vcpus
     cfg.mem_mib = shape.mem_size / MIB
     cfg.restoring = true
+    cfg.track_dirty = track
     cfg.paused = !resume
     cfg.started = true
     return done()

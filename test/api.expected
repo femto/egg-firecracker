@@ -49,7 +49,7 @@ PUT /machine-config -> 400 {"fault_message": "vcpu_count must be from 1 to 32."}
   (0 bytes wait for more)
 PUT /machine-config -> 204 
   (0 bytes wait for more)
-GET /machine-config -> 200 {"vcpu_count": 4, "mem_size_mib": 1024, "smt": false}
+GET /machine-config -> 200 {"vcpu_count": 4, "mem_size_mib": 1024, "smt": false, "track_dirty_pages": false}
   (0 bytes wait for more)
 DELETE /drives/rootfs -> 400 {"fault_message": "Invalid request method and/or path: DELETE /drives/rootfs"}
   (0 bytes wait for more)
@@ -94,7 +94,7 @@ PUT /snapshot/load -> 400 {"fault_message": "The microVM is already running."}
   (0 bytes wait for more)
 PUT /snapshot/create -> 400 {"fault_message": "The microVM must be paused for a snapshot: PATCH /vm first."}
   (0 bytes wait for more)
-PUT /snapshot/create -> 400 {"fault_message": "snapshot_type must be Full: diff snapshots are not supported."}
+PUT /snapshot/create -> 400 {"fault_message": "A Diff snapshot needs track_dirty_pages: set it in PUT /machine-config, or at PUT /snapshot/load."}
   (0 bytes wait for more)
 PUT /snapshot/create -> 400 {"fault_message": "snapshot_path and mem_file_path must be two files."}
   (0 bytes wait for more)
@@ -286,6 +286,20 @@ PATCH /drives/a -> 400 {"fault_message": "A token bucket's size must be from 0 t
 PATCH /drives/a -> 400 {"fault_message": "A rate limiter has bandwidth and ops, each at most once, and no other fields."}
   (0 bytes wait for more)
 PATCH /drives/a -> 400 {"fault_message": "A token bucket has size, refill_time and one_time_burst, each at most once, and no other fields."}
+  (0 bytes wait for more)
+PUT /machine-config -> 400 {"fault_message": "track_dirty_pages must be a boolean."}
+  (0 bytes wait for more)
+PUT /snapshot/create -> 400 {"fault_message": "A Diff snapshot needs track_dirty_pages: set it in PUT /machine-config, or at PUT /snapshot/load."}
+  (0 bytes wait for more)
+PUT /snapshot/create -> 400 {"fault_message": "snapshot_type must be Full or Diff."}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+GET /machine-config -> 200 {"vcpu_count": 1, "mem_size_mib": 256, "smt": false, "track_dirty_pages": true}
+  (0 bytes wait for more)
+PUT /snapshot/create -> 400 {"fault_message": "The microVM must be paused for a snapshot: PATCH /vm first."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "track_dirty_pages must be a boolean."}
   (0 bytes wait for more)
 PUT /actions -> 400 {"fault_message": "No metrics file is configured: PUT /metrics first."}
   (0 bytes wait for more)
