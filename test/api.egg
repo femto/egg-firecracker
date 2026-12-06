@@ -69,6 +69,8 @@ fn stand_in(sink cmds: Receiver(api.Command), sink replies: Sender(Buf(u8)), sin
         cmd = c.kind
         if (c.kind == api.SNAPSHOT) {
             io.print("  the main thread is asked for a snapshot to ", c.state_path, " and ", c.mem_path)
+        } else if (c.kind == api.MMDS) {
+            io.print("  the main thread is given the metadata store ", c.data)
         }
         c.deinit(a)
     }
@@ -444,6 +446,8 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &md, "PUT", "/mmds/config", "{\"network_interfaces\": [\"eth0\"], \"ipv4_address\": \"10.0.0.1\"}")
     one(io, a, &md, "PUT", "/mmds/config", "{\"network_interfaces\": [\"eth0\"], \"version\": \"V2\", \"ipv4_address\": \"169.254.170.2\"}")
     io.print("mmds config: V2 ", md.mmds_v2, ", address ", md.mmds_ip, " (169.254.170.2 is ", 0xa9feaa02, "), eth0 on ", md.ifaces[0].mmds)
+    one(io, a, &md, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\", \"guest_mac\": \"06:00:AC:10:00:09\"}")
+    io.print("  eth0 replaced: still the metadata service's ", md.ifaces[0].mmds)
     one(io, a, &md, "PUT", "/mmds", "[1]")
     one(io, a, &md, "PUT", "/mmds", "{\"latest\": {\"meta-data\": {\"ami-id\": \"ami-1\", \"hostname\": \"h\"}}}")
     one(io, a, &md, "PATCH", "/mmds", "{\"latest\": {\"meta-data\": {\"hostname\": null, \"zone\": \"z1\"}}}")
@@ -710,6 +714,23 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     kvm.close_file(c4)
     t2.join()
     io.print("snapshot: the main thread got ", early2.recv_timeout(0) orelse -1, " (SNAPSHOT ", api.SNAPSHOT, ") before the answer, still paused ", served.paused)
+
+    // Running, PATCH /mmds: the merged store to the main thread, for the
+    // devices, before the answer; GET /mmds then gives it.
+    const patcher = try kvm.connect_unix(a, path)
+    defer kvm.close_file(patcher)
+    var pm = Buf(u8).empty
+    defer a.free(pm)
+    request(a, &pm, "PATCH", "/mmds", "{\"latest\": {\"hostname\": \"h2\"}}")
+    _ = kvm.send_all(a, patcher, pm)
+    const early3 = threads.channel(i64, 1)
+    defer early3.close()
+    const t3 = threads.spawn(stand_in, cmds.clone(), replies.sender(), early3.sender(), io, a, patcher)
+    const c5 = kvm.accept_conn(sock)
+    _ = api.serve_conn(a, c5, &served, control)
+    kvm.close_file(c5)
+    t3.join()
+    io.print("PATCH /mmds: the main thread got ", early3.recv_timeout(0) orelse -1, " (MMDS ", api.MMDS, ") before the answer")
 
     // A client gone before its reply: the write fails (EPIPE), raising no
     // SIGPIPE, and this process goes on.

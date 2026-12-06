@@ -879,7 +879,12 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     if (at < 0 and cfg.full()) {
         return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
     }
-    const f = Iface{ .id = a.concat(iface_id, ""), .tap = a.concat(tap, ""), .mac = mac, .rx = rx, .tx = tx, .mmds = false }
+    var on = false
+    if (at >= 0) {
+        // Replaced, it stays the metadata service's if it was.
+        on = cfg.ifaces[at].mmds
+    }
+    const f = Iface{ .id = a.concat(iface_id, ""), .tap = a.concat(tap, ""), .mac = mac, .rx = rx, .tx = tx, .mmds = on }
     if (at >= 0) {
         a.free(@replace(&cfg.ifaces[at], f))
     } else {

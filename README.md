@@ -381,13 +381,16 @@ The microVM metadata service (MMDS) is Firecracker's too
 (`src/mmds.egg`): `PUT /mmds/config` names the network interfaces it
 answers on, its version (V1, or V2 with session tokens) and its
 link-local address (169.254.169.254 by default), and `PUT /mmds` and
-`PATCH /mmds` (a JSON merge patch) set its JSON store at any time, a
-running guest's through the main thread. On those interfaces, a frame
+`PATCH /mmds` (a JSON merge patch) set its JSON store at any time; while
+the guest runs, the main thread gives the devices the new store before
+the request is answered. On those interfaces, a frame
 the guest sends to that address never reaches the TAP device: the VMM
 answers ARP for it, and runs a small TCP stack and HTTP server of its
-own for port 80, its frames going into the guest's receive buffers ahead
-of the TAP's. `GET /a/b` walks the store: a string comes back as it
-is, an object as its keys one per line (`/` after an object's), and any
+own for port 80. Its frames go into the guest's receive buffers before
+new frames from the TAP device; a frame from the TAP already waiting for
+room goes first, as it only waits for that. `GET /a/b` walks the store: a string comes back as it
+is, an object as its keys one per line, with `/` after each key whose
+value is an object, and any
 value as JSON with `Accept: application/json`. V2 wants a token from
 `PUT /latest/api/token` (`X-metadata-token-ttl-seconds`, refused with
 `X-Forwarded-For`) in each GET's `X-metadata-token`. On Omarchy, Ubuntu's

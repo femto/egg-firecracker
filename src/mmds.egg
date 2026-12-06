@@ -206,15 +206,22 @@ const Stack = owned struct {
             return
         }
         var answered = false
+        if (@len(data) > 0 and seq == self.conns[i].rcv_nxt and @len(self.conns[i].req) + @len(data) > REQUEST_MAX) {
+            // A request past REQUEST_MAX: refused, the connection reset and
+            // let go, so that such ones cannot hold every slot.
+            self.reset(a, peer_ip, sport, dport, mac, seq, ack, flags, @len(data))
+            self.drop(a, i)
+            return
+        }
         if (@len(data) > 0) {
-            if (seq == self.conns[i].rcv_nxt and @len(self.conns[i].req) + @len(data) <= REQUEST_MAX) {
+            if (seq == self.conns[i].rcv_nxt) {
                 a.append_str(&self.conns[i].req, data)
                 self.conns[i].rcv_nxt = (seq + @as(u64, @len(data))) & 0xffffffff
                 answered = self.serve(a, i, now)
             }
             if (!answered) {
-                // A segment out of order, or the request too long so far:
-                // the guest told what is expected.
+                // A segment out of order, or a request not yet whole: the
+                // guest told what is expected.
                 self.segment(a, i, ACK, self.conns[i].snd_nxt, "")
             }
         }
@@ -292,7 +299,10 @@ const Stack = owned struct {
             }
             var tok = Buf(u8).empty
             defer a.free(tok)
-            self.new_token(a, now + ttl * 1000000000, &tok)
+            if (!self.new_token(a, now + ttl * 1000000000, &tok)) {
+                respond(a, &out, 500, "text/plain", "No token could be made: the random source failed.")
+                return
+            }
             respond(a, &out, 200, "text/plain", tok[0..])
             return
         }
@@ -304,7 +314,7 @@ const Stack = owned struct {
             respond(a, &out, 401, "text/plain", "No MMDS token provided, or not a valid one: get one with PUT /latest/api/token, and give it as X-metadata-token.")
             return
         }
-        const v = lookup(self.store[0..], path)
+        const v = lookup(a, self.store[0..], path)
         if (v.at < 0) {
             var msg = a.concat("Resource not found: ", "")
             defer a.free(msg)
@@ -327,10 +337,14 @@ const Stack = owned struct {
         respond(a, &out, 200, "text/plain", body[0..])
     }
 
-    fn new_token(inout self: Stack, a: Allocator, expires: i64, inout out: Buf(u8)) void {
+    // A new token into out, kept until expires; false, and none, when the
+    // random source fails, rather than one that could be guessed.
+    fn new_token(inout self: Stack, a: Allocator, expires: i64, inout out: Buf(u8)) bool {
         var r = a.alloc(16, @as(u8, 0))
         defer a.free(r)
-        _ = kvm.random_bytes(a, &r)
+        if (!kvm.random_bytes(a, &r)) {
+            return false
+        }
         var hi: u64 = 0
         var lo: u64 = 0
         var i = 0
@@ -339,11 +353,12 @@ const Stack = owned struct {
             lo = (lo << 8) | @as(u64, r[8 + i])
             i = i + 1
         }
-        // Expired ones go; the oldest, past TOKENS_MAX.
+        // Expired ones go; the oldest, so that with the new one there are
+        // at most TOKENS_MAX.
         var kept = Buf(Token).empty
         var k = 0
         while (k < @len(self.tokens)) {
-            if (self.tokens[k].expires > expires - TTL_MAX * 1000000000 and @len(self.tokens) - k <= TOKENS_MAX) {
+            if (self.tokens[k].expires > expires - TTL_MAX * 1000000000 and @len(self.tokens) - k < TOKENS_MAX) {
                 a.push(&kept, self.tokens[k])
             }
             k = k + 1
@@ -352,6 +367,7 @@ const Stack = owned struct {
         a.push(&self.tokens, Token{ .hi = hi, .lo = lo, .expires = expires })
         hex(a, &out, hi)
         hex(a, &out, lo)
+        return true
     }
 
     // Whether req has a token given here, not yet expired at now.
@@ -429,7 +445,7 @@ const Span = struct {
 
 // The value at path ("/a/b", empty parts skipped) in the store s, an
 // object: each part a member of the object before it.
-fn lookup(s: []u8, path: []u8) Span {
+fn lookup(a: Allocator, s: []u8, path: []u8) Span {
     const none = Span{ .at = -1, .end = -1 }
     var at = json.skip_blank(s, 0)
     var end = json.skip_value(s, at, 0)
@@ -451,7 +467,7 @@ fn lookup(s: []u8, path: []u8) Span {
         if (s[at] != '{') {
             return none
         }
-        const v = json.find(s[at..end], path[i..j])
+        const v = named_member(a, s[at..end], path[i..j])
         if (v < 0) {
             return none
         }
@@ -517,7 +533,7 @@ fn merge(a: Allocator, target: []u8, patch: []u8, inout out: Buf(u8)) void {
     var i = 0
     while (i < @len(tm)) {
         const key = target[tm[i].key..tm[i].key_end]
-        const p = member_of(patch, pm, key)
+        const p = member_of(a, patch, pm, target, tm[i].key)
         if (p < 0) {
             sep(a, &out, &first)
             a.append_str(&out, key)
@@ -534,7 +550,7 @@ fn merge(a: Allocator, target: []u8, patch: []u8, inout out: Buf(u8)) void {
     i = 0
     while (i < @len(pm)) {
         const key = patch[pm[i].key..pm[i].key_end]
-        if (member_of(target, tm, key) < 0 and !json.word(patch, pm[i].val, "null")) {
+        if (member_of(a, target, tm, patch, pm[i].key) < 0 and !json.word(patch, pm[i].val, "null")) {
             sep(a, &out, &first)
             a.append_str(&out, key)
             a.append_str(&out, ": ")
@@ -552,13 +568,37 @@ fn sep(a: Allocator, inout out: Buf(u8), inout first: bool) void {
     first = false
 }
 
-// The member of s (among ms) whose key, quotes and all, is key; -1 for
-// none.
-fn member_of(s: []u8, ms: Buf(json.Member), key: []u8) i64 {
+// The member of s (among ms) whose key, decoded, is that of key (a JSON
+// string, quotes and all, from where its key is in t); -1 for none. Keys
+// are compared decoded, so "a" and "\u0061" are one.
+fn member_of(a: Allocator, s: []u8, ms: Buf(json.Member), t: []u8, key: i64) i64 {
+    const want = json.decode_at(a, t, key) catch Buf(u8).empty
+    defer a.free(want)
     var i = 0
     while (i < @len(ms)) {
-        if (s[ms[i].key..ms[i].key_end] == key) {
+        const k = json.decode_at(a, s, ms[i].key) catch Buf(u8).empty
+        const same = k == want
+        a.free(k)
+        if (same) {
             return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Where the value of the member of the object s named name (decoded)
+// starts; -1 for none.
+fn named_member(a: Allocator, s: []u8, name: []u8) i64 {
+    const ms = json.members(a, s)
+    defer a.free(ms)
+    var i = 0
+    while (i < @len(ms)) {
+        const k = json.decode_at(a, s, ms[i].key) catch Buf(u8).empty
+        const same = k == name
+        a.free(k)
+        if (same) {
+            return ms[i].val
         }
         i = i + 1
     }
@@ -642,6 +682,8 @@ fn respond(a: Allocator, inout out: Buf(u8), status: i64, kind: str, body: []u8)
         a.append_str(&out, " Unauthorized")
     } else if (status == 404) {
         a.append_str(&out, " Not Found")
+    } else if (status == 500) {
+        a.append_str(&out, " Internal Server Error")
     } else {
         a.append_str(&out, " Method Not Allowed")
     }

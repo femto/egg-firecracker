@@ -369,22 +369,16 @@ const NetDevice = struct {
     // in the port, as one with no room does, until its wait has passed.
     fn receive_at(inout self: NetDevice, mem: kvm.GuestMemory, a: Allocator, inout port: RxPort, now: i64) void {
         var done = false
-        // The metadata service's answers first, outside the limiter; one
-        // with no room waits in the port, as admitted already.
-        while (@len(port.mmds) > 0 and port.mmds[0].has_out() and @len(port.pending) == 0 and self.wants_rx(mem)) {
-            const frame = port.mmds[0].take_out(a)
-            const r = self.deliver(mem, a, frame[0..])
-            if (r == NO_ROOM) {
-                a.free(@replace(&port.pending, frame))
-                port.paid = true
-                break
-            }
-            a.free(frame)
-            done = true
-        }
         while (self.wants_rx(mem) and !self.rx_lim.waiting(now)) {
+            // A frame waiting for room first, as it only waits for that;
+            // then the metadata service's answers, outside the limiter (as
+            // admitted already); then the TAP's.
             var frame = @replace(&port.pending, Buf(u8).empty)
             var paid = port.paid
+            if (@len(frame) == 0 and @len(port.mmds) > 0 and port.mmds[0].has_out()) {
+                a.free(@replace(&frame, port.mmds[0].take_out(a)))
+                paid = true
+            }
             if (@len(frame) == 0) {
                 a.free(frame)
                 paid = false

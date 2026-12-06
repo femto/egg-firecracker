@@ -64,6 +64,18 @@ fn main(io: Io, a: Allocator) void {
     send(io, a, &s, &c, mmds.FIN | mmds.ACK, "")
     send(io, a, &s, &c, mmds.ACK, "")
     io.print("  connections left ", @len(s.conns))
+    io.print("a request past 8 KiB: reset, the connection let go")
+    var big = Client{ .sport = 40003, .seq = 7000, .ack = 0 }
+    syn(io, a, &s, &big)
+    var long = a.concat("GET /", "")
+    defer a.free(long)
+    var k = 0
+    while (k < 8200) {
+        a.push(&long, 'x')
+        k = k + 1
+    }
+    send(io, a, &s, &big, mmds.ACK, long[0..])
+    io.print("  connections left ", @len(s.conns))
     io.print("a SYN to port 81, and an ACK of no connection:")
     var c81 = Client{ .sport = 40001, .seq = 9000, .ack = 0 }
     segment_to(io, a, &s, &c81, 81, mmds.SYN, "", 0)
@@ -92,6 +104,15 @@ fn main(io: Io, a: Allocator) void {
     segment_to(io, a, &v2, &c2, 80, mmds.ACK | mmds.PSH, get[0..], 59000000000)
     segment_to(io, a, &v2, &c2, 80, mmds.ACK | mmds.PSH, get[0..], 61000000000)
     send(io, a, &v2, &c2, mmds.ACK | mmds.PSH, "GET /latest/meta-data/ami-id HTTP/1.1\r\nX-metadata-token: 0123456789abcdef0123456789abcdef\r\n\r\n")
+    io.print("V2, 70 tokens more:")
+    var t = 0
+    while (t < 70) {
+        var more = Buf(u8).empty
+        get_token(a, &v2, &c2, &more)
+        a.free(more)
+        t = t + 1
+    }
+    io.print("  70 more: kept ", @len(v2.tokens), " (at most 64)")
 }
 
 // The guest's side of a connection: its port, its next sequence number,
@@ -119,10 +140,18 @@ fn store(io: Io, a: Allocator) void {
     defer a.free(n)
     mmds.merge(a, STORE, "[1, 2]", &n)
     io.print("merged with an array: ", n)
+    // Keys compared decoded: "\u0063ount" is "count".
+    const esc = "{\"\\u0061\": \"by an escape\"}"
+    const e = mmds.lookup(a, esc, "/a")
+    io.print("an escaped key at /a: ", esc[e.at..e.end])
+    var p = Buf(u8).empty
+    defer a.free(p)
+    mmds.merge(a, "{\"count\": 7, \"x\": 1}", "{\"\\u0063ount\": 8}", &p)
+    io.print("merged with an escaped key: ", p)
 }
 
 fn show(io: Io, a: Allocator, path: str) void {
-    const v = mmds.lookup(STORE, path)
+    const v = mmds.lookup(a, STORE, path)
     if (v.at < 0) {
         io.print("store ", path, ": not there")
         return

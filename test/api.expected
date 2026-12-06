@@ -320,6 +320,9 @@ PUT /mmds/config -> 400 {"fault_message": "ipv4_address must be a link-local add
 PUT /mmds/config -> 204 
   (0 bytes wait for more)
 mmds config: V2 true, address 2852039170 (169.254.170.2 is 2852039170), eth0 on true
+PUT /network-interfaces/eth0 -> 204 
+  (0 bytes wait for more)
+  eth0 replaced: still the metadata service's true
 PUT /mmds -> 400 {"fault_message": "The request body is not one JSON object."}
   (0 bytes wait for more)
 PUT /mmds -> 204 
@@ -443,5 +446,7 @@ Content-Length: 102
 PATCH /vm the main thread could not do: HTTP/1.1 400, still paused true
   the main thread is asked for a snapshot to /tmp/s.state and /tmp/s.mem
 snapshot: the main thread got 3 (SNAPSHOT 3) before the answer, still paused true
+  the main thread is given the metadata store {"latest": {"hostname": "h2"}}
+PATCH /mmds: the main thread got 6 (MMDS 6) before the answer
 client gone: started false, and this process is still here
 stalled client: let go, started false
