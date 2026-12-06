@@ -1,0 +1,74 @@
+// Diff snapshots without KVM: the pages the VMM writes into tracked guest
+// memory are marked (writes, little-endian writes, a disk read into it, a
+// balloon's discard), taken once and then cleared; the dirty pages written
+// as a diff, a zero one too, the rest holes; the diff laid onto a full
+// memory file of before (kvm.rebase), which then holds the memory as it is
+// now, the zeroed page included. Needs no KVM, but Linux: the diff's holes
+// are found by SEEK_HOLE, as Firecracker's rebase-snap finds them, and
+// macOS's filesystem reports this file's holes as data.
+uses io, alloc, fs
+allow unsafe
+const kvm = @import("firecracker/kvm")
+
+const MEM = 65536    // 16 pages
+const PAGE: u64 = 4096
+
+fn main(io: Io, a: Allocator) !void {
+    const mem0 = try kvm.anon_memory(a, MEM)
+    defer kvm.unmap(mem0.base, MEM)
+    const bitmap = a.alloc(8, @as(u8, 0))
+    defer a.free(bitmap)
+    const mem = kvm.GuestMemory{ .base = mem0.base, .gpa = 0, .size = MEM, .dirty = @bufPtr(bitmap), .track = true }
+
+    // The memory as a full snapshot saw it: page k filled with k + 1.
+    var k: u64 = 0
+    while (k < 16) {
+        var j: u64 = 0
+        while (j < PAGE) {
+            try mem.write_le(k * PAGE + j, 8, (k + 1) * 0x0101010101010101)
+            j = j + 8
+        }
+        k = k + 1
+    }
+    const all = mem.take_dirty(a)
+    defer a.free(all)
+    io.print("filling every page: ", all[0], " ", all[1])
+    const base_path = "/tmp/egg-firecracker-diff-base"
+    const diff_path = "/tmp/egg-firecracker-diff-diff"
+    kvm.remove_path(a, base_path)
+    kvm.remove_path(a, diff_path)
+    defer kvm.remove_path(a, base_path)
+    defer kvm.remove_path(a, diff_path)
+    try kvm.write_memory(a, base_path, mem)
+    const none = mem.take_dirty(a)
+    defer a.free(none)
+    io.print("taken again, nothing written since: ", none[0], " ", none[1])
+
+    // Since: a byte on page 2, eight across pages 4 and 5, a disk read into
+    // page 9, page 12 discarded (zero now).
+    try mem.write(2 * PAGE + 100, "x")
+    try mem.write_le(5 * PAGE - 4, 8, 0x1122334455667788)
+    const disk = try kvm.Disk.temp(a, 8192)
+    defer disk.close()
+    try disk.read_into(mem, 9 * PAGE, 512, 0)
+    _ = mem.discard(a, 12 * PAGE, @as(i64, PAGE))
+    const dirty = mem.take_dirty(a)
+    defer a.free(dirty)
+    io.print("written since: ", dirty[0], " ", dirty[1], " (pages 2, 4, 5, 9, 12)")
+
+    // The diff: those five pages, the zeroed one written too.
+    try kvm.write_pages(a, diff_path, mem, dirty)
+    const copied = try kvm.rebase(a, base_path, diff_path)
+    io.print("diff laid onto the base: ", copied / 4096, " pages copied")
+    const now = try kvm.read_file(a, base_path)
+    defer a.free(now)
+    var same = true
+    var i = 0
+    while (i < MEM) {
+        if (now[i] != @ptrAdd(mem.base, i).*) {
+            same = false
+        }
+        i = i + 1
+    }
+    io.print("the base now the memory as it is: ", same, "; page 12's first byte ", now[12 * 4096], ", page 13's ", now[13 * 4096], ", page 2's byte 100 ", now[2 * 4096 + 100])
+}

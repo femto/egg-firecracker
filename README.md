@@ -186,6 +186,29 @@ is the fixed 4 KiB form, without the AMX state of hosts that have it, and
 a packet from the TAP device still waiting for room in the guest's
 receive buffers is lost, as if dropped on the wire.
 
+With `track_dirty_pages` (in `PUT /machine-config`, or at
+`PUT /snapshot/load`), a snapshot may be a diff (`"snapshot_type":
+"Diff"`): its memory file holds only the pages written since the
+snapshot before (or the start, or the load), each written even when it
+is zero, the rest left holes. KVM logs the pages the guest writes
+(`KVM_MEM_LOG_DIRTY_PAGES`, read and cleared with `KVM_GET_DIRTY_LOG`);
+the VMM marks those it writes itself, which KVM does not see: disk reads,
+frames and packets put in the guest's buffers, pages the balloon gives
+back. Any snapshot of a tracked guest takes both, so the next diff
+starts from it; one that fails gives them back. As with Firecracker's
+`rebase-snap`, `tools/rebase.egg BASE DIFF` lays a diff onto the full
+memory file before it (copying its data, found with `SEEK_DATA` and
+`SEEK_HOLE`, so it needs a filesystem with holes, as ext4 and tmpfs
+are), and the result loads with the diff's state file. Nothing in the
+files tells a diff from a merged one, as in Firecracker: the merged
+file must be the one loaded, as the diff alone has holes where the
+guest's memory was. The tool fails (its status not 0) when it cannot
+merge, and the base may then be merged in part, so keep a copy until
+it has. On Omarchy, with
+Ubuntu in 1 GiB: a full snapshot takes 117 MB on disk, a diff 4 s later
+4 MB in 41 ms; loaded from the merged file, the guest goes on from where
+the diff was taken, diffs again, and a second merge loads the same way.
+
 `PUT /snapshot/load` with `snapshot_path`, `mem_file_path` and
 `resume_vm`, in a new VMM before `InstanceStart`, starts the guest from a
 snapshot instead of a kernel. The drives and network interfaces are the
@@ -371,7 +394,7 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg` and `test/api.egg` need no KVM (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
 device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.

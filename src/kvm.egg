@@ -114,6 +114,8 @@ const MAP_ANON_BSD: i32 = 0x1000
 const MAP_NORESERVE: i32 = 0x4000
 const MAP_FAILED: usize = 18446744073709551615
 const SEEK_END_: i32 = 2
+const SEEK_DATA_LINUX: i32 = 3
+const SEEK_HOLE_LINUX: i32 = 4
 const PROT_READ: i32 = 1
 
 // struct termios: c_iflag, c_oflag, c_cflag, c_lflag (u32 each), c_line,
@@ -147,6 +149,10 @@ const KVM_GET_VCPU_MMAP_SIZE: u64 = 0xAE04
 const KVM_GET_SUPPORTED_CPUID: u64 = 0xC008AE05
 const KVM_CREATE_VCPU: u64 = 0xAE41
 const KVM_SET_USER_MEMORY_REGION: u64 = 0x4020AE46
+// _IOW(KVMIO, 0x42, struct kvm_dirty_log); a slot's flag to keep it.
+const KVM_GET_DIRTY_LOG: u64 = 0x4010AE42
+const KVM_MEM_LOG_DIRTY_PAGES: u64 = 1
+const PAGE = 4096
 const KVM_SET_TSS_ADDR: u64 = 0xAE47
 const KVM_CREATE_IRQCHIP: u64 = 0xAE60
 const KVM_IRQ_LINE: u64 = 0x4008AE61
@@ -384,7 +390,7 @@ fn anon_memory(a: Allocator, size: i64) !GuestMemory {
         flags = MAP_PRIVATE | MAP_ANON_BSD
     }
     const p = try map(size, PROT_RW, flags, -1)
-    return GuestMemory{ .base = p, .gpa = 0, .size = size }
+    return GuestMemory{ .base = p, .gpa = 0, .size = size, .dirty = p, .track = false }
 }
 
 fn unmap(p: *u8, len: i64) void {
@@ -789,6 +795,7 @@ const Disk = struct {
         if (off > self.size or @as(u64, len) > self.size - off) {
             return error.OutOfDisk
         }
+        mem.mark(start, len)
         var done = 0
         while (done < len) {
             const n = pread(self.fd, @ptrAdd(mem.base, start + done), @as(usize, len - done), @as(i64, off) + done)
@@ -928,6 +935,117 @@ fn write_memory(a: Allocator, path: str, mem: GuestMemory) !void {
         }
     }
     _ = try sys(fsync(fd))
+}
+
+// A bitmap of a bit per page of size bytes, in whole 64-bit words, as KVM
+// writes its dirty log.
+fn pages_bytes(size: i64) i64 {
+    const pages = (size + PAGE - 1) / PAGE
+    return (pages + 63) / 64 * 8
+}
+
+// A diff of guest memory to path, a new sparse file of its size: each
+// page set in dirty written at its place, a zero page too, so that the
+// diff's data says what changed (a hole: nothing did), and the rest left
+// holes. Pages in a run are written at once.
+fn write_pages(a: Allocator, path: str, mem: GuestMemory, dirty: Buf(u8)) !void {
+    const fd = try create_file(a, path)
+    defer close_fd(fd)
+    _ = try sys(ftruncate(fd, mem.size))
+    const pages = (mem.size + PAGE - 1) / PAGE
+    var pg = 0
+    while (pg < pages) {
+        if (dirty[pg / 8] & @as(u8, 1 << (pg % 8)) == 0) {
+            pg = pg + 1
+        } else {
+            var end = pg + 1
+            while (end < pages and dirty[end / 8] & @as(u8, 1 << (end % 8)) != 0) {
+                end = end + 1
+            }
+            const from = pg * PAGE
+            var to = end * PAGE
+            if (to > mem.size) {
+                to = mem.size
+            }
+            var done = from
+            while (done < to) {
+                const n = pwrite(fd, @ptrAdd(mem.base, done), @as(usize, to - done), done)
+                if (n <= 0) {
+                    return error.WriteFailed
+                }
+                done = done + n
+            }
+            pg = end
+        }
+    }
+    _ = try sys(fsync(fd))
+}
+
+// A diff memory file (write_pages) laid onto its base: each run of data
+// in the diff (SEEK_DATA to SEEK_HOLE) copied to the same place in the
+// base, the holes left as the base has them; the base synced. The two
+// must be one size. The bytes copied. Linux only (its SEEK_DATA).
+fn rebase(a: Allocator, base_path: str, diff_path: str) !i64 {
+    if (!on_linux(a)) {
+        return error.NeedsLinux
+    }
+    const diff = try sys(open(a.cstr(diff_path), O_RDONLY | O_CLOEXEC, 0))
+    defer close_fd(diff)
+    const base = try sys(open(a.cstr(base_path), O_RDWR | O_CLOEXEC, 0))
+    defer close_fd(base)
+    const size = lseek(diff, 0, SEEK_END_)
+    if (size < 0 or lseek(base, 0, SEEK_END_) != size) {
+        return error.SizesDiffer
+    }
+    const buf = a.alloc(1048576, @as(u8, 0))
+    defer a.free(buf)
+    var copied = 0
+    var at = 0
+    while (at < size) {
+        // The next data. A seek that finds none, where a seek to a hole
+        // still works, is the end (ENXIO, which errno would say, out of
+        // Egg's reach); both failing is a filesystem that cannot seek to
+        // data at all, a failure, as a rebase that copied nothing must not
+        // pass for one done.
+        const from = lseek(diff, at, SEEK_DATA_LINUX)
+        if (from < 0) {
+            if (lseek(diff, at, SEEK_HOLE_LINUX) >= 0) {
+                break
+            }
+            return error.SeekDataFailed
+        }
+        var to = lseek(diff, from, SEEK_HOLE_LINUX)
+        if (to < 0) {
+            return error.SeekHoleFailed
+        }
+        if (to > size) {
+            to = size
+        }
+        var pos = from
+        while (pos < to) {
+            var n = to - pos
+            if (n > @len(buf)) {
+                n = @len(buf)
+            }
+            const got = pread(diff, @bufPtr(buf), @as(usize, n), pos)
+            if (got <= 0) {
+                return error.ReadFailed
+            }
+            var done = 0
+            while (done < got) {
+                const w = pwrite(base, @ptrAdd(@bufPtr(buf), done), @as(usize, got - done), pos + done)
+                if (w <= 0) {
+                    return error.WriteFailed
+                }
+                done = done + w
+            }
+            pos = pos + got
+            copied = copied + got
+        }
+        at = to
+    }
+    _ = try sys(fsync(base))
+    return copied
 }
 
 // Whether the n bytes of guest memory at off (within it) are all zero.
@@ -1251,7 +1369,38 @@ const Vm = struct {
         put_le(&region[0..], 16, 8, @as(u64, size))
         put_le(&region[0..], 24, 8, @as(u64, @intFromPtr(p)))
         _ = try ioctl_buf(self.fd, KVM_SET_USER_MEMORY_REGION, region)
-        return GuestMemory{ .base = p, .gpa = gpa, .size = size }
+        return GuestMemory{ .base = p, .gpa = gpa, .size = size, .dirty = p, .track = false }
+    }
+
+    // Slot's memory with its writes tracked, for diff snapshots: KVM logs
+    // the guest's (KVM_MEM_LOG_DIRTY_PAGES, read by dirty_log), and a
+    // bitmap of the VMM's own, which lives as long as the process, is
+    // given it (GuestMemory.mark).
+    fn track_dirty(self: Vm, a: Allocator, slot: u32, inout mem: GuestMemory) !void {
+        var region = a.alloc(32, @as(u8, 0))
+        defer a.free(region)
+        put_le(&region[0..], 0, 4, @as(u64, slot))
+        put_le(&region[0..], 4, 4, KVM_MEM_LOG_DIRTY_PAGES)
+        put_le(&region[0..], 8, 8, mem.gpa)
+        put_le(&region[0..], 16, 8, @as(u64, mem.size))
+        put_le(&region[0..], 24, 8, @as(u64, @intFromPtr(mem.base)))
+        _ = try ioctl_buf(self.fd, KVM_SET_USER_MEMORY_REGION, region)
+        mem.dirty = try map(pages_bytes(mem.size), PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS, -1)
+        mem.track = true
+    }
+
+    // The pages of slot (size bytes) the guest wrote since last asked, a
+    // bit each (KVM_GET_DIRTY_LOG, which clears them).
+    fn dirty_log(self: Vm, a: Allocator, slot: u32, size: i64) !Buf(u8) {
+        const bitmap = a.alloc(pages_bytes(size), @as(u8, 0))
+        errdefer a.free(bitmap)
+        // struct kvm_dirty_log: slot, padding, the bitmap's address.
+        var log = a.alloc(16, @as(u8, 0))
+        defer a.free(log)
+        put_le(&log[0..], 0, 4, @as(u64, slot))
+        put_le(&log[0..], 8, 8, @as(u64, @intFromPtr(@bufPtr(bitmap))))
+        _ = try ioctl_buf(self.fd, KVM_GET_DIRTY_LOG, log)
+        return bitmap
     }
 
     fn create_vcpu(self: Vm, id: u64) !Vcpu {
@@ -1262,10 +1411,59 @@ const Vm = struct {
     }
 }
 
+// dirty, when track: a bit per page, set where the VMM itself wrote the
+// guest's memory (mark), which KVM's dirty log does not see, for a diff
+// snapshot (track_dirty).
 const GuestMemory = struct {
     base: *u8
     gpa: u64
     size: i64
+    dirty: *u8
+    track: bool
+
+    // The pages of the n bytes at off (within it) marked written.
+    fn mark(self: GuestMemory, off: i64, n: i64) void {
+        if (!self.track or n <= 0) {
+            return
+        }
+        var pg = off / PAGE
+        const last = (off + n - 1) / PAGE
+        while (pg <= last) {
+            const at = @ptrAdd(self.dirty, pg / 8)
+            at.* = at.* | @as(u8, 1 << (pg % 8))
+            pg = pg + 1
+        }
+    }
+
+    // The pages set in bits marked again: a snapshot that failed gives
+    // back what it took (take_dirty, Vm.dirty_log), for the next diff.
+    fn remark(self: GuestMemory, bits: Buf(u8)) void {
+        if (!self.track) {
+            return
+        }
+        var i = 0
+        while (i < @len(bits)) {
+            const at = @ptrAdd(self.dirty, i)
+            at.* = at.* | bits[i]
+            i = i + 1
+        }
+    }
+
+    // The pages the VMM wrote since last asked, a bit each, and cleared.
+    fn take_dirty(self: GuestMemory, a: Allocator) Buf(u8) {
+        const n = pages_bytes(self.size)
+        var out = a.alloc(n, @as(u8, 0))
+        if (!self.track) {
+            return out
+        }
+        var i = 0
+        while (i < n) {
+            out[i] = @ptrAdd(self.dirty, i).*
+            @ptrAdd(self.dirty, i).* = 0
+            i = i + 1
+        }
+        return out
+    }
 
     fn offset(self: GuestMemory, addr: u64, n: i64) i64 {
         if (addr < self.gpa or n < 0) {
@@ -1292,6 +1490,8 @@ const GuestMemory = struct {
         if (off < 0) {
             return false
         }
+        // Zero now, where a snapshot before had what was there.
+        self.mark(off, n)
         if (!on_linux(a)) {
             var i = 0
             while (i < n) {
@@ -1310,6 +1510,7 @@ const GuestMemory = struct {
         if (off < 0) {
             return error.OutOfGuestMemory
         }
+        self.mark(off, @len(bytes))
         var i = 0
         while (i < @len(bytes)) {
             @ptrAdd(self.base, off + i).* = bytes[i]
@@ -1337,6 +1538,7 @@ const GuestMemory = struct {
         if (off < 0 or n > 8) {
             return error.OutOfGuestMemory
         }
+        self.mark(off, n)
         var x = v
         var i = 0
         while (i < n) {

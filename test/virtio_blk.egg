@@ -135,7 +135,7 @@ fn start(io: Io, inout b: virtio.Blk, mem: kvm.GuestMemory, take_flush: bool) vo
 fn main(io: Io, a: Allocator) !void {
     const buf = a.alloc(MEM, @as(u8, 0))
     defer a.free(buf)
-    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
+    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM, .dirty = @bufPtr(buf), .track = false }
     var b = virtio.Blk.init(try kvm.Disk.temp(a, DISK), 0, false)
     defer b.disk.close()
 

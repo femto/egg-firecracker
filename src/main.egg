@@ -160,6 +160,7 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
             }
         }
         var kind: i64 = 0
+        var diff = false
         var target: i64 = 0
         var index: i64 = 0
         var set_rx = false
@@ -176,6 +177,7 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
             }
             cmds => |c| {
                 kind = c.kind
+                diff = c.diff
                 target = c.target
                 index = c.index
                 set_rx = c.set_rx
@@ -258,7 +260,7 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
                 a.free(why)
                 return devices.FAILED
             }
-            snapshot.save(a, k, vm, cpus, mem, d, a.leak(state_path), a.leak(mem_path)) catch |e| {
+            snapshot.save(a, k, vm, cpus, mem, d, a.leak(state_path), a.leak(mem_path), diff) catch |e| {
                 a.append_str(&why, "The snapshot failed: ")
                 a.append_str(&why, @errorName(e))
             }
@@ -610,6 +612,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     const vcpus = cfg.vcpus
     const cfg_restoring = cfg.restoring
     const cfg_resume = !cfg.paused
+    const cfg_track = cfg.track_dirty
     const vsock_cid = cfg.vsock_cid
     const vsock_path = a.leak(cfg.vsock_path)
     const snap_state = a.leak(cfg.snap_state)
@@ -639,7 +642,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
         snap_mem = snap_mem_path
     }
     defer a.free(snap)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track)
 }
 
 fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str) !void {
@@ -666,7 +669,7 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     defer lims.deinit(a)
     const report = Report.none()
     defer report.deinit(a)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
@@ -677,9 +680,13 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // read-only; taps and macs: the network interfaces' TAP devices and MACs.
 // Then vsock and the balloon (bcfg, its state shared with the API thread
 // in blink). They take the slots in that order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool, track_dirty: bool) !void {
     const start = time.monotonic()
-    const mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
+    var mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
+    // Its pages written tracked, for diff snapshots.
+    if (track_dirty) {
+        try vm.track_dirty(a, 0, &mem)
+    }
 
     var cpus = Buf(kvm.Vcpu).empty
     defer a.free(cpus)

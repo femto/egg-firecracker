@@ -102,7 +102,7 @@ fn packet(a: Allocator, len: i64, first: u8) Buf(u8) {
 fn main(io: Io, a: Allocator, threads: Threads) !void {
     const buf = a.alloc(MEM, @as(u8, 0))
     defer a.free(buf)
-    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM }
+    const mem = kvm.GuestMemory{ .base = @bufPtr(buf), .gpa = 0, .size = MEM, .dirty = @bufPtr(buf), .track = false }
     const pipe = try kvm.make_pipe(a)
     defer kvm.close_file(pipe.r)
     defer kvm.close_file(pipe.w)

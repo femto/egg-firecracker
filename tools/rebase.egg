@@ -1,0 +1,22 @@
+// A diff snapshot's memory file laid onto the full one it follows, as
+// Firecracker's rebase-snap does: the base then holds the guest's memory
+// as the diff snapshot saw it, and loads with the diff's state file.
+// Diffs are laid on in the order they were taken.
+//
+//     eggc run tools/rebase.egg --pkg firecracker=src -- BASE_MEM DIFF_MEM
+uses io, alloc, args, fs
+const kvm = @import("firecracker/kvm")
+
+// It fails (a status other than 0) when it cannot, and BASE may then be
+// merged in part: keep a copy of it until the rebase has gone.
+fn main(io: Io, a: Allocator, args: Args) !void {
+    if (args.len() != 3) {
+        io.eprint("usage: rebase BASE_MEM DIFF_MEM")
+        return error.Usage
+    }
+    const n = kvm.rebase(a, args.get(1), args.get(2)) catch |e| {
+        io.eprint("rebase: ", @errorName(e), "; ", args.get(1), " may be merged in part")
+        return e
+    }
+    io.print("rebase: ", n / 4096, " pages of ", args.get(2), " onto ", args.get(1))
+}
