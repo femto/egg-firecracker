@@ -332,7 +332,10 @@ dropped on the wire. On Omarchy, a
 drive at 10 MiB/s reads 40 MiB in 3.0 s (the first 10 MiB at once), PATCHed to
 20 MiB/s 60 MiB in 2.0 s, and at 100 operations per second 300 reads of 4
 KiB in 2.0 s; a snapshot taken mid-read under a limit of 1 MiB/s, restored
-in another VMM with none, finishes the read.
+in another VMM with none, finishes the read. Over `tap0`, an interface
+limited to 5 MiB/s for transmit and 10 MiB/s for receive sends 30 MiB in
+5.0 s and receives 30 MiB in 2.0 s; PATCHed to 10 for transmit and 5 for
+receive, 2.0 s and 5.0 s; with both PATCHed to `null`, 0.23 s and 0.12 s.
 
 `PUT /logger` (`log_path`, `level`, `show_level`) and `PUT /metrics`
 (`metrics_path`) set up Firecracker's log and metrics, each a file or
