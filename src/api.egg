@@ -26,7 +26,8 @@
 //                                      snapshot_type: Full, or Diff with
 //                                      track_dirty_pages (paused)
 //     PUT /snapshot/load               snapshot_path, mem_file_path,
-//                                      resume_vm (before the start)
+//                                      resume_vm, track_dirty_pages
+//                                      (before the start)
 //     GET /, GET /machine-config, GET /balloon,
 //     GET /balloon/statistics (running)
 //
@@ -1154,7 +1155,8 @@ fn vm_state(a: Allocator, inout cfg: Config, body: []u8) Reply {
 }
 
 // PUT /snapshot/create: the guest's memory and state into two files, as
-// Firecracker takes it, once it is paused; a full snapshot, the only kind.
+// Firecracker takes it, once it is paused: Full, or Diff (only the pages
+// written since the snapshot before), which needs track_dirty_pages.
 // Done by serve_conn, through Control, before it answers.
 fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
     const state_path = (json.string(a, body, "snapshot_path") catch {
@@ -1218,10 +1220,11 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "resume_vm must be a boolean.")
     }) orelse false
     // Tracked from the load on, for diffs against the memory file loaded
-    // (Firecracker's enable_diff_snapshots, by its newer name).
+    // (Firecracker's enable_diff_snapshots, by its newer name); left out,
+    // as PUT /machine-config set it.
     const track = (json.boolean(body, "track_dirty_pages") catch {
         return fault(a, "track_dirty_pages must be a boolean.")
-    }) orelse false
+    }) orelse cfg.track_dirty
     const sp = a.leak(state_path)
     const bytes = kvm.read_file(a, sp) catch {
         return fault(a, "snapshot_path cannot be read.")

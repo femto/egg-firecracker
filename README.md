@@ -199,7 +199,12 @@ starts from it; one that fails gives them back. As with Firecracker's
 `rebase-snap`, `tools/rebase.egg BASE DIFF` lays a diff onto the full
 memory file before it (copying its data, found with `SEEK_DATA` and
 `SEEK_HOLE`, so it needs a filesystem with holes, as ext4 and tmpfs
-are), and the result loads with the diff's state file. On Omarchy, with
+are), and the result loads with the diff's state file. Nothing in the
+files tells a diff from a merged one, as in Firecracker: the merged
+file must be the one loaded, as the diff alone has holes where the
+guest's memory was. The tool fails (its status not 0) when it cannot
+merge, and the base may then be merged in part, so keep a copy until
+it has. On Omarchy, with
 Ubuntu in 1 GiB: a full snapshot takes 117 MB on disk, a diff 4 s later
 4 MB in 41 ms; loaded from the merged file, the guest goes on from where
 the diff was taken, diffs again, and a second merge loads the same way.

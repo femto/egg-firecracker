@@ -116,8 +116,6 @@ const MAP_FAILED: usize = 18446744073709551615
 const SEEK_END_: i32 = 2
 const SEEK_DATA_LINUX: i32 = 3
 const SEEK_HOLE_LINUX: i32 = 4
-const SEEK_DATA_BSD: i32 = 4
-const SEEK_HOLE_BSD: i32 = 3
 const PROT_READ: i32 = 1
 
 // struct termios: c_iflag, c_oflag, c_cflag, c_lflag (u32 each), c_line,
@@ -986,13 +984,10 @@ fn write_pages(a: Allocator, path: str, mem: GuestMemory, dirty: Buf(u8)) !void 
 // A diff memory file (write_pages) laid onto its base: each run of data
 // in the diff (SEEK_DATA to SEEK_HOLE) copied to the same place in the
 // base, the holes left as the base has them; the base synced. The two
-// must be one size. The bytes copied.
+// must be one size. The bytes copied. Linux only (its SEEK_DATA).
 fn rebase(a: Allocator, base_path: str, diff_path: str) !i64 {
-    var data = SEEK_DATA_LINUX
-    var hole = SEEK_HOLE_LINUX
     if (!on_linux(a)) {
-        data = SEEK_DATA_BSD
-        hole = SEEK_HOLE_BSD
+        return error.NeedsLinux
     }
     const diff = try sys(open(a.cstr(diff_path), O_RDONLY | O_CLOEXEC, 0))
     defer close_fd(diff)
@@ -1007,13 +1002,23 @@ fn rebase(a: Allocator, base_path: str, diff_path: str) !i64 {
     var copied = 0
     var at = 0
     while (at < size) {
-        // The next data, or none (ENXIO: -1) to the end.
-        const from = lseek(diff, at, data)
+        // The next data. A seek that finds none, where a seek to a hole
+        // still works, is the end (ENXIO, which errno would say, out of
+        // Egg's reach); both failing is a filesystem that cannot seek to
+        // data at all, a failure, as a rebase that copied nothing must not
+        // pass for one done.
+        const from = lseek(diff, at, SEEK_DATA_LINUX)
         if (from < 0) {
-            break
+            if (lseek(diff, at, SEEK_HOLE_LINUX) >= 0) {
+                break
+            }
+            return error.SeekDataFailed
         }
-        var to = lseek(diff, from, hole)
-        if (to < 0 or to > size) {
+        var to = lseek(diff, from, SEEK_HOLE_LINUX)
+        if (to < 0) {
+            return error.SeekHoleFailed
+        }
+        if (to > size) {
             to = size
         }
         var pos = from

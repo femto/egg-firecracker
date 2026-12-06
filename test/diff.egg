@@ -1,11 +1,11 @@
 // Diff snapshots without KVM: the pages the VMM writes into tracked guest
-// memory marked (writes, little-endian writes, a disk read into it, a
-// balloon's discard), taken once and then clear; the dirty pages written
+// memory are marked (writes, little-endian writes, a disk read into it, a
+// balloon's discard), taken once and then cleared; the dirty pages written
 // as a diff, a zero one too, the rest holes; the diff laid onto a full
 // memory file of before (kvm.rebase), which then holds the memory as it is
 // now, the zeroed page included. Needs no KVM, but Linux: the diff's holes
-// are found by SEEK_HOLE, which a filesystem without holes (as macOS's
-// shows this file) reports as data, as Firecracker's rebase-snap needs.
+// are found by SEEK_HOLE, as Firecracker's rebase-snap finds them, and
+// macOS's filesystem reports this file's holes as data.
 uses io, alloc, fs
 allow unsafe
 const kvm = @import("firecracker/kvm")
