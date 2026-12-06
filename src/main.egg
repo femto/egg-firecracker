@@ -31,6 +31,8 @@ const vnet = @import("net.egg")
 const vsock = @import("vsock.egg")
 const balloon = @import("balloon.egg")
 const limiter = @import("limiter.egg")
+const log = @import("log.egg")
+const metrics = @import("metrics.egg")
 const virtq = @import("virtq.egg")
 const api = @import("api.egg")
 const i8042 = @import("i8042.egg")
@@ -145,9 +147,18 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
 // it has stopped, so the guest is still once PATCH /vm answers. To resume,
 // a token each on wake. A snapshot, paused, takes the devices from turns,
 // where no vCPU thread can want them, and gives them back on back.
-fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.GuestMemory, turns: Receiver(devices.Devices), back: Sender(devices.Devices), cmds: Receiver(api.Command), replies: Sender(Buf(u8)), ends: Receiver(i64), acks: Receiver(i64), wake: Sender(i64), paused: Atomic, ids: Buf(i64), start_paused: bool) i64 {
+fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.GuestMemory, turns: Receiver(devices.Devices), back: Sender(devices.Devices), cmds: Receiver(api.Command), replies: Sender(Buf(u8)), ends: Receiver(i64), acks: Receiver(i64), wake: Sender(i64), paused: Atomic, ids: Buf(i64), start_paused: bool, mfd: i32, rep: Report) i64 {
     var stopped = start_paused
+    // The next metrics line, every METRICS_MS, with a metrics file.
+    var next_flush = time.monotonic() + METRICS_MS * 1000000
     while (true) {
+        var wait: i64 = 3600000
+        if (mfd >= 0) {
+            wait = (next_flush - time.monotonic()) / 1000000
+            if (wait < 0) {
+                wait = 0
+            }
+        }
         var kind: i64 = 0
         var target: i64 = 0
         var index: i64 = 0
@@ -175,12 +186,36 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
                 a.append_str(&mem_path, c.mem_path)
                 c.deinit(a)
             }
+            timeout(wait) => {
+                kind = TICK
+            }
             closed => {
                 return devices.FAILED
             }
         }
+        if (kind == TICK) {
+            if (mfd >= 0 and time.monotonic() >= next_flush) {
+                // A minute from now, not from when it was due: a delay
+                // (a snapshot, say) brings one line late, not a burst.
+                next_flush = time.monotonic() + METRICS_MS * 1000000
+                const end = flush_metrics(a, mfd, turns, back, ends, rep)
+                if (end >= 0) {
+                    return end
+                }
+            }
+            continue
+        }
         var why = Buf(u8).empty
-        if (kind == api.PAUSE and !stopped and !pausable(ids)) {
+        if (kind == api.FLUSH) {
+            const end = flush_metrics(a, mfd, turns, back, ends, rep)
+            if (end >= 0) {
+                a.free(why)
+                return end
+            }
+            if (end == -2) {
+                a.append_str(&why, "The metrics could not be written to metrics_path.")
+            }
+        } else if (kind == api.PAUSE and !stopped and !pausable(ids)) {
             // A vCPU no kick reaches (KVM_SET_SIGNAL_MASK failed): it would
             // never stop.
             a.append_str(&why, "The microVM cannot be paused: a vCPU cannot be stopped.")
@@ -245,6 +280,40 @@ fn steer(a: Allocator, k: kvm.Kvm, vm: kvm.Vm, cpus: Buf(kvm.Vcpu), mem: kvm.Gue
     return devices.FAILED
 }
 
+// steer's own kind of turn: the metrics may be due.
+const TICK = -1
+
+// A metrics line to mfd (metrics.egg), the devices taken between exits
+// and given back: -1 when written, -2 when the file would not take it;
+// or, when the machine ended first (the vCPU thread that ended it keeps
+// the devices), how it ended.
+fn flush_metrics(a: Allocator, mfd: i32, turns: Receiver(devices.Devices), back: Sender(devices.Devices), ends: Receiver(i64), rep: Report) i64 {
+    if (mfd < 0) {
+        return -2
+    }
+    var out = Buf(u8).empty
+    defer a.free(out)
+    select {
+        ends => |e| {
+            return e
+        }
+        turns => |taken| {
+            var d = taken
+            d.metrics(a, &out, rep.drive_ids, rep.iface_ids, time.now() / 1000000)
+            back.send(d)
+        }
+        closed => {
+            return devices.FAILED
+        }
+    }
+    // A line the file does not take is lost, with its counts: they are
+    // cleared already, as Firecracker's are.
+    if (!kvm.write_line(a, mfd, out[0..])) {
+        return -2
+    }
+    return -1
+}
+
 // Whether every vCPU thread can be kicked: each told its thread id, none
 // -1.
 fn pausable(ids: Buf(i64)) bool {
@@ -261,7 +330,7 @@ fn pausable(ids: Buf(i64)) bool {
 // The guest booted from its kernel: loaded where its ELF says, its boot
 // data and ACPI tables written, and its vCPUs made, vCPU 0 at the kernel's
 // entry.
-fn boot_guest(io: Io, a: Allocator, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), kernel: str, initrd: str, drives: i64, taps: i64, vsocks: i64, vcpus: i64, cmdline: str) !void {
+fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), kernel: str, initrd: str, drives: i64, taps: i64, vsocks: i64, vcpus: i64, cmdline: str) !void {
     const image = try kvm.read_file(a, kernel)
     defer a.free(image)
     const loaded = try boot.load_elf(mem, image[0..])
@@ -272,7 +341,9 @@ fn boot_guest(io: Io, a: Allocator, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory
         defer a.free(ramdisk)
         initrd_addr = try boot.load_initrd(mem, loaded, ramdisk[0..])
         initrd_size = @as(u64, @len(ramdisk))
-        io.eprint("[vmm] initrd ", initrd, ": ", initrd_size, " bytes at ", initrd_addr)
+        if (lg.on(log.INFO)) {
+            io.eprint(lg.tag(log.INFO), "[vmm] initrd ", initrd, ": ", initrd_size, " bytes at ", initrd_addr)
+        }
     }
     try boot.write_boot_data(mem, a, cmdline, initrd_addr, initrd_size)
     // The ACPI tables, and the RSDP's address in the zero page's
@@ -306,8 +377,12 @@ fn boot_guest(io: Io, a: Allocator, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory
         a.push(&cpus, vcpu)
         id = id + 1
     }
-    io.eprint("[vmm] kernel ", kernel, ": ", @len(image), " bytes, entry ", loaded.entry, ", ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB")
-    io.eprint("[vmm] cmdline: ", cmdline)
+    if (lg.on(log.INFO)) {
+        io.eprint(lg.tag(log.INFO), "[vmm] kernel ", kernel, ": ", @len(image), " bytes, entry ", loaded.entry, ", ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB")
+    }
+    if (lg.on(log.INFO)) {
+        io.eprint(lg.tag(log.INFO), "[vmm] cmdline: ", cmdline)
+    }
 
 }
 
@@ -326,7 +401,7 @@ fn guest_memory(a: Allocator, vm: kvm.Vm, size: i64, snap: Buf(u8), snap_mem: st
 // its state; no kernel loaded, as all of it is in the memory.
 // start: when run began, before the memory was mapped, so that the time it
 // says covers the whole restore.
-fn restore_guest(io: Io, a: Allocator, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), snap: Buf(u8), snap_mem: str, vcpus: i64, start: i64) !void {
+fn restore_guest(io: Io, a: Allocator, lg: log.Log, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), snap: Buf(u8), snap_mem: str, vcpus: i64, start: i64) !void {
     try snapshot.restore_vm(a, vm, snap[0..])
     var id = 0
     while (id < vcpus) {
@@ -341,7 +416,9 @@ fn restore_guest(io: Io, a: Allocator, vm: kvm.Vm, mem: kvm.GuestMemory, inout c
         try snapshot.restore_vcpu(a, cpus[id], snap[0..], @as(u64, id))
         id = id + 1
     }
-    io.eprint("[vmm] restored from a snapshot in ", (time.monotonic() - start) / 1000000, " ms: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, memory mapped from ", snap_mem)
+    if (lg.on(log.INFO)) {
+        io.eprint(lg.tag(log.INFO), "[vmm] restored from a snapshot in ", (time.monotonic() - start) / 1000000, " ms: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, memory mapped from ", snap_mem)
+    }
 }
 
 // A balloon device as configured (PUT /balloon): there, whether the guest
@@ -374,6 +451,29 @@ const Limits = owned struct {
     }
 }
 
+// What the VMM reports, and where (PUT /logger, /metrics): which of its
+// messages to write, the metrics file (none when ""), and the drives' and
+// interfaces' ids, for the metrics' names.
+const Report = owned struct {
+    lg: log.Log
+    metrics_path: str
+    drive_ids: Buf(str)
+    iface_ids: Buf(str)
+
+    fn none() Report {
+        return Report{ .lg = log.default(), .metrics_path = "", .drive_ids = Buf(str).empty, .iface_ids = Buf(str).empty }
+    }
+
+    fn deinit(sink self: Report, a: Allocator) void {
+        a.free(self.drive_ids)
+        a.free(self.iface_ids)
+        @forget(self)
+    }
+}
+
+// Metrics every minute, as Firecracker writes them.
+const METRICS_MS = 60000
+
 fn rates_at(r: Buf(limiter.Rates), i: i64) limiter.Rates {
     if (i < @len(r)) {
         return r[i]
@@ -395,7 +495,7 @@ const Opened = struct {
     nets: Buf(vnet.NetDevice)
 }
 
-fn open_devices(io: Io, a: Allocator, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64)) !Opened {
+fn open_devices(io: Io, a: Allocator, lg: log.Log, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64)) !Opened {
     var blks = Buf(virtio.Blk).empty
     errdefer close_blks(a, blks)
     var d = 0
@@ -405,7 +505,9 @@ fn open_devices(io: Io, a: Allocator, drives: Buf(str), read_only: Buf(bool), ta
         if (read_only[d]) {
             mode = ", read-only"
         }
-        io.eprint("[vmm] drive ", drives[d], ": ", blk.disk.size, " bytes, /dev/vd", letter(d), mode)
+        if (lg.on(log.INFO)) {
+            io.eprint(lg.tag(log.INFO), "[vmm] drive ", drives[d], ": ", blk.disk.size, " bytes, /dev/vd", letter(d), mode)
+        }
         a.push(&blks, blk)
         d = d + 1
     }
@@ -414,7 +516,9 @@ fn open_devices(io: Io, a: Allocator, drives: Buf(str), read_only: Buf(bool), ta
     var t = 0
     while (t < @len(taps)) {
         a.push(&nets, vnet.NetDevice.init(try kvm.open_tap(a, taps[t]), macs[t], @len(drives) + t))
-        io.eprint("[vmm] tap ", taps[t], ": eth", t)
+        if (lg.on(log.INFO)) {
+            io.eprint(lg.tag(log.INFO), "[vmm] tap ", taps[t], ": eth", t)
+        }
         t = t + 1
     }
     return Opened{ .blks = blks, .nets = nets }
@@ -499,6 +603,9 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     // Their rate limiters: each drive's, each interface's each way.
     const lims = Limits{ .drives = cfg.drive_rates(a), .rx = cfg.iface_rates(a, true), .tx = cfg.iface_rates(a, false) }
     defer lims.deinit(a)
+    // The log and metrics as configured, and the ids the metrics name.
+    const report = Report{ .lg = cfg.log, .metrics_path = a.leak(cfg.metrics_path), .drive_ids = cfg.drive_ids(a), .iface_ids = cfg.iface_ids(a) }
+    defer report.deinit(a)
     const mem_size = cfg.mem_mib * api.MIB
     const vcpus = cfg.vcpus
     const cfg_restoring = cfg.restoring
@@ -532,7 +639,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
         snap_mem = snap_mem_path
     }
     defer a.free(snap)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, lims, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume)
 }
 
 fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str) !void {
@@ -557,7 +664,9 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     defer unused.deinit(a)
     const lims = Limits{ .drives = Buf(limiter.Rates).empty, .rx = Buf(limiter.Rates).empty, .tx = Buf(limiter.Rates).empty }
     defer lims.deinit(a)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, lims, vcpus, MEM_SIZE, cmdline, none, "", true)
+    const report = Report.none()
+    defer report.deinit(a)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
@@ -568,16 +677,16 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // read-only; taps and macs: the network interfaces' TAP devices and MACs.
 // Then vsock and the balloon (bcfg, its state shared with the API thread
 // in blink). They take the slots in that order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, lims: Limits, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool) !void {
     const start = time.monotonic()
     const mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
 
     var cpus = Buf(kvm.Vcpu).empty
     defer a.free(cpus)
     if (@len(snap) == 0) {
-        try boot_guest(io, a, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path) + balloon_count(bcfg), vcpus, cmdline)
+        try boot_guest(io, a, rep.lg, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path) + balloon_count(bcfg), vcpus, cmdline)
     } else {
-        try restore_guest(io, a, vm, mem, &cpus, snap, snap_mem, vcpus, start)
+        try restore_guest(io, a, rep.lg, vm, mem, &cpus, snap, snap_mem, vcpus, start)
     }
 
     // The input thread keeps its own copy of the terminal's settings, to
@@ -598,13 +707,15 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
         bound = vsock_path
         vwake = try kvm.make_pipe(a)
         kvm.set_nonblock(vwake.w)
-        io.eprint("[vmm] vsock: guest CID ", vsock_cid, ", ", vsock_path)
+        if (rep.lg.on(log.INFO)) {
+            io.eprint(rep.lg.tag(log.INFO), "[vmm] vsock: guest CID ", vsock_cid, ", ", vsock_path)
+        }
     }
     // Until the muxer has them (nothing fails after open_devices).
     errdefer kvm.close_file(listener)
     errdefer kvm.close_file(vwake.r)
     errdefer kvm.close_file(vwake.w)
-    var opened = try open_devices(io, a, drives, read_only, taps, macs)
+    var opened = try open_devices(io, a, rep.lg, drives, read_only, taps, macs)
     // Past here nothing fails: the devices, and the channels and Atomics
     // made from here, go to the vCPU threads.
     // Each network interface's frames from its TAP device come on a
@@ -647,9 +758,11 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     // Whether the guest has the UART's received-data interrupt on: set by
     // the vCPU threads, read by the input thread before it raises IRQ 4.
     const rx_on = threads.atomic(0)
-    threads.spawn(input.run, rx.sender(), rx_on.clone(), io, a, vm, a.concat(saved, "")).detach()
+    threads.spawn(input.run, rx.sender(), rx_on.clone(), io, a, vm, a.concat(saved, ""), rep.lg).detach()
     if (live) {
-        io.eprint("[vmm] the console takes the keyboard: ^A x stops")
+        if (rep.lg.on(log.INFO)) {
+            io.eprint(rep.lg.tag(log.INFO), "[vmm] the console takes the keyboard: ^A x stops")
+        }
     }
 
     // The devices, in a channel the vCPU threads take them from, one exit
@@ -695,10 +808,12 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
         waits.close()
         b = b + 1
     }
-    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, balloons, timers, live, rx, rx_on, keys.clone(), kbd_on.clone())
+    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, balloons, timers, rep.lg, live, rx, rx_on, keys.clone(), kbd_on.clone())
     if (@len(snap) > 0) {
         d.restore(a, snap[0..]) catch |e| {
-            io.eprint("[vmm] the snapshot's devices could not be restored: ", @errorName(e))
+            if (rep.lg.on(log.ERROR)) {
+                io.eprint(rep.lg.tag(log.ERROR), "[vmm] the snapshot's devices could not be restored: ", @errorName(e))
+            }
             d.deinit(a)
             return e
         }
@@ -727,7 +842,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     var i = 0
     while (i < @len(cpus)) {
         const p = devices.Pausing.init(tids.sender(), acks.sender(), resumes.clone(), paused.clone(), stopped == 1)
-        threads.spawn(devices.run_vcpu, turns.clone(), turns.sender(), ends.sender(), p, io, a, cpus[i], start).detach()
+        threads.spawn(devices.run_vcpu, turns.clone(), turns.sender(), ends.sender(), p, io, a, cpus[i], start, rep.lg).detach()
         i = i + 1
     }
     var ids = Buf(i64).empty
@@ -738,7 +853,16 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
         }
         a.push(&ids, tid)
     }
-    const end = steer(a, k, vm, cpus, mem, turns, give, cmds, replies, ends, acks, wake, paused, ids, stopped == 1)
+    // The metrics file (PUT /metrics), opened as Firecracker opens it.
+    var mfd: i32 = -1
+    if (@len(rep.metrics_path) > 0) {
+        mfd = kvm.open_append(a, rep.metrics_path) catch -1
+        if (mfd < 0 and rep.lg.on(log.ERROR)) {
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] the metrics file ", rep.metrics_path, " cannot be opened")
+        }
+    }
+    defer kvm.close_file(mfd)
+    const end = steer(a, k, vm, cpus, mem, turns, give, cmds, replies, ends, acks, wake, paused, ids, stopped == 1, mfd, rep)
     // The devices left in their channel when no vCPU thread ended the
     // machine with them (steer gave up): freed, not closed on.
     if (turns.recv_timeout(0)) |left| {

@@ -161,6 +161,11 @@ fn play(io: Io, a: Allocator, threads: Threads, inout b: balloon.Balloon, mem: k
     defer a.free(s2)
     io.print("  filled anew: ", s2)
 
+    // What it counted for the metrics: an inflate and a deflate chain, two
+    // statistics buffers; taken, they start again from 0.
+    const counted = b.take_metrics()
+    io.print("metrics: inflate ", counted.v[0], ", deflate ", counted.v[1], ", stats updates ", counted.v[2], "; taken again: ", b.take_metrics().v[0])
+
     io.print("saved for a snapshot, the statistics buffer held:")
     var saved = Buf(u8).empty
     defer a.free(saved)

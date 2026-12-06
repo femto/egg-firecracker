@@ -20,6 +20,8 @@ const i8042 = @import("i8042.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
 const limiter = @import("limiter.egg")
+const metrics = @import("metrics.egg")
+const log = @import("log.egg")
 
 const CMOS_DATA = 0x71
 
@@ -75,7 +77,12 @@ const Devices = owned struct {
     // What the guest wrote to the console, up to its newline.
     line: Buf(u8)
     live: bool
+    // Which of its messages to write, and how (PUT /logger).
+    lg: log.Log
     exits: i64
+    // The vCPUs' exits since the metrics were last written
+    // (metrics.VCPU_*).
+    vcpu_m: metrics.Counters
     // Standard input (input.egg), and whether the guest has the UART's
     // received-data interrupt on, for the input thread.
     rx: Receiver(u8)
@@ -85,8 +92,8 @@ const Devices = owned struct {
     keys: Atomic
     kbd_on: Atomic
 
-    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), sink vsocks: Buf(vsock.Vsock), sink balloons: Buf(balloon.Balloon), sink timers: Buf(limiter.Timer), live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
-        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .vsocks = vsocks, .balloons = balloons, .timers = timers, .line = Buf(u8).empty, .live = live, .exits = 0, .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
+    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), sink vsocks: Buf(vsock.Vsock), sink balloons: Buf(balloon.Balloon), sink timers: Buf(limiter.Timer), lg: log.Log, live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
+        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .vsocks = vsocks, .balloons = balloons, .timers = timers, .line = Buf(u8).empty, .live = live, .lg = lg, .exits = 0, .vcpu_m = metrics.zero(), .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
     }
 
     // A snapshot's device state (state.egg) onto these devices, made as the
@@ -219,6 +226,15 @@ const Devices = owned struct {
     fn exit(inout self: Devices, io: Io, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit) !i64 {
         self.exits = self.exits + 1
         if (exit.reason == kvm.EXIT_IO and exit.write) {
+            self.vcpu_m.add(metrics.VCPU_IO_OUT, 1)
+        } else if (exit.reason == kvm.EXIT_IO) {
+            self.vcpu_m.add(metrics.VCPU_IO_IN, 1)
+        } else if (exit.reason == kvm.EXIT_MMIO and exit.write) {
+            self.vcpu_m.add(metrics.VCPU_MMIO_WRITE, 1)
+        } else if (exit.reason == kvm.EXIT_MMIO) {
+            self.vcpu_m.add(metrics.VCPU_MMIO_READ, 1)
+        }
+        if (exit.reason == kvm.EXIT_IO and exit.write) {
             if (serial.Serial.owns(exit.port)) {
                 try console.out(io, a, &self.uart, &self.line, vcpu, exit, self.live)
                 if (self.uart.rx_irq_on()) {
@@ -317,7 +333,9 @@ const Devices = owned struct {
         if (exit.reason == kvm.EXIT_HLT) {
             return HALTED
         }
-        io.eprint("[vmm] exit reason ", exit.reason, ", detail ", exit.detail)
+        if (self.lg.on(log.ERROR)) {
+            io.eprint(self.lg.tag(log.ERROR), "[vmm] exit reason ", exit.reason, ", detail ", exit.detail)
+        }
         return UNEXPECTED
     }
 
@@ -363,6 +381,68 @@ const Devices = owned struct {
         if (self.nets[i].take_irq()) {
             try self.vm.irq_pulse(a, self.nets[i].irq)
         }
+    }
+
+    // The metrics line (metrics.egg), from the main thread: the time
+    // (utc_ms), then each group, the drives' and the interfaces' totals and
+    // each by its id (drive_ids in the drives' order, iface_ids), the
+    // vCPUs', vsock's and the balloon's; every counter cleared after.
+    fn metrics(inout self: Devices, a: Allocator, inout out: Buf(u8), drive_ids: Buf(str), iface_ids: Buf(str), utc_ms: i64) void {
+        a.append_str(&out, "{\"utc_timestamp_ms\": ")
+        a.append_int(&out, utc_ms)
+        var total = metrics.zero()
+        var i = 0
+        while (i < @len(self.blks)) {
+            total = metrics.sum(total, self.blks[i].m)
+            i = i + 1
+        }
+        metrics.group(a, &out, "block", metrics.BLOCK_NAMES, total)
+        i = 0
+        while (i < @len(self.blks)) {
+            var name = a.concat("block_", "")
+            if (i < @len(drive_ids)) {
+                a.append_str(&name, drive_ids[i])
+            } else {
+                a.append_int(&name, i)
+            }
+            metrics.group(a, &out, name, metrics.BLOCK_NAMES, self.blks[i].m)
+            a.free(name)
+            self.blks[i].m = metrics.zero()
+            i = i + 1
+        }
+        total = metrics.zero()
+        i = 0
+        while (i < @len(self.nets)) {
+            total = metrics.sum(total, self.nets[i].m)
+            i = i + 1
+        }
+        metrics.group(a, &out, "net", metrics.NET_NAMES, total)
+        i = 0
+        while (i < @len(self.nets)) {
+            var name = a.concat("net_", "")
+            if (i < @len(iface_ids)) {
+                a.append_str(&name, iface_ids[i])
+            } else {
+                a.append_int(&name, i)
+            }
+            metrics.group(a, &out, name, metrics.NET_NAMES, self.nets[i].m)
+            a.free(name)
+            self.nets[i].m = metrics.zero()
+            i = i + 1
+        }
+        metrics.group(a, &out, "vcpu", metrics.VCPU_NAMES, self.vcpu_m)
+        self.vcpu_m = metrics.zero()
+        i = 0
+        while (i < @len(self.vsocks)) {
+            metrics.group(a, &out, "vsock", metrics.VSOCK_NAMES, self.vsocks[i].take_metrics())
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(self.balloons)) {
+            metrics.group(a, &out, "balloon", metrics.BALLOON_NAMES, self.balloons[i].take_metrics())
+            i = i + 1
+        }
+        a.append_str(&out, "}\n")
     }
 
     // New rate limiters (PATCH), from the main thread: drive index's
@@ -437,7 +517,7 @@ const Pausing = owned struct {
 // (no other exit is handled after it), says why, and sends what ended it on
 // ends, for the main thread to return. A kick (pausing) takes it out of
 // KVM_RUN with no exit to handle.
-fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends: Sender(i64), sink p: Pausing, io: Io, a: Allocator, vcpu: kvm.Vcpu, start: i64) void {
+fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends: Sender(i64), sink p: Pausing, io: Io, a: Allocator, vcpu: kvm.Vcpu, start: i64, lg: log.Log) void {
     defer take.close()
     defer give.close()
     defer ends.close()
@@ -447,7 +527,9 @@ fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends:
     const tid = kvm.block_kick(a)
     var ok = tid > 0
     vcpu.unblock_kick_in_run(a) catch {
-        io.eprint("[vmm] KVM_SET_SIGNAL_MASK failed: the vCPUs cannot be paused")
+        if (lg.on(log.WARN)) {
+            io.eprint(lg.tag(log.WARN), "[vmm] KVM_SET_SIGNAL_MASK failed: the vCPUs cannot be paused")
+        }
         ok = false
     }
     if (ok) {
@@ -501,12 +583,16 @@ fn run_vcpu(sink take: Receiver(Devices), sink give: Sender(Devices), sink ends:
         if (exit.reason != RUN_FAILED) {
             end = handle(&d, io, a, vcpu, exit)
         } else {
-            io.eprint("[vmm] KVM_RUN failed")
+            if (lg.on(log.ERROR)) {
+                io.eprint(lg.tag(log.ERROR), "[vmm] KVM_RUN failed")
+            }
         }
         if (end != GOES_ON) {
             console.flush(io, a, &d.line)
             const ms = (time.monotonic() - start) / 1000000
-            io.eprint("[vmm] ", why(end), " after ", ms, " ms and ", d.exits, " VM exits")
+            if (lg.on(log.INFO)) {
+                io.eprint(lg.tag(log.INFO), "[vmm] ", why(end), " after ", ms, " ms and ", d.exits, " VM exits")
+            }
             d.deinit(a)
             ends.send(end)
             return
@@ -544,7 +630,9 @@ fn moved_on(a: Allocator, vcpu: kvm.Vcpu) bool {
 
 fn handle(inout d: Devices, io: Io, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit) i64 {
     return d.exit(io, a, vcpu, exit) catch |e| {
-        io.eprint("[vmm] exit ", exit.reason, " at port ", exit.port, " addr ", exit.addr, ": ", @errorName(e))
+        if (d.lg.on(log.ERROR)) {
+            io.eprint(d.lg.tag(log.ERROR), "[vmm] exit ", exit.reason, " at port ", exit.port, " addr ", exit.addr, ": ", @errorName(e))
+        }
         return FAILED
     }
 }
