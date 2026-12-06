@@ -301,6 +301,44 @@ PUT /snapshot/create -> 400 {"fault_message": "The microVM must be paused for a 
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "track_dirty_pages must be a boolean."}
   (0 bytes wait for more)
+GET /mmds -> 200 {}
+  (0 bytes wait for more)
+PUT /network-interfaces/eth0 -> 204 
+  (0 bytes wait for more)
+PUT /mmds/config -> 400 {"fault_message": "network_interfaces is required."}
+  (0 bytes wait for more)
+PUT /mmds/config -> 400 {"fault_message": "network_interfaces must name at least one interface."}
+  (0 bytes wait for more)
+PUT /mmds/config -> 400 {"fault_message": "network_interfaces names an interface that is not configured."}
+  (0 bytes wait for more)
+PUT /mmds/config -> 400 {"fault_message": "network_interfaces must be a list of strings."}
+  (0 bytes wait for more)
+PUT /mmds/config -> 400 {"fault_message": "version must be V1 or V2."}
+  (0 bytes wait for more)
+PUT /mmds/config -> 400 {"fault_message": "ipv4_address must be a link-local address, 169.254.x.y."}
+  (0 bytes wait for more)
+PUT /mmds/config -> 204 
+  (0 bytes wait for more)
+mmds config: V2 true, address 2852039170 (169.254.170.2 is 2852039170), eth0 on true
+PUT /mmds -> 400 {"fault_message": "The request body is not one JSON object."}
+  (0 bytes wait for more)
+PUT /mmds -> 204 
+  (0 bytes wait for more)
+PATCH /mmds -> 204 
+  (0 bytes wait for more)
+GET /mmds -> 200 {"latest": {"meta-data": {"ami-id": "ami-1", "zone": "z1"}}}
+  (0 bytes wait for more)
+DELETE /mmds -> 400 {"fault_message": "Invalid request method for this path."}
+  (0 bytes wait for more)
+PUT /boot-source -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 204 
+  (0 bytes wait for more)
+PUT /mmds/config -> 400 {"fault_message": "The requested operation is not supported after starting the microVM."}
+  (0 bytes wait for more)
+PATCH /mmds -> 204 
+  (0 bytes wait for more)
+PATCH /mmds running: to carry out 6 (MMDS 6)
 PUT /actions -> 400 {"fault_message": "No metrics file is configured: PUT /metrics first."}
   (0 bytes wait for more)
 PUT /logger -> 400 {"fault_message": "log_path is required."}

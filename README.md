@@ -130,11 +130,11 @@ From the host, `ssh -i ubuntu-24.04.id_rsa root@172.16.0.2` logs in.
 With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
-`/machine-config`, `/vsock`, `/balloon`, `/logger`, `/metrics` and `/actions` with `InstanceStart`, `SendCtrlAltDel` or `FlushMetrics`,
-`PATCH /vm`, `/balloon`, `/balloon/statistics`, `/drives/{id}` and
-`/network-interfaces/{id}`, `PUT /snapshot/create`,
+`/machine-config`, `/vsock`, `/balloon`, `/logger`, `/metrics`, `/mmds/config`, `/mmds` and `/actions` with `InstanceStart`, `SendCtrlAltDel` or `FlushMetrics`,
+`PATCH /vm`, `/balloon`, `/balloon/statistics`, `/drives/{id}`,
+`/network-interfaces/{id}` and `/mmds`, `PUT /snapshot/create`,
 `PUT /snapshot/load`, and `GET /`, `/machine-config`, `/balloon` and
-`/balloon/statistics`,
+`/balloon/statistics` and `/mmds`,
 answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces, vsock and balloon, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
 While the guest runs the API still answers, and refuses configuration
@@ -377,6 +377,25 @@ them between exits to write the line and clear the counters, as it does
 for a snapshot. On Omarchy, a FlushMetrics after the guest read 20 MiB
 from a second drive gives `block_data` 20971520 `read_bytes`.
 
+The microVM metadata service (MMDS) is Firecracker's too
+(`src/mmds.egg`): `PUT /mmds/config` names the network interfaces it
+answers on, its version (V1, or V2 with session tokens) and its
+link-local address (169.254.169.254 by default), and `PUT /mmds` and
+`PATCH /mmds` (a JSON merge patch) set its JSON store at any time, a
+running guest's through the main thread. On those interfaces, a frame
+the guest sends to that address never reaches the TAP device: the VMM
+answers ARP for it, and runs a small TCP stack and HTTP server of its
+own for port 80, its frames going into the guest's receive buffers ahead
+of the TAP's. `GET /a/b` walks the store: a string comes back as it
+is, an object as its keys one per line (`/` after an object's), and any
+value as JSON with `Accept: application/json`. V2 wants a token from
+`PUT /latest/api/token` (`X-metadata-token-ttl-seconds`, refused with
+`X-Forwarded-For`) in each GET's `X-metadata-token`. On Omarchy, Ubuntu's
+curl, after `ip route add 169.254.169.254 dev eth0`, is refused without a
+token (401), gets one, reads the AMI id, the keys, the meta-data as JSON
+and a two-line user-data, and after a `PATCH /mmds` from the host reads
+the new value; the guest's other traffic goes on to the TAP as before.
+
 ## Running
 
 Needs x86_64 Linux with KVM (`/dev/kvm` readable and writable) and a C
@@ -394,7 +413,7 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
 device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.

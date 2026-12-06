@@ -16,6 +16,9 @@
 //                                      SendCtrlAltDel, FlushMetrics
 //     PUT /logger                      log_path, level, show_level
 //     PUT /metrics                     metrics_path
+//     PUT /mmds/config                 network_interfaces, version (V1,
+//                                      V2), ipv4_address (before the start)
+//     PUT, PATCH, GET /mmds            the metadata store (any time)
 //     PUT /vsock                       guest_cid, uds_path
 //     PUT /balloon                     amount_mib, deflate_on_oom,
 //                                      stats_polling_interval_s
@@ -45,6 +48,7 @@ const snapshot = @import("snapshot.egg")
 const virtio = @import("virtio.egg")
 const balloon = @import("balloon.egg")
 const limiter = @import("limiter.egg")
+const mmds = @import("mmds.egg")
 const log = @import("log.egg")
 const vsock = @import("vsock.egg")
 
@@ -95,6 +99,8 @@ const Iface = struct {
     mac: u64
     rx: limiter.Rates
     tx: limiter.Rates
+    // The metadata service answers on it (PUT /mmds/config).
+    mmds: bool
 }
 
 // What a guest is to be: built by the requests, read when it starts.
@@ -161,9 +167,15 @@ const Config = owned struct {
     log_want: log.Log
     // The metrics file (PUT /metrics), none while empty.
     metrics_path: Buf(u8)
+    // The metadata service (PUT /mmds/config): V2 (tokens) or V1, its
+    // address; its store (PUT, PATCH /mmds), a JSON object ({} while
+    // empty: mmds_text).
+    mmds_v2: bool
+    mmds_ip: u64
+    mmds_store: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -181,6 +193,7 @@ const Config = owned struct {
         a.free(self.log_path)
         a.free(self.log_want_path)
         a.free(self.metrics_path)
+        a.free(self.mmds_store)
         @forget(self)
     }
 
@@ -372,6 +385,7 @@ const RESUME = 2
 const SNAPSHOT = 3
 const RATES = 4
 const FLUSH = 5
+const MMDS = 6
 
 // One of them, with a snapshot's files.
 // RATES: new rate limiters for a device (Config's rates_ fields).
@@ -387,9 +401,11 @@ const Command = owned struct {
     tx: limiter.Rates
     // SNAPSHOT: only the pages written since the last.
     diff: bool
+    // MMDS: the new store.
+    data: Buf(u8)
 
     fn init(a: Allocator, kind: i64, state_path: []u8, mem_path: []u8) Command {
-        return Command{ .kind = kind, .state_path = a.concat(state_path, ""), .mem_path = a.concat(mem_path, ""), .diff = false, .target = 0, .index = 0, .set_rx = false, .rx = limiter.no_rates(), .set_tx = false, .tx = limiter.no_rates() }
+        return Command{ .kind = kind, .state_path = a.concat(state_path, ""), .mem_path = a.concat(mem_path, ""), .diff = false, .data = Buf(u8).empty, .target = 0, .index = 0, .set_rx = false, .rx = limiter.no_rates(), .set_tx = false, .tx = limiter.no_rates() }
     }
 
     // What cfg asks of the main thread.
@@ -402,12 +418,16 @@ const Command = owned struct {
         c.set_tx = cfg.rates_set_tx
         c.tx = cfg.rates_tx
         c.diff = cfg.snap_diff
+        if (cfg.want == MMDS) {
+            a.append_str(&c.data, mmds_text(cfg))
+        }
         return c
     }
 
     fn deinit(sink self: Command, a: Allocator) void {
         a.free(self.state_path)
         a.free(self.mem_path)
+        a.free(self.data)
         @forget(self)
     }
 }
@@ -623,6 +643,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     }
     if (m == "PUT" and p == "/snapshot/load") {
         return snapshot_load(a, &cfg, req.body)
+    }
+    if (p == "/mmds" or p == "/mmds/config") {
+        return mmds_request(a, &cfg, m, p, req.body)
     }
     if (m == "PUT" and (p == "/logger" or p == "/metrics")) {
         if (!json.check(req.body)) {
@@ -856,13 +879,173 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
     if (at < 0 and cfg.full()) {
         return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
     }
-    const f = Iface{ .id = a.concat(iface_id, ""), .tap = a.concat(tap, ""), .mac = mac, .rx = rx, .tx = tx }
+    const f = Iface{ .id = a.concat(iface_id, ""), .tap = a.concat(tap, ""), .mac = mac, .rx = rx, .tx = tx, .mmds = false }
     if (at >= 0) {
         a.free(@replace(&cfg.ifaces[at], f))
     } else {
         a.push(&cfg.ifaces, f)
     }
     return done()
+}
+
+// /mmds/config and /mmds, as Firecracker serves them: the config (PUT,
+// before the start) names the interfaces the metadata service answers on,
+// its version and address; the store, a JSON object of at most
+// MMDS_STORE_MAX bytes, is PUT whole or PATCHed (a JSON merge patch) at
+// any time, the running guest's reaching the devices through the main
+// thread (MMDS) before the answer; GET gives it back.
+fn mmds_request(a: Allocator, inout cfg: Config, m: []u8, p: []u8, body: []u8) Reply {
+    if (p == "/mmds" and m == "GET") {
+        return Reply{ .status = 200, .body = a.concat(mmds_text(cfg), "") }
+    }
+    if ((p == "/mmds" and m != "PUT" and m != "PATCH") or (p == "/mmds/config" and m != "PUT")) {
+        return fault(a, "Invalid request method for this path.")
+    }
+    if (!json.check(body)) {
+        return fault(a, "The request body is not one JSON object.")
+    }
+    if (p == "/mmds/config") {
+        if (m != "PUT") {
+            return fault(a, "Invalid request method for /mmds/config.")
+        }
+        if (cfg.started) {
+            return fault(a, "The requested operation is not supported after starting the microVM.")
+        }
+        return mmds_config(a, &cfg, body)
+    }
+    if (m != "PUT" and m != "PATCH") {
+        return fault(a, "Invalid request method for /mmds.")
+    }
+    var store = Buf(u8).empty
+    defer a.free(store)
+    if (m == "PUT") {
+        a.append_str(&store, body)
+    } else {
+        mmds.merge(a, mmds_text(cfg), body, &store)
+    }
+    if (@len(store) > MMDS_STORE_MAX) {
+        return fault(a, "The metadata store is at most 51200 bytes.")
+    }
+    set(a, &cfg.mmds_store, store)
+    if (cfg.started) {
+        cfg.want = MMDS
+    }
+    return done()
+}
+
+const MMDS_STORE_MAX = 51200
+
+fn mmds_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    if (!json.only(body, "network_interfaces version ipv4_address")) {
+        return fault(a, "The MMDS config takes network_interfaces, version and ipv4_address, each once.")
+    }
+    const ids = (json.string_list(a, body, "network_interfaces") catch {
+        return fault(a, "network_interfaces must be a list of strings.")
+    }) orelse {
+        return fault(a, "network_interfaces is required.")
+    }
+    defer a.free(ids)
+    if (@len(ids) == 0) {
+        return fault(a, "network_interfaces must name at least one interface.")
+    }
+    const version = (json.string(a, body, "version") catch {
+        return fault(a, "version must be a string.")
+    }) orelse a.concat("V1", "")
+    defer a.free(version)
+    if (version != "V1" and version != "V2") {
+        return fault(a, "version must be V1 or V2.")
+    }
+    const addr = (json.string(a, body, "ipv4_address") catch {
+        return fault(a, "ipv4_address must be a string.")
+    }) orelse a.concat("169.254.169.254", "")
+    defer a.free(addr)
+    const ip = parse_ip(addr[0..])
+    if (ip < 0 or (ip >> 16) != 0xa9fe) {
+        return fault(a, "ipv4_address must be a link-local address, 169.254.x.y.")
+    }
+    var k = 0
+    while (k < @len(ids)) {
+        var found = false
+        var j = 0
+        while (j < @len(cfg.ifaces)) {
+            if (cfg.ifaces[j].id == ids[k]) {
+                found = true
+            }
+            j = j + 1
+        }
+        if (!found) {
+            return fault(a, "network_interfaces names an interface that is not configured.")
+        }
+        k = k + 1
+    }
+    var j = 0
+    while (j < @len(cfg.ifaces)) {
+        var on = false
+        k = 0
+        while (k < @len(ids)) {
+            if (cfg.ifaces[j].id == ids[k]) {
+                on = true
+            }
+            k = k + 1
+        }
+        cfg.ifaces[j].mmds = on
+        j = j + 1
+    }
+    cfg.mmds_v2 = version == "V2"
+    cfg.mmds_ip = @as(u64, ip)
+    return done()
+}
+
+// "a.b.c.d" as a number; -1 for anything else.
+fn parse_ip(t: []u8) i64 {
+    var v: i64 = 0
+    var part: i64 = -1
+    var parts = 0
+    var i = 0
+    while (i <= @len(t)) {
+        if (i == @len(t) or t[i] == '.') {
+            if (part < 0 or part > 255) {
+                return -1
+            }
+            v = v * 256 + part
+            parts = parts + 1
+            part = -1
+        } else if (t[i] >= '0' and t[i] <= '9') {
+            if (part < 0) {
+                part = 0
+            }
+            part = part * 10 + @as(i64, t[i] - '0')
+            if (part > 255) {
+                return -1
+            }
+        } else {
+            return -1
+        }
+        i = i + 1
+    }
+    if (parts != 4) {
+        return -1
+    }
+    return v
+}
+
+// The metadata store as text: {} while none was PUT.
+fn mmds_text(cfg: Config) []u8 {
+    if (@len(cfg.mmds_store) == 0) {
+        return "{}"
+    }
+    return cfg.mmds_store[0..]
+}
+
+// Which interfaces the metadata service answers on, in order.
+fn mmds_ifaces_of(cfg: Config, a: Allocator) Buf(bool) {
+    var out = Buf(bool).empty
+    var i = 0
+    while (i < @len(cfg.ifaces)) {
+        a.push(&out, cfg.ifaces[i].mmds)
+        i = i + 1
+    }
+    return out
 }
 
 // PUT /logger, before the start: log_path, a file or FIFO that is there

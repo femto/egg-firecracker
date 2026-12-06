@@ -429,6 +429,32 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &df, "PUT", "/snapshot/create", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\", \"snapshot_type\": \"Diff\"}")
     one(io, a, &df, "PUT", "/snapshot/load", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\", \"track_dirty_pages\": \"yes\"}")
 
+    // The metadata service: its config before the start (interfaces that
+    // are there, V1 or V2, a link-local address); its store PUT, PATCHed
+    // and read at any time, a change to a running one for the main thread.
+    var md = api.Config.init()
+    defer md.deinit(a)
+    one(io, a, &md, "GET", "/mmds", "")
+    one(io, a, &md, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\"}")
+    one(io, a, &md, "PUT", "/mmds/config", "{}")
+    one(io, a, &md, "PUT", "/mmds/config", "{\"network_interfaces\": []}")
+    one(io, a, &md, "PUT", "/mmds/config", "{\"network_interfaces\": [\"eth9\"]}")
+    one(io, a, &md, "PUT", "/mmds/config", "{\"network_interfaces\": \"eth0\"}")
+    one(io, a, &md, "PUT", "/mmds/config", "{\"network_interfaces\": [\"eth0\"], \"version\": \"V3\"}")
+    one(io, a, &md, "PUT", "/mmds/config", "{\"network_interfaces\": [\"eth0\"], \"ipv4_address\": \"10.0.0.1\"}")
+    one(io, a, &md, "PUT", "/mmds/config", "{\"network_interfaces\": [\"eth0\"], \"version\": \"V2\", \"ipv4_address\": \"169.254.170.2\"}")
+    io.print("mmds config: V2 ", md.mmds_v2, ", address ", md.mmds_ip, " (169.254.170.2 is ", 0xa9feaa02, "), eth0 on ", md.ifaces[0].mmds)
+    one(io, a, &md, "PUT", "/mmds", "[1]")
+    one(io, a, &md, "PUT", "/mmds", "{\"latest\": {\"meta-data\": {\"ami-id\": \"ami-1\", \"hostname\": \"h\"}}}")
+    one(io, a, &md, "PATCH", "/mmds", "{\"latest\": {\"meta-data\": {\"hostname\": null, \"zone\": \"z1\"}}}")
+    one(io, a, &md, "GET", "/mmds", "")
+    one(io, a, &md, "DELETE", "/mmds", "")
+    one(io, a, &md, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &md, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &md, "PUT", "/mmds/config", "{\"network_interfaces\": [\"eth0\"]}")
+    one(io, a, &md, "PATCH", "/mmds", "{\"latest\": {\"user-data\": \"#!/bin/sh\"}}")
+    io.print("PATCH /mmds running: to carry out ", md.want, " (MMDS ", api.MMDS, ")")
+
     // The log and metrics files: there already, opened to check; the
     // logger's level and fields checked; FlushMetrics only with a metrics
     // file and a running microVM.
