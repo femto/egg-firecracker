@@ -11,7 +11,10 @@ fn try_args(io: Io, a: Allocator, what: str, words: str) void {
     var i = 0
     while (i <= @len(words)) {
         if (i == @len(words) or words[i] == ' ') {
-            if (i > start) {
+            if (words[start..i] == "''") {
+                // An empty argument.
+                a.push(&argv, "")
+            } else if (i > start) {
                 a.push(&argv, words[start..i])
             }
             start = i + 1
@@ -29,6 +32,11 @@ fn try_args(io: Io, a: Allocator, what: str, words: str) void {
         io.print("  cgroup ", p.cgroup(a), " with ", @len(p.cgroups), " files, first ", p.cgroups[0])
     }
     var k = 0
+    while (k < @len(p.limits)) {
+        io.print("  limit ", k, ": ", p.limits[k])
+        k = k + 1
+    }
+    k = 0
     while (k < @len(p.args)) {
         io.print("  VMM argument ", k, ": ", p.args[k])
         k = k + 1
@@ -39,11 +47,15 @@ fn main(io: Io, a: Allocator) void {
     try_args(io, a, "nothing", "")
     try_args(io, a, "no uid", "--id a1 --exec-file /usr/bin/firecracker --gid 1000")
     try_args(io, a, "uid not a number", "--id a1 --exec-file /usr/bin/firecracker --uid me --gid 1000")
+    try_args(io, a, "uid past 2^32 - 2", "--id a1 --exec-file /usr/bin/firecracker --uid 4294967296 --gid 1000")
+    try_args(io, a, "gid -1 as 2^32 - 1", "--id a1 --exec-file /usr/bin/firecracker --uid 1000 --gid 4294967295")
     try_args(io, a, "id with a slash", "--id a/b --exec-file /usr/bin/firecracker --uid 1000 --gid 1000")
     try_args(io, a, "id too long", "--id 0123456789012345678901234567890123456789012345678901234567890123456789 --exec-file /usr/bin/firecracker --uid 1 --gid 1")
     try_args(io, a, "relative exec file", "--id a1 --exec-file build/firecracker --uid 1000 --gid 1000")
     try_args(io, a, "exec file not firecracker", "--id a1 --exec-file /bin/sh --uid 1000 --gid 1000")
     try_args(io, a, "base dir with ..", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --chroot-base-dir /srv/../etc")
+    try_args(io, a, "empty base dir", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --chroot-base-dir ''")
+    try_args(io, a, "cgroup value empty", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --cgroup memory.max=")
     try_args(io, a, "cgroups v1", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --cgroup-version 1")
     try_args(io, a, "cgroup file without a controller", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --cgroup max=5")
     try_args(io, a, "cgroup file with a slash", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --cgroup ../memory.max=5")

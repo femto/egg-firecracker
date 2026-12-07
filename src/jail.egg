@@ -28,6 +28,7 @@ const DEFAULT_BASE = "/srv/jailer"
 const DEFAULT_PARENT = "firecracker"
 const CGROUP_ROOT = "/sys/fs/cgroup"
 const ID_MAX = 64
+const ID_LAST: i64 = 4294967294
 const RLIMIT_FSIZE: i64 = 1
 const RLIMIT_NOFILE: i64 = 7
 
@@ -150,13 +151,18 @@ fn check(p: Plan) str {
     if (@len(p.id) == 0 or @len(p.exec) == 0 or p.uid < 0 or p.gid < 0) {
         return "--id, --exec-file, --uid and --gid are required, the uid and gid numbers"
     }
+    // The kernel's ids are 32 bits, and (uid_t)-1 means "unchanged": one
+    // past them would be cut down, to root.
+    if (p.uid > ID_LAST or p.gid > ID_LAST) {
+        return "--uid and --gid: from 0 to 4294967294"
+    }
     if (@len(p.id) > ID_MAX or !id_chars(p.id)) {
         return "--id: 1 to 64 letters, digits and dashes"
     }
     if (p.exec[0] != '/' or index_of(base_name(p.exec), "firecracker") < 0) {
         return "--exec-file: an absolute path, its file name containing \"firecracker\""
     }
-    if (p.base[0] != '/' or index_of(p.base, "..") >= 0) {
+    if (@len(p.base) == 0 or p.base[0] != '/' or index_of(p.base, "..") >= 0) {
         return "--chroot-base-dir: an absolute path, without .."
     }
     if (@len(p.parent) == 0 or index_of(p.parent, "..") >= 0 or p.parent[0] == '/') {
@@ -166,8 +172,8 @@ fn check(p: Plan) str {
     while (i < @len(p.cgroups)) {
         const c = p.cgroups[i]
         const eq = index_of(c, "=")
-        if (eq <= 0 or index_of(c[0..eq], ".") <= 0 or index_of(c[0..eq], "/") >= 0) {
-            return "--cgroup: FILE=VALUE, FILE a controller's (memory.max, cpu.max, ...)"
+        if (eq <= 0 or eq == @len(c) - 1 or index_of(c[0..eq], ".") <= 0 or index_of(c[0..eq], "/") >= 0) {
+            return "--cgroup: FILE=VALUE, FILE a controller's (memory.max, cpu.max, ...), VALUE not empty"
         }
         i = i + 1
     }
@@ -184,15 +190,20 @@ fn check(p: Plan) str {
 }
 
 // The jail set up as p says, and the VMM run in it: only returns, with the
-// step that failed, when one did. In the parent of --new-pid-ns, it
-// returns "" once the VMM has started.
+// step that failed, when one did. With --daemonize or --new-pid-ns it
+// forks, and the parent returns "" once the child has run the VMM, or what
+// failed in the child, which tells it over a pipe that the exec closes.
+//
+// The jail's root and all in it stay root's until the child, inside the
+// jail, is about to give up root: only then is "/" given to the uid, so
+// that no file root works on can be swapped by the uid meanwhile.
 fn run(io: Io, a: Allocator, p: Plan) str {
     const root = p.root(a)
     if (!make_dirs(a, root)) {
         return "the jail's root could not be made"
     }
-    if (kvm.sys_path(a, kvm.SYS_CHOWN, root, p.uid, p.gid) < 0) {
-        return "the jail's root could not be given to the uid and gid"
+    if (symlink_on(a, root)) {
+        return "the jail's path has a symbolic link in it"
     }
     var inside = a.concat(root, "/")
     a.append_str(&inside, p.exec_name)
@@ -203,11 +214,12 @@ fn run(io: Io, a: Allocator, p: Plan) str {
         return "--exec-file could not be read"
     }
     defer a.free(exe)
+    // Made anew (O_EXCL, which no symbolic link passes).
     kvm.write_file(a, target, exe) catch {
         return "the exec file could not be copied into the jail"
     }
-    if (kvm.sys_path(a, kvm.SYS_CHMOD, target, 0x1ed, 0) < 0 or kvm.sys_path(a, kvm.SYS_CHOWN, target, p.uid, p.gid) < 0) {
-        return "the exec file in the jail could not be made the uid's, runnable"
+    if (kvm.sys_path(a, kvm.SYS_CHMOD, target, 0x1ed, 0) < 0) {
+        return "the exec file in the jail could not be made runnable"
     }
     if (@len(p.cgroups) > 0) {
         const why = cgroup(a, p)
@@ -235,45 +247,95 @@ fn run(io: Io, a: Allocator, p: Plan) str {
         }
         kvm.close_file(fd)
     }
-    if (p.daemonize) {
-        if (kvm.sys_n(kvm.SYS_SETSID, 0, 0, 0) < 0) {
-            return "--daemonize: no session of its own"
-        }
-        const null_fd = kvm.open_append(a, "/dev/null") catch -1
-        if (null_fd < 0 or !kvm.dup_onto(null_fd, 0) or !kvm.dup_onto(null_fd, 1) or !kvm.dup_onto(null_fd, 2)) {
-            return "--daemonize: standard input, output and error not on /dev/null"
-        }
-        if (null_fd > 2) {
-            kvm.close_file(null_fd)
-        }
+    if (!p.daemonize and !p.new_pid_ns) {
+        return jail_and_exec(a, root, p)
     }
-    if (p.new_pid_ns) {
-        if (kvm.sys_n(kvm.SYS_UNSHARE, kvm.CLONE_NEWPID, 0, 0) < 0) {
-            return "--new-pid-ns: no PID namespace"
-        }
-        const pid = kvm.sys_n(kvm.SYS_FORK, 0, 0, 0)
-        if (pid < 0) {
-            return "--new-pid-ns: no process in it"
-        }
-        if (pid > 0) {
-            // The parent: the VMM's PID beside the jail's root, and done.
-            var path = a.concat(root[0..@len(root) - 5], "/")
-            a.append_str(&path, p.exec_name)
-            a.append_str(&path, ".pid")
-            const pid_path = a.leak(path)
-            a.free(path)
-            var text = Buf(u8).empty
-            defer a.free(text)
-            a.append_int(&text, pid)
-            kvm.remove_path(a, pid_path)
-            kvm.write_file(a, pid_path, text) catch {
-                return "--new-pid-ns: its PID file could not be written"
-            }
-            // Readable by all, as a PID is no secret.
-            _ = kvm.sys_path(a, kvm.SYS_CHMOD, pid_path, 0x1a4, 0)
-            return ""
-        }
+    if (p.new_pid_ns and kvm.sys_n(kvm.SYS_UNSHARE, kvm.CLONE_NEWPID, 0, 0) < 0) {
+        return "--new-pid-ns: no PID namespace"
     }
+    const tell = kvm.make_pipe(a) catch {
+        return "no pipe to the child"
+    }
+    kvm.set_cloexec(tell.r)
+    kvm.set_cloexec(tell.w)
+    const pid = kvm.sys_n(kvm.SYS_FORK, 0, 0, 0)
+    if (pid < 0) {
+        return "no child process"
+    }
+    if (pid == 0) {
+        // The child: a session of its own (as no group leader, it can
+        // have one), and on into the jail; what fails told the parent.
+        kvm.close_file(tell.r)
+        var why = ""
+        if (p.daemonize) {
+            why = daemonize(a)
+        }
+        if (@len(why) == 0) {
+            why = jail_and_exec(a, root, p)
+        }
+        _ = kvm.write_text(tell.w, why)
+        kvm.exit_status(1)
+        return why
+    }
+    // The parent: the child's word, or nothing once its exec closed the
+    // pipe; then its PID beside the jail's root.
+    kvm.close_file(tell.w)
+    var heard = Buf(u8).empty
+    defer a.free(heard)
+    const chunk = a.alloc(256, @as(u8, 0))
+    defer a.free(chunk)
+    while (true) {
+        const n = kvm.read_fd(tell.r, chunk)
+        if (n <= 0) {
+            break
+        }
+        a.append_str(&heard, chunk[0..n])
+    }
+    kvm.close_file(tell.r)
+    if (@len(heard) > 0) {
+        var msg = a.concat("in the child: ", "")
+        a.append_str(&msg, heard)
+        const m = a.leak(msg)
+        a.free(msg)
+        return m
+    }
+    var path = a.concat(root[0..@len(root) - 5], "/")
+    a.append_str(&path, p.exec_name)
+    a.append_str(&path, ".pid")
+    const pid_path = a.leak(path)
+    a.free(path)
+    var text = Buf(u8).empty
+    defer a.free(text)
+    a.append_int(&text, pid)
+    kvm.remove_path(a, pid_path)
+    kvm.write_file(a, pid_path, text) catch {
+        return "its PID file could not be written"
+    }
+    // Readable by all, as a PID is no secret.
+    _ = kvm.sys_path(a, kvm.SYS_CHMOD, pid_path, 0x1a4, 0)
+    return ""
+}
+
+// A session of its own, and standard input, output and error on
+// /dev/null.
+fn daemonize(a: Allocator) str {
+    if (kvm.sys_n(kvm.SYS_SETSID, 0, 0, 0) < 0) {
+        return "--daemonize: no session of its own"
+    }
+    const null_fd = kvm.open_append(a, "/dev/null") catch -1
+    if (null_fd < 0 or !kvm.dup_onto(null_fd, 0) or !kvm.dup_onto(null_fd, 1) or !kvm.dup_onto(null_fd, 2)) {
+        return "--daemonize: standard input, output and error not on /dev/null"
+    }
+    if (null_fd > 2) {
+        kvm.close_file(null_fd)
+    }
+    return ""
+}
+
+// Into the jail, its devices made, "/" given to the uid, root given up,
+// every descriptor above 2 closed at the exec, and the VMM run: only
+// returns, with what failed, when something did.
+fn jail_and_exec(a: Allocator, root: str, p: Plan) str {
     const why = enter(a, root)
     if (@len(why) > 0) {
         return why
@@ -281,24 +343,49 @@ fn run(io: Io, a: Allocator, p: Plan) str {
     if (!device(a, "/dev/kvm", 10, 232, p) or !device(a, "/dev/net/tun", 10, 200, p) or !device(a, "/dev/urandom", 1, 9, p)) {
         return "the jail's devices could not be made"
     }
+    if (kvm.sys_path(a, kvm.SYS_CHOWN, "/", p.uid, p.gid) < 0) {
+        return "the jail's root could not be given to the uid and gid"
+    }
+    const self_path = a.concat("/", p.exec_name)
+    const exe_path = a.leak(self_path)
+    a.free(self_path)
+    if (kvm.sys_path(a, kvm.SYS_CHOWN, exe_path, p.uid, p.gid) < 0) {
+        return "the exec file could not be given to the uid and gid"
+    }
     if (kvm.sys_n(kvm.SYS_SETGROUPS, 0, 0, 0) < 0 or kvm.sys_n(kvm.SYS_SETGID, p.gid, 0, 0) < 0 or kvm.sys_n(kvm.SYS_SETUID, p.uid, 0, 0) < 0) {
         return "the uid and gid could not be taken"
     }
     var argv = Buf(str).empty
     defer a.free(argv)
     a.push(&argv, p.exec_name)
-    i = 0
+    var i = 0
     while (i < @len(p.args)) {
         a.push(&argv, p.args[i])
         i = i + 1
     }
-    const self_path = a.concat("/", p.exec_name)
-    const exe_path = a.leak(self_path)
-    a.free(self_path)
+    // Nothing the jailer was handed (a host file, a socket) reaches the
+    // VMM: all but standard input, output and error close at the exec.
+    kvm.cloexec_from_3()
     _ = kvm.exec(a, exe_path, argv)
     // Most often a VMM linked against shared libraries, which the jail
     // does not hold.
     return "the exec file could not be run in the jail (is it statically linked? build it with CC=tools/cc-static.sh)"
+}
+
+// Whether a directory on path, from its first, is a symbolic link: one
+// put there (in a base dir others can write) would lead root's chowns and
+// mounts outside the jail.
+fn symlink_on(a: Allocator, path: str) bool {
+    var i = 1
+    while (i <= @len(path)) {
+        if (i == @len(path) or path[i] == '/') {
+            if (kvm.is_symlink(a, a.leak(path[0..i]))) {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    return false
 }
 
 // The cgroup (v2) PARENT/ID: made, the controllers its files name
@@ -318,10 +405,20 @@ fn cgroup(a: Allocator, p: Plan) str {
         const ctl = c[0..index_of(c, ".")]
         const plus = a.concat("+", ctl)
         defer a.free(plus)
-        // Enabling one already on, or one the root keeps (cpuset, say),
-        // is not a failure; writing the file below says whether it took.
+        // At the root and at each level down to PARENT (a/b: a, then
+        // a/b), as a controller reaches a cgroup only through every one
+        // above it. Enabling one already on, or one the root keeps
+        // (cpuset, say), is not a failure; writing the file below says
+        // whether it took.
         _ = kvm.write_existing(a, path_of(a, CGROUP_ROOT, "cgroup.subtree_control"), plus[0..])
-        _ = kvm.write_existing(a, path_of(a, parent_path, "cgroup.subtree_control"), plus[0..])
+        var k = 0
+        while (k <= @len(p.parent)) {
+            if (k == @len(p.parent) or p.parent[k] == '/') {
+                const level = path_of(a, CGROUP_ROOT, p.parent[0..k])
+                _ = kvm.write_existing(a, path_of(a, level, "cgroup.subtree_control"), plus[0..])
+            }
+            k = k + 1
+        }
         i = i + 1
     }
     const cg = p.cgroup(a)

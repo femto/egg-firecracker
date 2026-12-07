@@ -710,6 +710,10 @@ const SYS_SETRLIMIT = 160
 const SYS_UMOUNT2 = 166
 const SYS_UNSHARE = 272
 const SYS_SETNS = 308
+const SYS_LSTAT = 6
+const SYS_EXIT_GROUP = 231
+const SYS_CLOSE_RANGE = 436
+const CLOSE_RANGE_CLOEXEC: i64 = 4
 
 const CLONE_NEWNS: i64 = 0x20000
 const CLONE_NEWPID: i64 = 0x20000000
@@ -770,6 +774,39 @@ fn exec(a: Allocator, path: str, args: Buf(str)) i64 {
     const envp = a.alloc(8, @as(u8, 0))
     defer a.free(envp)
     return syscall(SYS_EXECVE, @as(i64, @intFromPtr(a.cstr(path))), @as(i64, @intFromPtr(@bufPtr(argv))), @as(i64, @intFromPtr(@bufPtr(envp))), 0)
+}
+
+// Whether path is a symbolic link (lstat, which does not follow one).
+fn is_symlink(a: Allocator, path: str) bool {
+    const st = a.alloc(144, @as(u8, 0))
+    defer a.free(st)
+    if (syscall(SYS_LSTAT, @as(i64, @intFromPtr(a.cstr(path))), @as(i64, @intFromPtr(@bufPtr(st))), 0, 0) < 0) {
+        return false
+    }
+    // struct stat's st_mode, at 24 on x86_64: S_IFLNK.
+    return (le(st[0..], 24, 4) & 0xf000) == 0xa000
+}
+
+// Every descriptor above 2 closed when the process execs: close_range
+// (Linux 5.11) marking them all, else each of the first 4096 marked.
+fn cloexec_from_3() void {
+    if (syscall(SYS_CLOSE_RANGE, 3, 0x7fffffff, CLOSE_RANGE_CLOEXEC, 0) == 0) {
+        return
+    }
+    var fd: i32 = 3
+    while (fd < 4096) {
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        fd = fd + 1
+    }
+}
+
+fn set_cloexec(fd: i32) void {
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+}
+
+// The process ends now, with status (no defers run): a child that failed.
+fn exit_status(status: i64) void {
+    _ = syscall(SYS_EXIT_GROUP, status, 0, 0, 0)
 }
 
 // Whether path is a directory there (open with O_DIRECTORY).
