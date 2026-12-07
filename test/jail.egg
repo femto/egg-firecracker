@@ -1,0 +1,68 @@
+// The jailer's arguments, without root: each refusal, and a plan's
+// paths (the jail's root, the cgroup) and what it carries. Needs no KVM;
+// setting a jail up needs root, done on a VM (README).
+uses io, alloc, fs
+const jail = @import("firecracker/jail")
+
+fn try_args(io: Io, a: Allocator, what: str, words: str) void {
+    var argv = Buf(str).empty
+    defer a.free(argv)
+    var start = 0
+    var i = 0
+    while (i <= @len(words)) {
+        if (i == @len(words) or words[i] == ' ') {
+            if (words[start..i] == "''") {
+                // An empty argument.
+                a.push(&argv, "")
+            } else if (i > start) {
+                a.push(&argv, words[start..i])
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    const p = jail.parse(a, argv)
+    defer p.deinit(a)
+    if (@len(p.err) > 0) {
+        io.print(what, ": refused: ", p.err)
+        return
+    }
+    io.print(what, ": root ", p.root(a), ", uid ", p.uid, " gid ", p.gid, ", daemonize ", p.daemonize, ", new pid ns ", p.new_pid_ns, ", netns [", p.netns, "]")
+    if (@len(p.cgroups) > 0) {
+        io.print("  cgroup ", p.cgroup(a), " with ", @len(p.cgroups), " files, first ", p.cgroups[0])
+    }
+    var k = 0
+    while (k < @len(p.limits)) {
+        io.print("  limit ", k, ": ", p.limits[k])
+        k = k + 1
+    }
+    k = 0
+    while (k < @len(p.args)) {
+        io.print("  VMM argument ", k, ": ", p.args[k])
+        k = k + 1
+    }
+}
+
+fn main(io: Io, a: Allocator) void {
+    try_args(io, a, "nothing", "")
+    try_args(io, a, "no uid", "--id a1 --exec-file /usr/bin/firecracker --gid 1000")
+    try_args(io, a, "uid not a number", "--id a1 --exec-file /usr/bin/firecracker --uid me --gid 1000")
+    try_args(io, a, "uid past 2^32 - 2", "--id a1 --exec-file /usr/bin/firecracker --uid 4294967296 --gid 1000")
+    try_args(io, a, "gid -1 as 2^32 - 1", "--id a1 --exec-file /usr/bin/firecracker --uid 1000 --gid 4294967295")
+    try_args(io, a, "id with a slash", "--id a/b --exec-file /usr/bin/firecracker --uid 1000 --gid 1000")
+    try_args(io, a, "id too long", "--id 0123456789012345678901234567890123456789012345678901234567890123456789 --exec-file /usr/bin/firecracker --uid 1 --gid 1")
+    try_args(io, a, "relative exec file", "--id a1 --exec-file build/firecracker --uid 1000 --gid 1000")
+    try_args(io, a, "exec file not firecracker", "--id a1 --exec-file /bin/sh --uid 1000 --gid 1000")
+    try_args(io, a, "base dir with ..", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --chroot-base-dir /srv/../etc")
+    try_args(io, a, "empty base dir", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --chroot-base-dir ''")
+    try_args(io, a, "cgroup value empty", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --cgroup memory.max=")
+    try_args(io, a, "cgroups v1", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --cgroup-version 1")
+    try_args(io, a, "cgroup file without a controller", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --cgroup max=5")
+    try_args(io, a, "cgroup file with a slash", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --cgroup ../memory.max=5")
+    try_args(io, a, "parent cgroup with ..", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --parent-cgroup ../x")
+    try_args(io, a, "unknown limit", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --resource-limit cores=1")
+    try_args(io, a, "unknown option", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid 1 --seccomp-level 2")
+    try_args(io, a, "an option without its value", "--id a1 --exec-file /usr/bin/firecracker --uid 1 --gid")
+    try_args(io, a, "the least", "--id a1 --exec-file /usr/bin/firecracker --uid 1000 --gid 1000")
+    try_args(io, a, "all of it", "--id vm-7 --exec-file /home/f/build/firecracker --uid 1000 --gid 100 --chroot-base-dir /tmp/jails --netns /var/run/netns/vm7 --daemonize --new-pid-ns --cgroup-version 2 --parent-cgroup fc --cgroup memory.max=1073741824 --cgroup cpu.max=50000 --resource-limit no-file=1024 -- --api-sock /run/api.sock")
+}

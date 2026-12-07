@@ -399,6 +399,29 @@ token (401), gets one, reads the AMI id, the keys, the meta-data as JSON
 and a two-line user-data, and after a `PATCH /mmds` from the host reads
 the new value; the guest's other traffic goes on to the TAP as before.
 
+`build/jailer` is Firecracker's jailer (`src/jail.egg`, `src/jailer.egg`):
+run as root, it sets up a jail for one microVM and then becomes the VMM
+in it. It makes the jail's root, `DIR/firecracker/ID/root` (DIR
+`/srv/jailer` by default), gives it to `--uid` and `--gid`, and copies
+the VMM in; with `--cgroup FILE=VALUE`, puts itself in a cgroup v2 of its
+own (`firecracker/ID`) with those files written; sets
+`--resource-limit`s, joins `--netns`, and with `--daemonize` and
+`--new-pid-ns` detaches and starts the VMM as the first process of a PID
+namespace of its own (its PID in `firecracker.pid` beside the root).
+Then, in a mount namespace of its own, it makes the jail's root its root
+with `pivot_root`, the old one unmounted, makes `/dev/kvm`,
+`/dev/net/tun` and `/dev/urandom` in it for the uid, drops its groups,
+takes the gid and uid, and runs the VMM with the arguments after `--`.
+The jail holds no shared libraries, so the VMM it runs is linked
+statically, as Firecracker's is: `CC=tools/cc-static.sh eggc build
+--release src/main.egg -o build/firecracker`. On Omarchy, jailed as uid
+1000 with a 1.5 GiB memory cgroup, 64 processes and 1024 open files, the
+VMM boots Ubuntu through its socket at `/api.sock` in the jail; from
+outside it runs as uid 1000 with no groups, is PID 1 of its own PID
+namespace, has a mount namespace of one mount (against the host's 32),
+sees only `api.sock dev firecracker rootfs.ext4 vmlinux` as `/`, and its
+cgroup and limits are those asked.
+
 ## Running
 
 Needs x86_64 Linux with KVM (`/dev/kvm` readable and writable) and a C
@@ -407,6 +430,8 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 
 ```bash
 eggc build --release src/main.egg -o build/firecracker
+CC=tools/cc-static.sh eggc build --release src/main.egg -o build/firecracker   # for the jailer
+eggc build --release src/jailer.egg -o build/jailer
 ./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [CMDLINE]
 ./build/firecracker --api-sock PATH
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
@@ -416,7 +441,7 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/jail.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
 device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.

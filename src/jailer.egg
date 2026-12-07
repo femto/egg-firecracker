@@ -1,0 +1,31 @@
+// The jailer's program (jail.egg says what it does): its arguments
+// checked, the jail set up, and the VMM run in it. It fails with what
+// went wrong, its status not 0.
+//
+//     eggc build --release src/jailer.egg -o build/jailer
+uses io, alloc, args, fs
+const jail = @import("jail.egg")
+
+const USAGE = "usage: jailer --id ID --exec-file PATH --uid UID --gid GID [--chroot-base-dir DIR] [--netns PATH] [--daemonize] [--new-pid-ns] [--cgroup-version 2] [--parent-cgroup NAME] [--cgroup FILE=VALUE]... [--resource-limit fsize=N|no-file=N]... [-- VMM ARGUMENTS]"
+
+fn main(io: Io, args: Args, a: Allocator) !void {
+    var argv = Buf(str).empty
+    defer a.free(argv)
+    var i = 1
+    while (i < args.len()) {
+        a.push(&argv, args.get(i))
+        i = i + 1
+    }
+    const p = jail.parse(a, argv)
+    defer p.deinit(a)
+    if (@len(p.err) > 0) {
+        io.eprint("jailer: ", p.err)
+        io.eprint(USAGE)
+        return error.Usage
+    }
+    const why = jail.run(io, a, p)
+    if (@len(why) > 0) {
+        io.eprint("jailer: ", why)
+        return error.JailFailed
+    }
+}
