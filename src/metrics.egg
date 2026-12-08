@@ -74,6 +74,7 @@ const BALLOON_STATS = 2
 const BALLOON_NAMES = "inflate_count deflate_count stats_updates_count"
 
 // activate_fails stays 0: the device has nothing to fail at activation.
+// entropy_event_count counts requests served.
 const ENTROPY_ACTIVATE_FAILS = 0
 const ENTROPY_FAILS = 1
 const ENTROPY_EVENTS = 2

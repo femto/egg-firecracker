@@ -188,6 +188,27 @@ fn state_file_with(a: Allocator, threads: Threads, path: str, vsk: i64, bal: boo
     try kvm.write_file(a, path, f)
 }
 
+// A state file with no entropy device, then an ENTR section added: one
+// whose device offered bit 0 too (more), or two (twice).
+fn rng_state(a: Allocator, threads: Threads, path: str, more: bool, twice: bool) !void {
+    try state_file(a, threads, path, 0)
+    var f = try kvm.read_file(a, path)
+    defer a.free(f)
+    var x = Buf(u8).empty
+    defer a.free(x)
+    entropy.Entropy.init(0).save(a, &x)
+    if (more) {
+        // The transport's features, after its device type.
+        x[8] = x[8] | 1
+    }
+    state.put_section(a, &f, "ENTR", 0, x)
+    if (twice) {
+        state.put_section(a, &f, "ENTR", 1, x)
+    }
+    kvm.remove_path(a, path)
+    try kvm.write_file(a, path, f)
+}
+
 // A section of n zero bytes, for vCPU 0 or the VM.
 fn zeros(a: Allocator, inout f: Buf(u8), tag: str, n: i64) void {
     const z = a.alloc(n, @as(u8, 0))
@@ -357,6 +378,11 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &plain, "PUT", "/snapshot/load", load)
     one(io, a, &en, "PUT", "/snapshot/load", load)
     try state_file(a, threads, st, 0)
+    one(io, a, &en, "PUT", "/snapshot/load", load)
+    // Its device offering a feature more; and a second ENTR section.
+    try rng_state(a, threads, st, true, false)
+    one(io, a, &en, "PUT", "/snapshot/load", load)
+    try rng_state(a, threads, st, false, true)
     one(io, a, &en, "PUT", "/snapshot/load", load)
     one(io, a, &en, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
     one(io, a, &en, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")

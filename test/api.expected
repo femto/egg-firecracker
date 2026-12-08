@@ -190,6 +190,10 @@ PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "The snapshot had an entropy device and none is configured, or the reverse."}
   (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The entropy device in the snapshot offered other features than this VMM's."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "snapshot_path is not a whole snapshot state file."}
+  (0 bytes wait for more)
 PUT /boot-source -> 204 
   (0 bytes wait for more)
 PUT /actions -> 204 

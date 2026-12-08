@@ -227,6 +227,10 @@ fn shape(b: []u8) Shape {
     if (state.find(b, "ENTR", 0).len >= 0) {
         s.rngs = 1
     }
+    // One entropy device at most: a second section is not this VMM's.
+    if (state.find(b, "ENTR", 1).len >= 0) {
+        return none
+    }
     if (!r.ok or s.vcpus < 1 or s.vcpus > 32 or s.mem_size <= 0 or s.mem_size % MIB != 0 or s.drives < 0 or s.nets < 0 or s.drives + s.nets + s.vsocks + s.balloons + s.rngs > virtq.SLOTS) {
         return none
     }

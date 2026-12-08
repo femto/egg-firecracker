@@ -7,10 +7,11 @@ driver up: true
 a readable buffer: used 4, length 0, bytes written 0
 a buffer outside guest memory: used 5, length 0
 metrics: events 5, bytes 192, event fails 2, host fails 0
-limited to 100 bytes per 50 ms: used 6; the next waits, wake in under 50 ms: true
-  after the wait, the interrupt handler's read of InterruptStatus: 1, used 7, length 64, interrupt true, wake 0
-metrics: throttled 1, limiter events 1, bytes 128
+limited to 100 bytes per 50 ms: used 6; the next held, its wait set: true, under 50 ms: true
+  after the wait, the interrupt handler's read of InterruptStatus: 1, used 7, length 64, a second interrupt false, wake 0
+  200 bytes held (wait set true), the wait over, a write: used 8, interrupt true; more accesses count no more events
+metrics: requests 3, throttled 2, limiter events 2, bytes 328
 restored: whole true, driver up true
-  32 bytes: used 8, length 32
+  32 bytes: used 9, length 32
   a block device's state: refused true
-reset: driver up false, used 8
+reset: driver up false, used 9

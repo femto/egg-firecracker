@@ -2,10 +2,12 @@
 // guest memory: buffers filled with random bytes, the used length theirs
 // (two requests' bytes differing, a chain of two buffers both filled); a
 // chain with a buffer the device may not write, or one outside guest
-// memory, given back with nothing written; a rate limiter holding a request on the ring until its wait
-// has passed, the next access serving it; the metrics; the device saved
-// for a snapshot and restored, going on where it was; a driver reset.
-// Needs no KVM.
+// memory, given back with nothing written; a rate limiter holding a
+// request on the ring until its wait has passed, the next access serving
+// it (the interrupt handler's read of InterruptStatus with no second
+// interrupt, another access with one), each wait counted once; the
+// metrics; the device saved for a snapshot and restored, going on where
+// it was; a driver reset. Needs no KVM.
 uses io, alloc, fs, thread
 allow unsafe
 const time = @import("std/time")
@@ -152,23 +154,35 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try offer(&d, mem, a, 5)
     try desc(mem, 6, BUF + 0x600, 64, WRITE, 0)
     try offer(&d, mem, a, 6)
-    const wait = d.wake_at(time.monotonic()) - time.monotonic()
-    io.print("limited to 100 bytes per 50 ms: used ", used(mem), "; the next waits, wake in under 50 ms: ", wait > 0 and wait < 50000000)
+    const wait = d.lim.until - time.monotonic()
+    io.print("limited to 100 bytes per 50 ms: used ", used(mem), "; the next held, its wait set: ", d.lim.until > 0, ", under 50 ms: ", wait < 50000000)
     _ = d.take_irq()
     const clock = threads.channel(i64, 1)
     defer clock.close()
     const hold = clock.sender()
     defer hold.close()
     _ = clock.recv_timeout(30)
-    while (time.monotonic() < d.wake_at(time.monotonic())) {
+    while (time.monotonic() < d.lim.until) {
         _ = clock.recv_timeout(5)
     }
-    io.print("  after the wait, the interrupt handler's read of InterruptStatus: ", get(&d, mem, a, 0x060), ", used ", used(mem), ", length ", used_len(mem, 6), ", interrupt ", d.take_irq(), ", wake ", d.wake_at(time.monotonic()))
+    io.print("  after the wait, the interrupt handler's read of InterruptStatus: ", get(&d, mem, a, 0x060), ", used ", used(mem), ", length ", used_len(mem, 6), ", a second interrupt ", d.take_irq(), ", wake ", d.wake_at(time.monotonic()))
+    // Served at a notify instead, it raises the interrupt.
+    try desc(mem, 9, BUF + 0x900, 200, WRITE, 0)
+    try offer(&d, mem, a, 9)
+    const until = d.lim.until
+    _ = clock.recv_timeout(30)
+    while (time.monotonic() < d.lim.until) {
+        _ = clock.recv_timeout(5)
+    }
+    set(&d, mem, a, 0x064, 1)
+    io.print("  200 bytes held (wait set ", until > 0, "), the wait over, a write: used ", used(mem), ", interrupt ", d.take_irq(), "; more accesses count no more events")
+    _ = get(&d, mem, a, 0x070)
+    _ = get(&d, mem, a, 0x070)
     m = d.take_metrics()
-    io.print("metrics: throttled ", m.v[metrics.ENTROPY_THROTTLED], ", limiter events ", m.v[metrics.ENTROPY_LIMITER_EVENTS], ", bytes ", m.v[metrics.ENTROPY_BYTES])
+    io.print("metrics: requests ", m.v[metrics.ENTROPY_EVENTS], ", throttled ", m.v[metrics.ENTROPY_THROTTLED], ", limiter events ", m.v[metrics.ENTROPY_LIMITER_EVENTS], ", bytes ", m.v[metrics.ENTROPY_BYTES])
     d.lim = limiter.Limiter.none()
 
-    // Saved and restored onto a new device: it goes on at used index 7.
+    // Saved and restored onto a new device: it goes on at used index 8.
     var out = Buf(u8).empty
     defer a.free(out)
     d.save(a, &out)
@@ -178,7 +192,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     io.print("restored: whole ", r.ok and r.pos == @len(out), ", driver up ", e.t.driver_ok())
     try desc(mem, 7, BUF + 0x700, 32, WRITE, 0)
     try offer(&e, mem, a, 7)
-    io.print("  32 bytes: used ", used(mem), ", length ", used_len(mem, 7))
+    io.print("  32 bytes: used ", used(mem), ", length ", used_len(mem, 8))
     // Another kind of device's state refused.
     var other = Buf(u8).empty
     defer a.free(other)

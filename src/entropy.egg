@@ -58,7 +58,9 @@ const Entropy = struct {
     // An access the guest made: the value of a read (0 for a write).
     // Requests its rate limiter held, once it has waited, are served
     // first, so that the interrupt handler's read of InterruptStatus finds
-    // them done. There is no configuration space: it reads as 0.
+    // them done. That read, the timer's interrupt having brought it, says
+    // so itself: no second interrupt for it. There is no configuration
+    // space: it reads as 0.
     fn mmio(inout self: Entropy, mem: kvm.GuestMemory, a: Allocator, addr: u64, size: i64, write: bool, data: u64) u64 {
         const now = time.monotonic()
         self.resume(mem, a, now)
@@ -68,18 +70,22 @@ const Entropy = struct {
         }
         if (write) {
             if (self.t.write(mem, off, data) == 0) {
-                self.m.add(metrics.ENTROPY_EVENTS, 1)
                 self.serve(mem, a, now)
             }
             return 0
+        }
+        if (off == virtq.INTERRUPT_STATUS) {
+            self.raise = false
         }
         return self.t.read(off)
     }
 
     // Requests left waiting on the rate limiter, served once its wait has
-    // passed at now.
+    // passed at now. The wait is over then, whatever is on the ring (a
+    // driver reset may have emptied it): counted once, and cleared.
     fn resume(inout self: Entropy, mem: kvm.GuestMemory, a: Allocator, now: i64) void {
         if (self.lim.until > 0 and !self.lim.waiting(now) and self.t.driver_ok()) {
+            self.lim.until = 0
             self.m.add(metrics.ENTROPY_LIMITER_EVENTS, 1)
             self.serve(mem, a, now)
         }
@@ -116,6 +122,7 @@ const Entropy = struct {
                 self.m.add(metrics.ENTROPY_THROTTLED, 1)
                 break
             }
+            self.m.add(metrics.ENTROPY_EVENTS, 1)
             var written: u64 = 0
             if (!good) {
                 self.m.add(metrics.ENTROPY_FAILS, 1)
