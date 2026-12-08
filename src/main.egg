@@ -30,6 +30,7 @@ const acpi = @import("acpi.egg")
 const vnet = @import("net.egg")
 const vsock = @import("vsock.egg")
 const balloon = @import("balloon.egg")
+const entropy = @import("entropy.egg")
 const limiter = @import("limiter.egg")
 const log = @import("log.egg")
 const metrics = @import("metrics.egg")
@@ -42,7 +43,7 @@ const devices = @import("devices.egg")
 const snapshot = @import("snapshot.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
 // Messages between the vsock device and its muxer, waiting at most: the
@@ -93,6 +94,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     var have_cmdline = false
     var level = seccomp.KILL
     var seccomp_set = false
+    var rng = false
     var i = 2
     while (i < args.len()) {
         const arg = args.get(i)
@@ -122,11 +124,18 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
                 a.push(&macs, vnet.default_mac(@len(taps)))
                 a.push(&taps, args.get(i + 1))
             }
-            if (@len(drives) + @len(taps) + vsock_count(vsock_path) > virtq.SLOTS) {
-                io.eprint("firecracker: drives, TAP devices and vsock are at most 19 together")
+            if (@len(drives) + @len(taps) + vsock_count(vsock_path) + bool_count(rng) > virtq.SLOTS) {
+                io.eprint("firecracker: drives, TAP devices, vsock and the entropy device are at most 19 together")
                 return
             }
             i = i + 2
+        } else if (arg == "--entropy") {
+            if (!rng and @len(drives) + @len(taps) + vsock_count(vsock_path) + 1 > virtq.SLOTS) {
+                io.eprint("firecracker: drives, TAP devices, vsock and the entropy device are at most 19 together")
+                return
+            }
+            rng = true
+            i = i + 1
         } else if (seccomp_level(arg) >= 0) {
             // One of them, once: they ask for different filters.
             if (seccomp_set) {
@@ -156,7 +165,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full, level) catch |e| {
+    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full, level, rng) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
@@ -464,10 +473,21 @@ const BalloonCfg = struct {
 }
 
 fn balloon_count(b: BalloonCfg) i64 {
-    if (b.on) {
+    return bool_count(b.on)
+}
+
+fn bool_count(on: bool) i64 {
+    if (on) {
         return 1
     }
     return 0
+}
+
+// An entropy device as configured (PUT /entropy, --entropy): there, and
+// its rate limiter.
+const EntropyCfg = struct {
+    on: bool
+    rates: limiter.Rates
 }
 
 // The rate limiters configured: each drive's, in the drives' order, and
@@ -673,6 +693,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str, level:
     // The balloon's shared state: the API thread's handles in cfg, for
     // PATCH /balloon and GET /balloon/statistics; the device's to run.
     const bcfg = BalloonCfg{ .on = cfg.has_balloon, .deflate = cfg.balloon_deflate, .stats = cfg.balloon_interval > 0 }
+    const ecfg = EntropyCfg{ .on = cfg.has_entropy, .rates = cfg.entropy_rates }
     const blink = balloon.Link.init(threads, a, cfg.balloon_mib, cfg.balloon_interval)
     defer blink.deinit(a)
     if (bcfg.on) {
@@ -695,10 +716,10 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str, level:
         snap_mem = snap_mem_path
     }
     defer a.free(snap)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, ecfg, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track)
 }
 
-fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str, level: i64) !void {
+fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str, level: i64, rng: bool) !void {
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
     try vm.create_irqchip(a)
@@ -716,13 +737,14 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     const none = Buf(u8).empty
     defer a.free(none)
     const off = BalloonCfg{ .on = false, .deflate = false, .stats = false }
+    const ecfg = EntropyCfg{ .on = rng, .rates = limiter.no_rates() }
     const unused = balloon.Link.init(threads, a, 0, 0)
     defer unused.deinit(a)
     const lims = Limits{ .drives = Buf(limiter.Rates).empty, .rx = Buf(limiter.Rates).empty, .tx = Buf(limiter.Rates).empty }
     defer lims.deinit(a)
     const report = Report.none(level)
     defer report.deinit(a)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, ecfg, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
@@ -731,9 +753,10 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // answered on replies once done (steer).
 // drives: the disk images, the root's first, and whether each is
 // read-only; taps and macs: the network interfaces' TAP devices and MACs.
-// Then vsock and the balloon (bcfg, its state shared with the API thread
-// in blink). They take the slots in that order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool, track_dirty: bool) !void {
+// Then vsock, the balloon (bcfg, its state shared with the API thread
+// in blink) and the entropy device (ecfg). They take the slots in that
+// order (virtq.slot_base).
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, ecfg: EntropyCfg, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool, track_dirty: bool) !void {
     const start = time.monotonic()
     var mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
     // Its pages written tracked, for diff snapshots.
@@ -744,7 +767,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     var cpus = Buf(kvm.Vcpu).empty
     defer a.free(cpus)
     if (@len(snap) == 0) {
-        try boot_guest(io, a, rep.lg, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path) + balloon_count(bcfg), vcpus, cmdline)
+        try boot_guest(io, a, rep.lg, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path) + balloon_count(bcfg) + bool_count(ecfg.on), vcpus, cmdline)
     } else {
         try restore_guest(io, a, rep.lg, vm, mem, &cpus, snap, snap_mem, vcpus, start)
     }
@@ -885,7 +908,23 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
         waits.close()
         b = b + 1
     }
-    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, balloons, timers, rep.lg, live, rx, rx_on, keys.clone(), kbd_on.clone())
+    // The entropy device, after the balloon, and its timer after the
+    // interfaces'.
+    var rngs = Buf(entropy.Entropy).empty
+    if (ecfg.on) {
+        const slot = @len(opened.blks) + @len(opened.nets) + @len(vsocks) + @len(balloons)
+        var rng = entropy.Entropy.init(slot)
+        rng.lim = limiter.Limiter.init(ecfg.rates, now)
+        const waits = threads.channel(i64, 1)
+        const wake = waits.sender()
+        const woken = threads.atomic(0)
+        const deadline = threads.atomic(0)
+        threads.spawn(limiter.timer_loop, waits.clone(), woken.clone(), deadline.clone(), a, vm, rng.irq, false).detach()
+        a.push(&timers, limiter.Timer.init(wake, woken, deadline))
+        waits.close()
+        a.push(&rngs, rng)
+    }
+    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, balloons, rngs, timers, rep.lg, live, rx, rx_on, keys.clone(), kbd_on.clone())
     if (@len(snap) > 0) {
         d.restore(a, snap[0..]) catch |e| {
             if (rep.lg.on(log.ERROR)) {

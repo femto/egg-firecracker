@@ -1,0 +1,17 @@
+device 4, features, low half 0
+  high half 1 (VERSION_1, bit 32, alone); config space reads 0
+driver up: true
+64 bytes: used 1, length 64, interrupt true, status 1; bytes not 0: true
+64 more: length 64, the same bytes as before: false
+16 + 48 bytes: length 64; filled: true true; past them: 0 0
+a readable buffer: used 4, length 0, bytes written 0
+a buffer outside guest memory: used 5, length 0
+metrics: events 5, bytes 192, event fails 2, host fails 0
+limited to 100 bytes per 50 ms: used 6; the next held, its wait set: true, under 50 ms: true
+  after the wait, the interrupt handler's read of InterruptStatus: 1, used 7, length 64, a second interrupt false, wake 0
+  200 bytes held (wait set true), the wait over, a write: used 8, interrupt true; more accesses count no more events
+metrics: requests 3, throttled 2, limiter events 2, bytes 328
+restored: whole true, driver up true
+  32 bytes: used 9, length 32
+  a block device's state: refused true
+reset: driver up false, used 9
