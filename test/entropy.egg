@@ -1,0 +1,199 @@
+// The entropy device as Linux's virtio_rng driver drives it, on 1 MiB of
+// guest memory: buffers filled with random bytes, the used length theirs
+// (two requests' bytes differing, a chain of two buffers both filled); a
+// chain with a buffer the device may not write, or one outside guest
+// memory, given back with nothing written; a rate limiter holding a request on the ring until its wait
+// has passed, the next access serving it; the metrics; the device saved
+// for a snapshot and restored, going on where it was; a driver reset.
+// Needs no KVM.
+uses io, alloc, fs, thread
+allow unsafe
+const time = @import("std/time")
+const kvm = @import("firecracker/kvm")
+const entropy = @import("firecracker/entropy")
+const limiter = @import("firecracker/limiter")
+const metrics = @import("firecracker/metrics")
+const state = @import("firecracker/state")
+
+const MEM = 0x100000
+const N: u64 = 16
+const BASE: u64 = 0xc0000000
+const DESC: u64 = 0x1000
+const AVAIL: u64 = 0x1800
+const USED: u64 = 0x1c00
+const BUF: u64 = 0x4000
+const WRITE: u64 = 2
+const NEXT: u64 = 1
+
+fn set(inout d: entropy.Entropy, mem: kvm.GuestMemory, a: Allocator, off: u64, x: u64) void {
+    _ = d.mmio(mem, a, BASE + off, 4, true, x)
+}
+
+fn get(inout d: entropy.Entropy, mem: kvm.GuestMemory, a: Allocator, off: u64) u64 {
+    return d.mmio(mem, a, BASE + off, 4, false, 0)
+}
+
+fn desc(mem: kvm.GuestMemory, i: u64, addr: u64, len: u64, flags: u64, next: u64) !void {
+    try mem.write_le(DESC + i * 16, 8, addr)
+    try mem.write_le(DESC + i * 16 + 8, 4, len)
+    try mem.write_le(DESC + i * 16 + 12, 2, flags)
+    try mem.write_le(DESC + i * 16 + 14, 2, next)
+}
+
+// The chain at head made available, and the queue notified.
+fn offer(inout d: entropy.Entropy, mem: kvm.GuestMemory, a: Allocator, head: u64) !void {
+    const idx = try mem.read_le(AVAIL + 2, 2)
+    try mem.write_le(AVAIL + 4 + 2 * (idx % N), 2, head)
+    try mem.write_le(AVAIL + 2, 2, (idx + 1) & 0xffff)
+    set(&d, mem, a, 0x050, 0)
+}
+
+// The used ring: its index, and the length of entry k.
+fn used(mem: kvm.GuestMemory) u64 {
+    return mem.read_le(USED + 2, 2) catch 0xffff
+}
+
+fn used_len(mem: kvm.GuestMemory, k: u64) u64 {
+    return mem.read_le(USED + 4 + 8 * (k % N) + 4, 4) catch 0xffff
+}
+
+// How many of the n bytes at addr are not 0.
+fn nonzero(mem: kvm.GuestMemory, addr: u64, n: u64) u64 {
+    var c: u64 = 0
+    var i: u64 = 0
+    while (i < n) {
+        if ((mem.read_le(addr + i, 1) catch 0) != 0) {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+fn clear(mem: kvm.GuestMemory, addr: u64, n: u64) !void {
+    var i: u64 = 0
+    while (i < n) {
+        try mem.write_le(addr + i, 1, 0)
+        i = i + 1
+    }
+}
+
+// Whether the n bytes at x and y are the same.
+fn same(mem: kvm.GuestMemory, x: u64, y: u64, n: u64) bool {
+    var i: u64 = 0
+    while (i < n) {
+        if ((mem.read_le(x + i, 1) catch 0) != (mem.read_le(y + i, 1) catch 1)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// The driver's start: VERSION_1, the one queue, DRIVER_OK.
+fn start(inout d: entropy.Entropy, mem: kvm.GuestMemory, a: Allocator) void {
+    set(&d, mem, a, 0x070, 3)
+    set(&d, mem, a, 0x024, 1)
+    set(&d, mem, a, 0x020, 1)
+    set(&d, mem, a, 0x024, 0)
+    set(&d, mem, a, 0x020, 0)
+    set(&d, mem, a, 0x070, 11)
+    set(&d, mem, a, 0x030, 0)
+    set(&d, mem, a, 0x038, N)
+    set(&d, mem, a, 0x080, DESC)
+    set(&d, mem, a, 0x090, AVAIL)
+    set(&d, mem, a, 0x0a0, USED)
+    set(&d, mem, a, 0x044, 1)
+    set(&d, mem, a, 0x070, 15)
+}
+
+fn main(io: Io, a: Allocator, threads: Threads) !void {
+    const mem = try kvm.anon_memory(a, MEM)
+    defer kvm.unmap(mem.base, MEM)
+    var d = entropy.Entropy.init(0)
+    io.print("device ", get(&d, mem, a, 0x008), ", features, low half ", get(&d, mem, a, 0x010))
+    set(&d, mem, a, 0x014, 1)
+    io.print("  high half ", get(&d, mem, a, 0x010), " (VERSION_1, bit 32, alone); config space reads ", get(&d, mem, a, 0x100))
+    start(&d, mem, a)
+    io.print("driver up: ", d.t.driver_ok())
+
+    // 64 bytes, as Linux's hw_random asks; then 64 more, elsewhere.
+    try desc(mem, 0, BUF, 64, WRITE, 0)
+    try offer(&d, mem, a, 0)
+    io.print("64 bytes: used ", used(mem), ", length ", used_len(mem, 0), ", interrupt ", d.take_irq(), ", status ", get(&d, mem, a, 0x060), "; bytes not 0: ", nonzero(mem, BUF, 64) > 48)
+    set(&d, mem, a, 0x064, 1)
+    try desc(mem, 0, BUF + 0x100, 64, WRITE, 0)
+    try offer(&d, mem, a, 0)
+    io.print("64 more: length ", used_len(mem, 1), ", the same bytes as before: ", same(mem, BUF, BUF + 0x100, 64))
+
+    // A chain of two buffers, 16 and 48 bytes.
+    try clear(mem, BUF + 0x200, 0x200)
+    try desc(mem, 1, BUF + 0x200, 16, WRITE | NEXT, 2)
+    try desc(mem, 2, BUF + 0x300, 48, WRITE, 0)
+    try offer(&d, mem, a, 1)
+    io.print("16 + 48 bytes: length ", used_len(mem, 2), "; filled: ", nonzero(mem, BUF + 0x200, 16) > 8, " ", nonzero(mem, BUF + 0x300, 48) > 32, "; past them: ", nonzero(mem, BUF + 0x210, 16), " ", nonzero(mem, BUF + 0x330, 16))
+
+    // A buffer the device may only read: given back with nothing written.
+    try clear(mem, BUF + 0x400, 64)
+    try desc(mem, 3, BUF + 0x400, 64, 0, 0)
+    try offer(&d, mem, a, 3)
+    io.print("a readable buffer: used ", used(mem), ", length ", used_len(mem, 3), ", bytes written ", nonzero(mem, BUF + 0x400, 64))
+    // One past guest memory: given back, nothing written.
+    try desc(mem, 4, 0x200000, 64, WRITE, 0)
+    try offer(&d, mem, a, 4)
+    io.print("a buffer outside guest memory: used ", used(mem), ", length ", used_len(mem, 4))
+    var m = d.take_metrics()
+    io.print("metrics: events ", m.v[metrics.ENTROPY_EVENTS], ", bytes ", m.v[metrics.ENTROPY_BYTES], ", event fails ", m.v[metrics.ENTROPY_FAILS], ", host fails ", m.v[metrics.ENTROPY_HOST_FAILS])
+
+    // 100 bytes per 50 ms: the first 64 go, the next 64 wait (about 14
+    // ms for the 28 bytes missing), and go at the first access after.
+    d.lim = limiter.Limiter.init(limiter.Rates{ .bandwidth = limiter.Bucket{ .size = 100, .burst = 0, .refill_ms = 50 }, .ops = limiter.no_bucket() }, time.monotonic())
+    try desc(mem, 5, BUF + 0x500, 64, WRITE, 0)
+    try offer(&d, mem, a, 5)
+    try desc(mem, 6, BUF + 0x600, 64, WRITE, 0)
+    try offer(&d, mem, a, 6)
+    const wait = d.wake_at(time.monotonic()) - time.monotonic()
+    io.print("limited to 100 bytes per 50 ms: used ", used(mem), "; the next waits, wake in under 50 ms: ", wait > 0 and wait < 50000000)
+    _ = d.take_irq()
+    const clock = threads.channel(i64, 1)
+    defer clock.close()
+    const hold = clock.sender()
+    defer hold.close()
+    _ = clock.recv_timeout(30)
+    while (time.monotonic() < d.wake_at(time.monotonic())) {
+        _ = clock.recv_timeout(5)
+    }
+    io.print("  after the wait, the interrupt handler's read of InterruptStatus: ", get(&d, mem, a, 0x060), ", used ", used(mem), ", length ", used_len(mem, 6), ", interrupt ", d.take_irq(), ", wake ", d.wake_at(time.monotonic()))
+    m = d.take_metrics()
+    io.print("metrics: throttled ", m.v[metrics.ENTROPY_THROTTLED], ", limiter events ", m.v[metrics.ENTROPY_LIMITER_EVENTS], ", bytes ", m.v[metrics.ENTROPY_BYTES])
+    d.lim = limiter.Limiter.none()
+
+    // Saved and restored onto a new device: it goes on at used index 7.
+    var out = Buf(u8).empty
+    defer a.free(out)
+    d.save(a, &out)
+    var e = entropy.Entropy.init(0)
+    var r = state.Cursor.init(0, @len(out))
+    e.load(out[0..], &r)
+    io.print("restored: whole ", r.ok and r.pos == @len(out), ", driver up ", e.t.driver_ok())
+    try desc(mem, 7, BUF + 0x700, 32, WRITE, 0)
+    try offer(&e, mem, a, 7)
+    io.print("  32 bytes: used ", used(mem), ", length ", used_len(mem, 7))
+    // Another kind of device's state refused.
+    var other = Buf(u8).empty
+    defer a.free(other)
+    var t = e.t
+    t.device_id = 2
+    t.save(a, &other)
+    var f = entropy.Entropy.init(0)
+    var r2 = state.Cursor.init(0, @len(other))
+    f.load(other[0..], &r2)
+    io.print("  a block device's state: refused ", !r2.ok)
+
+    // A reset: the queue not ready, a notify ignored.
+    set(&e, mem, a, 0x070, 0)
+    try desc(mem, 8, BUF + 0x800, 32, WRITE, 0)
+    try offer(&e, mem, a, 8)
+    io.print("reset: driver up ", e.t.driver_ok(), ", used ", used(mem))
+}
+

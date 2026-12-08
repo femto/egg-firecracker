@@ -1,0 +1,188 @@
+// A virtio entropy device (virtio-rng, virtio 1.2, 5.4), as Firecracker's
+// (PUT /entropy): one queue, on which the guest's driver hands over
+// buffers for the device to fill with random bytes; the kernel's
+// hw_random takes them into its pool (/dev/hwrng in the guest). Each
+// chain's writable buffers are filled from the host kernel's random
+// numbers (getrandom) and given back with their length as the used
+// length. A chain with a buffer the device may not write is given back
+// with nothing written, as Firecracker's is; so is one with a buffer
+// outside guest memory.
+//
+// With a rate limiter (limiter.egg), each request costs an operation and
+// its bytes; serving stops at one it does not admit, and takes up again
+// at an access once its wait has passed, which the device's timer brings
+// by raising its interrupt (an edge): the driver's read of
+// InterruptStatus is such an access.
+uses alloc, fs, io
+const time = @import("std/time")
+const kvm = @import("kvm.egg")
+const virtq = @import("virtq.egg")
+const limiter = @import("limiter.egg")
+const metrics = @import("metrics.egg")
+const state = @import("state.egg")
+
+const DEVICE_ENTROPY: u64 = 4
+const FEATURES: u64 = virtq.F_VERSION_1
+
+const Entropy = struct {
+    t: virtq.Transport
+    base: u64
+    irq: u64
+    raise: bool
+    lim: limiter.Limiter
+    // What it did since the metrics were last written (metrics.ENTROPY_*).
+    m: metrics.Counters
+
+    // The device at slot (virtq.slot_base, virtq.slot_irq).
+    fn init(slot: i64) Entropy {
+        return Entropy{ .t = virtq.Transport.init(DEVICE_ENTROPY, FEATURES, 1), .base = virtq.slot_base(slot), .irq = virtq.slot_irq(slot), .raise = false, .lim = limiter.Limiter.none(), .m = metrics.zero() }
+    }
+
+    fn owns(self: Entropy, addr: u64) bool {
+        return addr >= self.base and addr < self.base + virtq.MMIO_SIZE
+    }
+
+    fn take_irq(inout self: Entropy) bool {
+        const r = self.raise
+        self.raise = false
+        return r
+    }
+
+    // Its counters for the metrics, taken and cleared.
+    fn take_metrics(inout self: Entropy) metrics.Counters {
+        const c = self.m
+        self.m = metrics.zero()
+        return c
+    }
+
+    // An access the guest made: the value of a read (0 for a write).
+    // Requests its rate limiter held, once it has waited, are served
+    // first, so that the interrupt handler's read of InterruptStatus finds
+    // them done. There is no configuration space: it reads as 0.
+    fn mmio(inout self: Entropy, mem: kvm.GuestMemory, a: Allocator, addr: u64, size: i64, write: bool, data: u64) u64 {
+        const now = time.monotonic()
+        self.resume(mem, a, now)
+        const off = addr - self.base
+        if (size != 4 or off >= virtq.CONFIG) {
+            return 0
+        }
+        if (write) {
+            if (self.t.write(mem, off, data) == 0) {
+                self.m.add(metrics.ENTROPY_EVENTS, 1)
+                self.serve(mem, a, now)
+            }
+            return 0
+        }
+        return self.t.read(off)
+    }
+
+    // Requests left waiting on the rate limiter, served once its wait has
+    // passed at now.
+    fn resume(inout self: Entropy, mem: kvm.GuestMemory, a: Allocator, now: i64) void {
+        if (self.lim.until > 0 and !self.lim.waiting(now) and self.t.driver_ok()) {
+            self.m.add(metrics.ENTROPY_LIMITER_EVENTS, 1)
+            self.serve(mem, a, now)
+        }
+    }
+
+    // When its timer is to wake it (limiter.Timer.want): while requests
+    // wait on the limiter at now, when they may go; 0 otherwise.
+    fn wake_at(self: Entropy, now: i64) i64 {
+        return self.lim.due(now)
+    }
+
+    // Every request the guest has made available, each filled and given
+    // back, while the rate limiter admits it (an operation, and the bytes
+    // asked); the interrupt then raised. One it does not admit is left on
+    // the ring, till wake_at.
+    fn serve(inout self: Entropy, mem: kvm.GuestMemory, a: Allocator, now: i64) void {
+        var served = false
+        while (!self.lim.waiting(now)) {
+            const head = self.t.qs[0].pop(mem)
+            if (head < 0) {
+                break
+            }
+            const q = self.t.qs[0]
+            const c = q.chain(mem, @as(u64, head))
+            // Only writable buffers, in guest memory: anything else is not
+            // a request.
+            const good = c.ok and c.readable == 0 and in_memory(q, mem, @as(u64, head), c.count)
+            var bytes: u64 = 0
+            if (good) {
+                bytes = c.writable
+            }
+            if (!self.lim.admit(@as(i64, bytes), now)) {
+                self.t.qs[0].rewind(1)
+                self.m.add(metrics.ENTROPY_THROTTLED, 1)
+                break
+            }
+            var written: u64 = 0
+            if (!good) {
+                self.m.add(metrics.ENTROPY_FAILS, 1)
+            } else if (fill(q, mem, a, @as(u64, head), c.count)) {
+                written = bytes
+                self.m.add(metrics.ENTROPY_BYTES, bytes)
+            } else {
+                self.m.add(metrics.ENTROPY_HOST_FAILS, 1)
+            }
+            if (!self.t.qs[0].push_used(mem, @as(u64, head), written)) {
+                return
+            }
+            served = true
+        }
+        if (served) {
+            self.t.interrupt_status = self.t.interrupt_status | virtq.INT_USED_BUFFER
+            self.raise = true
+        }
+    }
+
+    // Its transport, for a snapshot (state.egg).
+    fn save(self: Entropy, a: Allocator, inout out: Buf(u8)) void {
+        self.t.save(a, &out)
+    }
+
+    // Onto a device made as the snapshot's was, its state as save wrote it;
+    // r.ok false when it is not one.
+    fn load(inout self: Entropy, b: []u8, inout r: state.Cursor) void {
+        const want = self.t
+        self.t = virtq.Transport.load(b, &r)
+        if (self.t.features != want.features or self.t.device_id != want.device_id or self.t.nq != want.nq) {
+            r.ok = false
+        }
+        self.t.features = want.features
+        self.t.device_id = want.device_id
+        self.t.nq = want.nq
+    }
+}
+
+// Whether every buffer of the chain at head (count descriptors) is in
+// guest memory.
+fn in_memory(q: virtq.Queue, mem: kvm.GuestMemory, head: u64, count: u64) bool {
+    var d = head
+    var k: u64 = 0
+    while (k < count) {
+        const x = q.desc_at(mem, d)
+        if (mem.offset(x.addr, @as(i64, x.len)) < 0) {
+            return false
+        }
+        d = x.next
+        k = k + 1
+    }
+    return true
+}
+
+// Each buffer of the chain at head (count descriptors, all writable)
+// filled with random bytes; whether they were.
+fn fill(q: virtq.Queue, mem: kvm.GuestMemory, a: Allocator, head: u64, count: u64) bool {
+    var d = head
+    var k: u64 = 0
+    while (k < count) {
+        const x = q.desc_at(mem, d)
+        if (x.len > 0 and !mem.fill_random(a, x.addr, @as(i64, x.len))) {
+            return false
+        }
+        d = x.next
+        k = k + 1
+    }
+    return true
+}

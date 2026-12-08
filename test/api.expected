@@ -173,6 +173,29 @@ PUT /balloon -> 204
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
   (0 bytes wait for more)
+PUT /entropy -> 204 
+  (0 bytes wait for more)
+PUT /entropy -> 400 {"fault_message": "A token bucket's size must be from 0 to 2^32."}
+  (0 bytes wait for more)
+PUT /entropy -> 400 {"fault_message": "The entropy device takes rate_limiter, once."}
+  (0 bytes wait for more)
+PUT /entropy -> 204 
+  (0 bytes wait for more)
+entropy: true, bandwidth 1000 per 100 ms, ops 10
+GET /entropy -> 400 {"fault_message": "Invalid request method and/or path: GET /entropy"}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The snapshot had an entropy device and none is configured, or the reverse."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The snapshot had an entropy device and none is configured, or the reverse."}
+  (0 bytes wait for more)
+PUT /boot-source -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 204 
+  (0 bytes wait for more)
+PUT /entropy -> 400 {"fault_message": "The requested operation is not supported after starting the microVM."}
+  (0 bytes wait for more)
 GET /balloon -> 400 {"fault_message": "No balloon device is configured."}
   (0 bytes wait for more)
 PATCH /balloon -> 400 {"fault_message": "No balloon device is configured."}
@@ -396,15 +419,17 @@ PUT /drives/c -> 400 {"fault_message": "path_on_host is another drive's, and not
   (0 bytes wait for more)
 PUT /drives/d18 -> 204 
   (0 bytes wait for more)
-PUT /drives/d19 -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
+PUT /drives/d19 -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
   (0 bytes wait for more)
 PUT /drives/d3 -> 204 
   (0 bytes wait for more)
-PUT /network-interfaces/eth0 -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
+PUT /network-interfaces/eth0 -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
   (0 bytes wait for more)
-PUT /vsock -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
+PUT /vsock -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
   (0 bytes wait for more)
-PUT /balloon -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
+PUT /balloon -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
+  (0 bytes wait for more)
+PUT /entropy -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
   (0 bytes wait for more)
 19 drives, the first /d3b, the second /d0
   (41 bytes wait for more)

@@ -24,6 +24,7 @@
 //                                      stats_polling_interval_s
 //     PATCH /balloon                   amount_mib (running too)
 //     PATCH /balloon/statistics        stats_polling_interval_s
+//     PUT /entropy                     rate_limiter
 //     PATCH /vm                        state: Paused, Resumed
 //     PUT /snapshot/create             snapshot_path, mem_file_path,
 //                                      snapshot_type: Full, or Diff with
@@ -34,7 +35,8 @@
 //     GET /, GET /machine-config, GET /balloon,
 //     GET /balloon/statistics (running)
 //
-// Drives, network interfaces, vsock and balloon, at most 19 together
+// Drives, network interfaces, vsock, balloon and entropy device, at most
+// 19 together
 // (virtq.SLOTS), one
 // drive the root; 1 to 32 vCPUs. Once the guest runs, the API still
 // answers, and a change to the configuration is refused.
@@ -47,6 +49,7 @@ const virtq = @import("virtq.egg")
 const snapshot = @import("snapshot.egg")
 const virtio = @import("virtio.egg")
 const balloon = @import("balloon.egg")
+const entropy = @import("entropy.egg")
 const limiter = @import("limiter.egg")
 const mmds = @import("mmds.egg")
 const log = @import("log.egg")
@@ -147,6 +150,9 @@ const Config = owned struct {
     balloon_link: Buf(balloon.Link)
     balloon_irq: u64
     balloon_kick: bool
+    // An entropy device (PUT /entropy), and its rate limiter.
+    has_entropy: bool
+    entropy_rates: limiter.Rates
     // A PATCH of rate limiters to carry out (RATES): drive or interface
     // (devices.DRIVE, IFACE), its index among the devices, and the rates
     // each way given (a drive's in rx).
@@ -175,7 +181,7 @@ const Config = owned struct {
     mmds_store: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .has_entropy = false, .entropy_rates = limiter.no_rates(), .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -357,6 +363,9 @@ const Config = owned struct {
             n = n + 1
         }
         if (self.has_balloon) {
+            n = n + 1
+        }
+        if (self.has_entropy) {
             n = n + 1
         }
         return n >= virtq.SLOTS
@@ -665,7 +674,7 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     if (m != "PUT") {
         return unknown(a, req)
     }
-    const known = p == "/boot-source" or p == "/machine-config" or p == "/actions" or p == "/vsock" or under(p, "/drives/") or under(p, "/network-interfaces/")
+    const known = p == "/boot-source" or p == "/machine-config" or p == "/actions" or p == "/vsock" or p == "/entropy" or under(p, "/drives/") or under(p, "/network-interfaces/")
     if (!known) {
         return unknown(a, req)
     }
@@ -689,6 +698,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     }
     if (p == "/vsock") {
         return vsock_device(a, &cfg, req.body)
+    }
+    if (p == "/entropy") {
+        return entropy_device(a, &cfg, req.body)
     }
     return interface(a, &cfg, p[@len("/network-interfaces/")..], req.body)
 }
@@ -813,7 +825,7 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
+        return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
     }
     const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root, .read_only = ro_now, .rates = rates }
     if (at >= 0) {
@@ -877,7 +889,7 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
+        return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
     }
     var on = false
     if (at >= 0) {
@@ -1437,6 +1449,9 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (cfg.has_balloon and cfg.balloon_mib * MIB > shape.mem_size) {
         return fault(a, "The balloon's amount_mib is more than the snapshot's memory.")
     }
+    if ((shape.rngs > 0) != cfg.has_entropy) {
+        return fault(a, "The snapshot had an entropy device and none is configured, or the reverse.")
+    }
     if (shape.balloons > 0 and snapshot.features(bytes[0..], "BALN", 0) != @as(i64, balloon.features(cfg.balloon_deflate, cfg.balloon_interval > 0))) {
         return fault(a, "The balloon in the snapshot had deflate_on_oom or statistics as not configured, or the reverse.")
     }
@@ -1503,10 +1518,29 @@ fn vsock_device(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "uds_path must be at most 96 bytes, so that it and its _PORT sockets fit a Unix socket address.")
     }
     if (@len(cfg.vsock_path) == 0 and cfg.full()) {
-        return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
+        return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
     }
     cfg.vsock_cid = @as(u64, cid)
     set(a, &cfg.vsock_path, path)
+    return done()
+}
+
+// PUT /entropy: an entropy device, with a rate limiter or none; a second
+// PUT replaces the first's.
+fn entropy_device(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    if (!json.only(body, "rate_limiter")) {
+        return fault(a, "The entropy device takes rate_limiter, once.")
+    }
+    var rates = limiter.no_rates()
+    const bad = parse_rates(body, "rate_limiter", &rates)
+    if (@len(bad) > 0) {
+        return fault(a, bad)
+    }
+    if (!cfg.has_entropy and cfg.full()) {
+        return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
+    }
+    cfg.has_entropy = true
+    cfg.entropy_rates = rates
     return done()
 }
 
@@ -1639,7 +1673,7 @@ fn balloon_request(a: Allocator, inout cfg: Config, m: []u8, p: []u8, body: []u8
             return fault(a, "stats_polling_interval_s must be from 0 to 86400.")
         }
         if (!cfg.has_balloon and cfg.full()) {
-            return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
+            return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
         }
         cfg.has_balloon = true
         cfg.balloon_mib = mib

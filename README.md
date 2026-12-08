@@ -130,12 +130,12 @@ From the host, `ssh -i ubuntu-24.04.id_rsa root@172.16.0.2` logs in.
 With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
-`/machine-config`, `/vsock`, `/balloon`, `/logger`, `/metrics`, `/mmds/config`, `/mmds` and `/actions` with `InstanceStart`, `SendCtrlAltDel` or `FlushMetrics`,
+`/machine-config`, `/vsock`, `/balloon`, `/entropy`, `/logger`, `/metrics`, `/mmds/config`, `/mmds` and `/actions` with `InstanceStart`, `SendCtrlAltDel` or `FlushMetrics`,
 `PATCH /vm`, `/balloon`, `/balloon/statistics`, `/drives/{id}`,
 `/network-interfaces/{id}` and `/mmds`, `PUT /snapshot/create`,
 `PUT /snapshot/load`, and `GET /`, `/machine-config`, `/balloon` and
 `/balloon/statistics` and `/mmds`,
-answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces, vsock and balloon, at most 19
+answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces, vsock, balloon and entropy device, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
 While the guest runs the API still answers, and refuses configuration
 changes; `PATCH /vm`, `PATCH /balloon`, `PATCH /balloon/statistics`,
@@ -333,6 +333,22 @@ MiB again. A snapshot of a guest of 1 GiB with 500 MiB in the balloon
 writes a memory file of 1 GiB that takes 228 MB on disk: the pages given
 back are zeros, left as holes.
 
+With `PUT /entropy` (`rate_limiter`), or `--entropy` on the command
+line, the guest gets a virtio entropy device (virtio-rng) in the slot
+after the balloon (`src/entropy.egg`), as Firecracker's: the driver hands
+over buffers, and the device fills each with random bytes from the host
+kernel (`getrandom`), straight into guest memory; the guest's kernel takes
+it as its hardware RNG (`/dev/hwrng`). A chain with a buffer the device
+may not write, or one outside guest memory, is given back with nothing
+written. Its rate limiter counts each request as an operation and its
+bytes against the bandwidth, as the drives' do. The device is in
+snapshots, and the VMM that loads one needs it configured alike. Its
+metrics are Firecracker's `entropy` group. On Omarchy, Ubuntu takes
+`virtio_rng.0` as its current RNG and reads 20 KiB from `/dev/hwrng` in
+0.12 s, and in 1.97 s with a limit of 1000 bytes per 100 ms (304 requests
+held, each taken up again by the timer); after a snapshot is loaded,
+`/dev/hwrng` reads on.
+
 A drive's `rate_limiter`, and an interface's `rx_rate_limiter` and
 `tx_rate_limiter`, hold it to Firecracker's two token buckets
 (`src/limiter.egg`): `bandwidth` in bytes and `ops` in requests or
@@ -371,8 +387,8 @@ neither.) The metrics file gets a line of JSON every minute and at
 `PUT /actions` `FlushMetrics` (`src/metrics.egg`), with Firecracker's
 names: the time, then each counter since the line before, the drives'
 together (`block`) and each by its id (`block_rootfs`), the network
-interfaces' the same way (`net`, `net_eth0`), the vCPUs' exits, vsock's
-and the balloon's. The devices count as they go; the main thread takes
+interfaces' the same way (`net`, `net_eth0`), the vCPUs' exits, vsock's,
+the balloon's and the entropy device's. The devices count as they go; the main thread takes
 them between exits to write the line and clear the counters, as it does
 for a snapshot. On Omarchy, a FlushMetrics after the guest read 20 MiB
 from a second drive gives `block_data` 20971520 `read_bytes`.
@@ -451,7 +467,7 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 eggc build --release src/main.egg -o build/firecracker
 CC=tools/cc-static.sh eggc build --release src/main.egg -o build/firecracker   # for the jailer
 eggc build --release src/jailer.egg -o build/jailer
-./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--no-seccomp | --seccomp-log] [CMDLINE]
+./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--no-seccomp | --seccomp-log] [CMDLINE]
 ./build/firecracker --api-sock PATH [--no-seccomp | --seccomp-log]
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src
@@ -460,10 +476,10 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/jail.egg`, `test/seccomp.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg`, `test/entropy.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/jail.egg`, `test/seccomp.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
-device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; the seccomp test runs the filter's program as the kernel would; and the ACPI test follows the tables from the RSDP.
+device; the balloon test holds the API's side of the device's state; the entropy test drives the device as Linux's virtio_rng does; the vsock test plays the muxer over the device's channels; the seccomp test runs the filter's program as the kernel would; and the ACPI test follows the tables from the RSDP.
 `run-omarchy.sh [--initramfs | --ubuntu]` syncs this and the Egg compiler
 to a Linux VM over ssh, builds there and boots; `--ubuntu` boots a copy of
 Firecracker's `ubuntu-24.04.ext4`, so the guest's writes never reach the

@@ -13,6 +13,7 @@ const api = @import("firecracker/api")
 const state = @import("firecracker/state")
 const vsock = @import("firecracker/vsock")
 const balloon = @import("firecracker/balloon")
+const entropy = @import("firecracker/entropy")
 const limiter = @import("firecracker/limiter")
 const log = @import("firecracker/log")
 const serial = @import("firecracker/serial")
@@ -112,12 +113,12 @@ fn devices(io: Io, a: Allocator, cfg: api.Config) void {
 // KVM's sections zeros: vsock 0 without a VSCK section, 1 with one, 2
 // with one whose device offered a feature more.
 fn state_file(a: Allocator, threads: Threads, path: str, vsk: i64) !void {
-    try state_file_with(a, threads, path, vsk, false)
+    try state_file_with(a, threads, path, vsk, false, false)
 }
 
 // The same, with a balloon's section (deflate_on_oom, no statistics) when
-// bal.
-fn state_file_with(a: Allocator, threads: Threads, path: str, vsk: i64, bal: bool) !void {
+// bal, and an entropy device's when rng.
+fn state_file_with(a: Allocator, threads: Threads, path: str, vsk: i64, bal: bool, rng: bool) !void {
     var f = Buf(u8).empty
     defer a.free(f)
     a.append_str(&f, state.MAGIC)
@@ -176,6 +177,12 @@ fn state_file_with(a: Allocator, threads: Threads, path: str, vsk: i64, bal: boo
         b.save(a, &x)
         b.deinit(a)
         state.put_section(a, &f, "BALN", 0, x)
+    }
+    if (rng) {
+        var x = Buf(u8).empty
+        defer a.free(x)
+        entropy.Entropy.init(0).save(a, &x)
+        state.put_section(a, &f, "ENTR", 0, x)
     }
     kvm.remove_path(a, path)
     try kvm.write_file(a, path, f)
@@ -323,7 +330,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     // A balloon in the snapshot (deflate_on_oom, no statistics): none
     // configured; one without deflate_on_oom; one asking more than the
     // snapshot's 512 MiB; one alike, refused only for the memory file.
-    try state_file_with(a, threads, st, 0, true)
+    try state_file_with(a, threads, st, 0, true, false)
     one(io, a, &plain, "PUT", "/snapshot/load", load)
     var withb = api.Config.init()
     defer withb.deinit(a)
@@ -333,6 +340,27 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &withb, "PUT", "/snapshot/load", load)
     one(io, a, &withb, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": true}")
     one(io, a, &withb, "PUT", "/snapshot/load", load)
+
+    // The entropy device: PUT with no rate limiter, a bad one, an unknown
+    // field, then one with a limiter replacing it; refused once running.
+    // Loads: an entropy device in the snapshot and none configured, the
+    // reverse, and one alike, refused only for the memory file.
+    var en = api.Config.init()
+    defer en.deinit(a)
+    one(io, a, &en, "PUT", "/entropy", "{}")
+    one(io, a, &en, "PUT", "/entropy", "{\"rate_limiter\": {\"bandwidth\": {\"size\": -1, \"refill_time\": 100}}}")
+    one(io, a, &en, "PUT", "/entropy", "{\"rate_limiter\": null, \"rate\": 1}")
+    one(io, a, &en, "PUT", "/entropy", "{\"rate_limiter\": {\"bandwidth\": {\"size\": 1000, \"refill_time\": 100}, \"ops\": {\"size\": 10, \"refill_time\": 1000}}}")
+    io.print("entropy: ", en.has_entropy, ", bandwidth ", en.entropy_rates.bandwidth.size, " per ", en.entropy_rates.bandwidth.refill_ms, " ms, ops ", en.entropy_rates.ops.size)
+    one(io, a, &en, "GET", "/entropy", "")
+    try state_file_with(a, threads, st, 0, false, true)
+    one(io, a, &plain, "PUT", "/snapshot/load", load)
+    one(io, a, &en, "PUT", "/snapshot/load", load)
+    try state_file(a, threads, st, 0)
+    one(io, a, &en, "PUT", "/snapshot/load", load)
+    one(io, a, &en, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &en, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &en, "PUT", "/entropy", "{}")
 
     // The balloon: PUT before the start, its fields checked; GET; PATCH
     // of the amount and the interval; statistics once running; the amount
@@ -523,7 +551,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &shared, "PUT", "/drives/b", "{\"drive_id\": \"b\", \"path_on_host\": \"/img\", \"is_root_device\": false, \"is_read_only\": true}")
     one(io, a, &shared, "PUT", "/drives/c", "{\"drive_id\": \"c\", \"path_on_host\": \"/img\", \"is_root_device\": false}")
 
-    // 19 devices at most, drives and interfaces together.
+    // 19 devices at most, drives, interfaces and the rest together.
     var many = api.Config.init()
     defer many.deinit(a)
     var body2 = Buf(u8).empty
@@ -560,6 +588,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &many, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\"}")
     one(io, a, &many, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
     one(io, a, &many, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": false}")
+    one(io, a, &many, "PUT", "/entropy", "{}")
     const first = many.drive_paths(a)
     defer a.free(first)
     io.print(@len(first), " drives, the first ", first[0], ", the second ", first[1])

@@ -16,6 +16,7 @@ const virtio = @import("virtio.egg")
 const vnet = @import("net.egg")
 const vsock = @import("vsock.egg")
 const balloon = @import("balloon.egg")
+const entropy = @import("entropy.egg")
 const i8042 = @import("i8042.egg")
 const virtq = @import("virtq.egg")
 const state = @import("state.egg")
@@ -71,8 +72,10 @@ const Devices = owned struct {
     vsocks: Buf(vsock.Vsock)
     // The balloon, when there is one (balloon.egg).
     balloons: Buf(balloon.Balloon)
-    // Each drive's timer, then each interface's, for their rate limiters'
-    // waits (limiter.egg).
+    // The entropy device, when there is one (entropy.egg).
+    rngs: Buf(entropy.Entropy)
+    // Each drive's timer, then each interface's, then the entropy
+    // device's, for their rate limiters' waits (limiter.egg).
     timers: Buf(limiter.Timer)
     // What the guest wrote to the console, up to its newline.
     line: Buf(u8)
@@ -92,13 +95,14 @@ const Devices = owned struct {
     keys: Atomic
     kbd_on: Atomic
 
-    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), sink vsocks: Buf(vsock.Vsock), sink balloons: Buf(balloon.Balloon), sink timers: Buf(limiter.Timer), lg: log.Log, live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
-        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .vsocks = vsocks, .balloons = balloons, .timers = timers, .line = Buf(u8).empty, .live = live, .lg = lg, .exits = 0, .vcpu_m = metrics.zero(), .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
+    fn init(mem: kvm.GuestMemory, vm: kvm.Vm, sink blks: Buf(virtio.Blk), sink nets: Buf(vnet.NetDevice), sink ports: Buf(vnet.RxPort), sink vsocks: Buf(vsock.Vsock), sink balloons: Buf(balloon.Balloon), sink rngs: Buf(entropy.Entropy), sink timers: Buf(limiter.Timer), lg: log.Log, live: bool, sink rx: Receiver(u8), sink rx_on: Atomic, sink keys: Atomic, sink kbd_on: Atomic) Devices {
+        return Devices{ .mem = mem, .vm = vm, .uart = serial.Serial.init(), .kbd = i8042.I8042.init(), .blks = blks, .nets = nets, .ports = ports, .vsocks = vsocks, .balloons = balloons, .rngs = rngs, .timers = timers, .line = Buf(u8).empty, .live = live, .lg = lg, .exits = 0, .vcpu_m = metrics.zero(), .rx = rx, .rx_on = rx_on, .keys = keys, .kbd_on = kbd_on }
     }
 
     // A snapshot's device state (state.egg) onto these devices, made as the
     // snapshot's were: the UART, the i8042, each drive and interface,
-    // vsock, its connections reset (Vsock.restored), and the balloon; the
+    // vsock, its connections reset (Vsock.restored), the balloon and the
+    // entropy device; the
     // requests and frames a rate limiter held on a ring, served. A
     // section that does not read whole, a queue whose rings are not in
     // guest memory, or another number of devices, refuses it. A drive whose
@@ -117,7 +121,7 @@ const Devices = owned struct {
         if (s.len < 0 or !r.ok or r.pos != s.at + s.len) {
             return error.BadState
         }
-        if (state.find(b, "BLK_", @as(u64, @len(self.blks))).len >= 0 or state.find(b, "NET_", @as(u64, @len(self.nets))).len >= 0 or state.find(b, "VSCK", @as(u64, @len(self.vsocks))).len >= 0 or state.find(b, "BALN", @as(u64, @len(self.balloons))).len >= 0) {
+        if (state.find(b, "BLK_", @as(u64, @len(self.blks))).len >= 0 or state.find(b, "NET_", @as(u64, @len(self.nets))).len >= 0 or state.find(b, "VSCK", @as(u64, @len(self.vsocks))).len >= 0 or state.find(b, "BALN", @as(u64, @len(self.balloons))).len >= 0 or state.find(b, "ENTR", @as(u64, @len(self.rngs))).len >= 0) {
             return error.DevicesDiffer
         }
         var i = 0
@@ -184,6 +188,24 @@ const Devices = owned struct {
             }
             i = i + 1
         }
+        i = 0
+        while (i < @len(self.rngs)) {
+            s = state.find(b, "ENTR", @as(u64, i))
+            r = state.Cursor.init(s.at, s.at + s.len)
+            self.rngs[i].load(b, &r)
+            if (s.len < 0 or !r.ok or r.pos != s.at + s.len or !rings_ok(self.rngs[i].t, self.mem)) {
+                return error.BadState
+            }
+            // Requests its rate limiter held on the ring, served now.
+            if (self.rngs[i].t.driver_ok()) {
+                self.rngs[i].serve(self.mem, a, time.monotonic())
+                self.timers[self.rng_timer(i)].want(self.rngs[i].wake_at(time.monotonic()))
+                if (self.rngs[i].take_irq()) {
+                    try self.vm.irq_pulse(a, self.rngs[i].irq)
+                }
+            }
+            i = i + 1
+        }
         // What the restored UART and i8042 say for the input and API
         // threads, which raise their interrupts only when these are set.
         if (self.uart.rx_irq_on()) {
@@ -213,6 +235,7 @@ const Devices = owned struct {
         a.free(self.ports)
         a.free(self.vsocks)
         a.free(self.balloons)
+        a.free(self.rngs)
         a.free(self.timers)
         a.free(self.line)
         self.rx.close()
@@ -319,6 +342,21 @@ const Devices = owned struct {
                 }
                 i = i + 1
             }
+            i = 0
+            while (i < @len(self.rngs)) {
+                if (self.rngs[i].owns(exit.addr)) {
+                    const v = self.rngs[i].mmio(self.mem, a, exit.addr, exit.size, exit.write, exit.data)
+                    if (!exit.write) {
+                        try vcpu.complete_read(exit, v)
+                    }
+                    self.timers[self.rng_timer(i)].want(self.rngs[i].wake_at(time.monotonic()))
+                    if (self.rngs[i].take_irq()) {
+                        try self.vm.irq_pulse(a, self.rngs[i].irq)
+                    }
+                    return GOES_ON
+                }
+                i = i + 1
+            }
             if (!exit.write) {
                 try vcpu.complete_read(exit, 0)
             }
@@ -371,6 +409,11 @@ const Devices = owned struct {
         }
     }
 
+    // The entropy device i's timer: after the drives' and interfaces'.
+    fn rng_timer(self: Devices, i: i64) i64 {
+        return @len(self.blks) + @len(self.nets) + i
+    }
+
     // An access to network interface i; its interrupt is an edge.
     fn net_access(inout self: Devices, a: Allocator, vcpu: kvm.Vcpu, exit: kvm.Exit, i: i64) !void {
         const v = self.nets[i].mmio(self.mem, a, &self.ports[i], exit.addr, exit.size, exit.write, exit.data)
@@ -386,7 +429,8 @@ const Devices = owned struct {
     // The metrics line (metrics.egg), from the main thread: the time
     // (utc_ms), then each group, the drives' and the interfaces' totals and
     // each by its id (drive_ids in the drives' order, iface_ids), the
-    // vCPUs', vsock's and the balloon's; every counter cleared after.
+    // vCPUs', vsock's, the balloon's and the entropy device's; every
+    // counter cleared after.
     fn metrics(inout self: Devices, a: Allocator, inout out: Buf(u8), drive_ids: Buf(str), iface_ids: Buf(str), utc_ms: i64) void {
         a.append_str(&out, "{\"utc_timestamp_ms\": ")
         a.append_int(&out, utc_ms)
@@ -440,6 +484,11 @@ const Devices = owned struct {
         i = 0
         while (i < @len(self.balloons)) {
             metrics.group(a, &out, "balloon", metrics.BALLOON_NAMES, self.balloons[i].take_metrics())
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(self.rngs)) {
+            metrics.group(a, &out, "entropy", metrics.ENTROPY_NAMES, self.rngs[i].take_metrics())
             i = i + 1
         }
         a.append_str(&out, "}\n")

@@ -694,6 +694,7 @@ fn random_bytes(a: Allocator, inout b: Buf(u8)) bool {
 // The jailer's system calls (jail.egg), Linux x86_64's numbers: each the
 // kernel's result, below 0 for an error.
 const SYS_GETPID = 39
+const SYS_GETRANDOM = 318
 const SYS_FORK = 57
 const SYS_EXECVE = 59
 const SYS_CHDIR = 80
@@ -1690,6 +1691,47 @@ const GuestMemory = struct {
         }
         const at = @as(i64, @intFromPtr(@ptrAdd(self.base, off)))
         return syscall(SYS_MADVISE, at, n, MADV_DONTNEED, 0, 0) == 0
+    }
+
+    // The n bytes at addr filled with random bytes from the kernel
+    // (getrandom, as Firecracker's entropy device has them; /dev/urandom
+    // on a system other than Linux, the tests). Whether they were.
+    fn fill_random(self: GuestMemory, a: Allocator, addr: u64, n: i64) bool {
+        const off = self.offset(addr, n)
+        if (off < 0) {
+            return false
+        }
+        self.mark(off, n)
+        if (!on_linux(a)) {
+            var b = a.alloc(n, @as(u8, 0))
+            defer a.free(b)
+            if (!random_bytes(a, &b)) {
+                return false
+            }
+            var i = 0
+            while (i < n) {
+                @ptrAdd(self.base, off + i).* = b[i]
+                i = i + 1
+            }
+            return true
+        }
+        // A large request may come back short (or interrupted): the rest
+        // asked again.
+        var done = 0
+        var tries = 0
+        while (done < n) {
+            const at = @as(i64, @intFromPtr(@ptrAdd(self.base, off + done)))
+            const got = syscall(SYS_GETRANDOM, at, n - done, 0, 0, 0)
+            if (got <= 0) {
+                tries = tries + 1
+                if (tries == 3) {
+                    return false
+                }
+            } else {
+                done = done + got
+            }
+        }
+        return true
     }
 
     // Copies bytes into guest memory at guest physical address addr.

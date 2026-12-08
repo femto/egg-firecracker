@@ -73,6 +73,16 @@ const BALLOON_DEFLATE = 1
 const BALLOON_STATS = 2
 const BALLOON_NAMES = "inflate_count deflate_count stats_updates_count"
 
+// activate_fails stays 0: the device has nothing to fail at activation.
+const ENTROPY_ACTIVATE_FAILS = 0
+const ENTROPY_FAILS = 1
+const ENTROPY_EVENTS = 2
+const ENTROPY_BYTES = 3
+const ENTROPY_HOST_FAILS = 4
+const ENTROPY_THROTTLED = 5
+const ENTROPY_LIMITER_EVENTS = 6
+const ENTROPY_NAMES = "activate_fails entropy_event_fails entropy_event_count entropy_bytes host_rng_fails entropy_rate_limiter_throttled rate_limiter_event_count"
+
 // "name": {"counter": n, ...} at the end of out, after a comma; names
 // gives the counters' names in order. name, which holds a drive's or
 // interface's id as configured, is written as a JSON string, escaped.
