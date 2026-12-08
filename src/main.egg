@@ -92,6 +92,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Given, even as "": the defaults are only for no CMDLINE at all.
     var have_cmdline = false
     var level = seccomp.KILL
+    var seccomp_set = false
     var i = 2
     while (i < args.len()) {
         const arg = args.get(i)
@@ -127,7 +128,13 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
             }
             i = i + 2
         } else if (seccomp_level(arg) >= 0) {
+            // One of them, once: they ask for different filters.
+            if (seccomp_set) {
+                io.eprint(USAGE)
+                return
+            }
             level = seccomp_level(arg)
+            seccomp_set = true
             i = i + 1
         } else {
             cmdline = arg

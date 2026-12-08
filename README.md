@@ -423,15 +423,15 @@ sees only `api.sock dev firecracker rootfs.ext4 vmlinux` as `/`, and its
 cgroup and limits are those asked.
 
 The VMM filters its own system calls with seccomp (`src/seccomp.egg`), as
-Firecracker does: once the VM is set up, before its threads start, every
-thread may make only the 47 calls the VMM needs from then on, `ioctl` only
+Firecracker does: once the VM is set up, before the device and vCPU
+threads start, every thread (the API's, already running, too) may make only the 47 calls the VMM needs from then on, `ioctl` only
 with the 30 requests used once running (`KVM_RUN`, the interrupt lines, a
 snapshot's reads of KVM's state, the TAP's offloads, the terminal's) and
 `socket` only for `AF_UNIX`; another architecture's calls are refused
 too. Anything else kills the process (`SIGSYS`). `--seccomp-log` lets
-such calls through and has the kernel log each (`journalctl -k`, `audit:
-type=1326 ... syscall=N`), for finding what a new feature needs;
-`--no-seccomp` installs none. The list is what an `strace -ff` of the VMM
+x86_64's other calls through and has the kernel log each (`journalctl -k`, `audit:
+type=1326 ... syscall=N`), for finding what a new feature needs
+(another architecture's are still killed); `--no-seccomp` installs none. The list is what an `strace -ff` of the VMM
 driven through every feature showed it making once running, and what the
 code reaches that the trace did not. On Omarchy, with the filter killing,
 the VMM boots Ubuntu through the API with two vCPUs, two drives (one

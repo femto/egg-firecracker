@@ -1,6 +1,6 @@
 instructions: 92
-read allow, futex allow, clone3 allow
-execve kill (log: log), bind kill, 436 kill
-ioctl KVM_RUN allow, TCSETSF2 allow, KVM_CREATE_VCPU kill (log: log)
-socket AF_UNIX allow, AF_INET kill (log: log)
+system calls 0 to 511: 49 let through, 0 wrong
+  read write close stat fstat poll lseek mmap mprotect munmap brk rt_sigaction rt_sigprocmask ioctl pread64 pwrite64 sched_yield mremap madvise getpid socket connect accept sendto shutdown setsockopt clone exit uname fcntl fsync ftruncate rename unlink rt_sigtimedwait gettid futex restart_syscall clock_gettime clock_nanosleep exit_group tgkill openat newfstatat set_robust_list pipe2 getrandom rseq clone3
+ioctl: 30 of 30 requests let through; KVM_CREATE_VCPU kill, KVM_SET_REGS kill, KVM_SET_USER_MEMORY_REGION kill, TUNSETIFF kill (log: log)
+socket: domains let through: 1; AF_INET kill (log: log)
 i386 read kill (log: kill)
