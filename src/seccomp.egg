@@ -1,0 +1,229 @@
+// A seccomp filter for the VMM, as Firecracker has one: once the VM is set
+// up, before its threads start, every thread (TSYNC, and those started after,
+// which inherit it) may make only the system calls the VMM needs from then
+// on. Anything else is refused as the level says: the process killed
+// (KILL, the default), or let through and written to the kernel's log
+// (LOG, for finding what a new feature needs: journalctl -k shows each
+// one as "audit: type=1326 ... syscall=N").
+//
+// The list (program's calls) is what a VMM driven through every feature was traced
+// making once running (strace -ff: boot, drives with limits, the TAP
+// device, MMDS, vsock, the balloon, metrics, a pause, a snapshot and its
+// load), and what the code reaches that the trace did not (a vsock
+// half-close, realloc's mremap, restart_syscall). Two are held to their
+// arguments: ioctl to the requests used once running (its ioctls: KVM_RUN and
+// the rest, TUNSETOFFLOAD, the terminal's), and socket to AF_UNIX (the
+// vsock muxer's connections to the host). What only setting up needs
+// (execve, bind, listen, creating the VM and vCPUs, restoring their state)
+// is not in it: the filter comes after.
+//
+// The program is classic BPF over struct seccomp_data: nr at 0, arch at
+// 4, the arguments from 16, 8 bytes each.
+uses alloc, fs
+const kvm = @import("kvm.egg")
+
+const OFF = 0
+const LOG = 1
+const KILL = 2
+
+const RET_KILL_PROCESS: u64 = 0x80000000
+const RET_LOG: u64 = 0x7ffc0000
+const RET_ALLOW: u64 = 0x7fff0000
+const AUDIT_ARCH_X86_64: u64 = 0xc000003e
+
+// BPF instruction codes.
+const LD_W_ABS: u64 = 0x20
+const JEQ_K: u64 = 0x15
+const RET_K: u64 = 0x06
+
+const NR_IOCTL: u64 = 16
+const NR_SOCKET: u64 = 41
+const AF_UNIX: u64 = 1
+
+// The filter for level (LOG or KILL), as sock_filter instructions of 8
+// bytes each: code (u16), jt, jf (u8), k (u32).
+fn program(a: Allocator, level: i64) Buf(u8) {
+    var deny = RET_KILL_PROCESS
+    if (level == LOG) {
+        deny = RET_LOG
+    }
+    // The system calls allowed with any arguments, by x86_64 number.
+    const calls = [47]u64{
+        0,    // read
+        1,    // write
+        3,    // close
+        4,    // stat
+        5,    // fstat
+        7,    // poll
+        8,    // lseek
+        9,    // mmap
+        10,   // mprotect
+        11,   // munmap
+        12,   // brk
+        13,   // rt_sigaction
+        14,   // rt_sigprocmask
+        17,   // pread64
+        18,   // pwrite64
+        24,   // sched_yield
+        25,   // mremap
+        28,   // madvise
+        39,   // getpid
+        42,   // connect
+        43,   // accept
+        44,   // sendto
+        48,   // shutdown
+        54,   // setsockopt
+        56,   // clone
+        60,   // exit
+        63,   // uname
+        72,   // fcntl
+        74,   // fsync
+        77,   // ftruncate
+        82,   // rename
+        87,   // unlink
+        128,  // rt_sigtimedwait
+        186,  // gettid
+        202,  // futex
+        219,  // restart_syscall
+        228,  // clock_gettime
+        230,  // clock_nanosleep
+        231,  // exit_group
+        234,  // tgkill
+        257,  // openat
+        262,  // newfstatat
+        273,  // set_robust_list
+        293,  // pipe2
+        318,  // getrandom
+        334,  // rseq
+        435,  // clone3
+    }
+    // The ioctl requests allowed once running: the vCPUs' (KVM_RUN, the
+    // interrupt lines, pausing), a snapshot's reads of KVM's state, the
+    // TAP device's offloads, a metrics FIFO's room, and the terminal's
+    // settings (put back as the VMM ends).
+    const ioctls = [30]u64{
+        kvm.KVM_RUN,
+        kvm.KVM_IRQ_LINE,
+        kvm.KVM_SET_SIGNAL_MASK,
+        kvm.KVM_GET_MP_STATE,
+        kvm.KVM_KVMCLOCK_CTRL,
+        kvm.KVM_GET_REGS,
+        kvm.KVM_GET_SREGS,
+        kvm.KVM_GET_XSAVE,
+        kvm.KVM_GET_XCRS,
+        kvm.KVM_GET_LAPIC,
+        kvm.KVM_GET_VCPU_EVENTS,
+        kvm.KVM_GET_DEBUGREGS,
+        kvm.KVM_GET_MSRS,
+        kvm.KVM_GET_CPUID2,
+        kvm.KVM_GET_TSC_KHZ,
+        kvm.KVM_GET_IRQCHIP,
+        kvm.KVM_GET_PIT2,
+        kvm.KVM_GET_CLOCK,
+        kvm.KVM_GET_DIRTY_LOG,
+        kvm.KVM_GET_MSR_INDEX_LIST,
+        kvm.TUNSETOFFLOAD,
+        kvm.FIONREAD,
+        0x5401,       // TCGETS
+        0x5402,       // TCSETS
+        0x5403,       // TCSETSW
+        0x5404,       // TCSETSF
+        0x802c542a,   // TCGETS2
+        0x402c542b,   // TCSETS2
+        0x402c542c,   // TCSETSW2
+        0x402c542d,   // TCSETSF2
+    }
+    var p = Buf(u8).empty
+    // Only x86_64's numbers: another ABI's are another table.
+    op(a, &p, LD_W_ABS, 0, 0, 4)
+    op(a, &p, JEQ_K, 1, 0, AUDIT_ARCH_X86_64)
+    op(a, &p, RET_K, 0, 0, RET_KILL_PROCESS)
+    op(a, &p, LD_W_ABS, 0, 0, 0)
+    // ioctl and socket to their argument checks, after the list and the
+    // two returns.
+    const n = @len(calls)
+    op(a, &p, JEQ_K, @as(u64, n + 3), 0, NR_IOCTL)
+    op(a, &p, JEQ_K, @as(u64, n + 2 + 2 + @len(ioctls) + 1), 0, NR_SOCKET)
+    var i = 0
+    while (i < n) {
+        // To the ALLOW after the list: n - 1 - i further on, past the
+        // deny before it.
+        op(a, &p, JEQ_K, @as(u64, n - i), 0, calls[i])
+        i = i + 1
+    }
+    op(a, &p, RET_K, 0, 0, deny)
+    op(a, &p, RET_K, 0, 0, RET_ALLOW)
+    // ioctl: its request, args[1]'s low 32 bits.
+    op(a, &p, LD_W_ABS, 0, 0, 24)
+    const m = @len(ioctls)
+    i = 0
+    while (i < m) {
+        op(a, &p, JEQ_K, @as(u64, m - i), 0, ioctls[i])
+        i = i + 1
+    }
+    op(a, &p, RET_K, 0, 0, deny)
+    op(a, &p, RET_K, 0, 0, RET_ALLOW)
+    // socket: its domain, args[0].
+    op(a, &p, LD_W_ABS, 0, 0, 16)
+    op(a, &p, JEQ_K, 1, 0, AF_UNIX)
+    op(a, &p, RET_K, 0, 0, deny)
+    op(a, &p, RET_K, 0, 0, RET_ALLOW)
+    return p
+}
+
+fn op(a: Allocator, inout p: Buf(u8), code: u64, jt: u64, jf: u64, k: u64) void {
+    a.push(&p, @as(u8, code & 0xff))
+    a.push(&p, @as(u8, code >> 8))
+    a.push(&p, @as(u8, jt))
+    a.push(&p, @as(u8, jf))
+    a.push(&p, @as(u8, k & 0xff))
+    a.push(&p, @as(u8, (k >> 8) & 0xff))
+    a.push(&p, @as(u8, (k >> 16) & 0xff))
+    a.push(&p, @as(u8, k >> 24))
+}
+
+// What the filter decides for a call: nr, the arch, and its first two
+// arguments, as the kernel would run the program; for the tests.
+fn verdict(p: Buf(u8), arch: u64, nr: u64, arg0: u64, arg1: u64) u64 {
+    var acc: u64 = 0
+    var pc = 0
+    while (pc * 8 < @len(p)) {
+        const at = pc * 8
+        const code = @as(u64, p[at]) | (@as(u64, p[at + 1]) << 8)
+        const jt = @as(i64, p[at + 2])
+        const jf = @as(i64, p[at + 3])
+        const k = @as(u64, p[at + 4]) | (@as(u64, p[at + 5]) << 8) | (@as(u64, p[at + 6]) << 16) | (@as(u64, p[at + 7]) << 24)
+        if (code == LD_W_ABS) {
+            if (k == 0) {
+                acc = nr
+            } else if (k == 4) {
+                acc = arch
+            } else if (k == 16) {
+                acc = arg0 & 0xffffffff
+            } else if (k == 24) {
+                acc = arg1 & 0xffffffff
+            }
+            pc = pc + 1
+        } else if (code == JEQ_K) {
+            if (acc == k) {
+                pc = pc + 1 + jt
+            } else {
+                pc = pc + 1 + jf
+            }
+        } else {
+            return k
+        }
+    }
+    return RET_KILL_PROCESS
+}
+
+// The filter for level installed on every thread (TSYNC), after
+// no_new_privs; nothing at OFF. Whether it was.
+fn install(a: Allocator, level: i64) bool {
+    if (level == OFF) {
+        return true
+    }
+    const p = program(a, level)
+    defer a.free(p)
+    return kvm.seccomp_install(a, p)
+}

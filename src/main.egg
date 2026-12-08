@@ -34,6 +34,7 @@ const limiter = @import("limiter.egg")
 const log = @import("log.egg")
 const metrics = @import("metrics.egg")
 const mmds = @import("mmds.egg")
+const seccomp = @import("seccomp.egg")
 const virtq = @import("virtq.egg")
 const api = @import("api.egg")
 const i8042 = @import("i8042.egg")
@@ -41,7 +42,7 @@ const devices = @import("devices.egg")
 const snapshot = @import("snapshot.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [CMDLINE]\n       firecracker --api-sock PATH"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
 // Messages between the vsock device and its muxer, waiting at most: the
@@ -59,11 +60,19 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
         return
     }
     if (args.get(1) == "--api-sock") {
-        if (args.len() != 3) {
+        if (args.len() < 3 or args.len() > 4) {
             io.eprint(USAGE)
             return
         }
-        from_api(io, files, a, threads, args.get(2)) catch |e| {
+        var level = seccomp.KILL
+        if (args.len() == 4) {
+            level = seccomp_level(args.get(3))
+            if (level < 0) {
+                io.eprint(USAGE)
+                return
+            }
+        }
+        from_api(io, files, a, threads, args.get(2), level) catch |e| {
             io.eprint("firecracker: ", @errorName(e))
         }
         return
@@ -82,6 +91,8 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     var cmdline = ""
     // Given, even as "": the defaults are only for no CMDLINE at all.
     var have_cmdline = false
+    var level = seccomp.KILL
+    var seccomp_set = false
     var i = 2
     while (i < args.len()) {
         const arg = args.get(i)
@@ -116,6 +127,15 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
                 return
             }
             i = i + 2
+        } else if (seccomp_level(arg) >= 0) {
+            // One of them, once: they ask for different filters.
+            if (seccomp_set) {
+                io.eprint(USAGE)
+                return
+            }
+            level = seccomp_level(arg)
+            seccomp_set = true
+            i = i + 1
         } else {
             cmdline = arg
             have_cmdline = true
@@ -136,7 +156,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full) catch |e| {
+    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full, level) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
@@ -479,9 +499,12 @@ const Report = owned struct {
     mmds_v2: bool
     mmds_ip: u64
     mmds_store: str
+    // The seccomp filter's level (seccomp.egg): KILL unless --no-seccomp
+    // or --seccomp-log.
+    seccomp: i64
 
-    fn none() Report {
-        return Report{ .lg = log.default(), .metrics_path = "", .drive_ids = Buf(str).empty, .iface_ids = Buf(str).empty, .mmds_on = Buf(bool).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = "{}" }
+    fn none(level: i64) Report {
+        return Report{ .lg = log.default(), .metrics_path = "", .drive_ids = Buf(str).empty, .iface_ids = Buf(str).empty, .mmds_on = Buf(bool).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = "{}", .seccomp = level }
     }
 
     fn deinit(sink self: Report, a: Allocator) void {
@@ -586,9 +609,20 @@ fn count(s: str) i64 {
     return n
 }
 
+// The seccomp level a flag asks for (seccomp.egg); -1 for no such flag.
+fn seccomp_level(flag: str) i64 {
+    if (flag == "--no-seccomp") {
+        return seccomp.OFF
+    }
+    if (flag == "--seccomp-log") {
+        return seccomp.LOG
+    }
+    return -1
+}
+
 // The guest as the API configures it: requests until InstanceStart, then
 // the run, with the API answering on a thread of its own.
-fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void {
+fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str, level: i64) !void {
     // The VM made first, for the API thread to raise the keyboard's IRQ.
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
@@ -625,7 +659,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     const lims = Limits{ .drives = cfg.drive_rates(a), .rx = cfg.iface_rates(a, true), .tx = cfg.iface_rates(a, false) }
     defer lims.deinit(a)
     // The log and metrics as configured, and the ids the metrics name.
-    const report = Report{ .lg = cfg.log, .metrics_path = a.leak(cfg.metrics_path), .drive_ids = cfg.drive_ids(a), .iface_ids = cfg.iface_ids(a), .mmds_on = api.mmds_ifaces_of(cfg, a), .mmds_v2 = cfg.mmds_v2, .mmds_ip = cfg.mmds_ip, .mmds_store = a.leak(api.mmds_text(cfg)) }
+    const report = Report{ .lg = cfg.log, .metrics_path = a.leak(cfg.metrics_path), .drive_ids = cfg.drive_ids(a), .iface_ids = cfg.iface_ids(a), .mmds_on = api.mmds_ifaces_of(cfg, a), .mmds_v2 = cfg.mmds_v2, .mmds_ip = cfg.mmds_ip, .mmds_store = a.leak(api.mmds_text(cfg)), .seccomp = level }
     defer report.deinit(a)
     const mem_size = cfg.mem_mib * api.MIB
     const vcpus = cfg.vcpus
@@ -664,7 +698,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track)
 }
 
-fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str) !void {
+fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str, level: i64) !void {
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
     try vm.create_irqchip(a)
@@ -686,7 +720,7 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     defer unused.deinit(a)
     const lims = Limits{ .drives = Buf(limiter.Rates).empty, .rx = Buf(limiter.Rates).empty, .tx = Buf(limiter.Rates).empty }
     defer lims.deinit(a)
-    const report = Report.none()
+    const report = Report.none(level)
     defer report.deinit(a)
     try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false)
 }
@@ -742,6 +776,18 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     errdefer kvm.close_file(vwake.r)
     errdefer kvm.close_file(vwake.w)
     var opened = try open_devices(io, a, rep.lg, drives, read_only, taps, macs)
+    // From here on, only the system calls the VMM needs once running, on
+    // every thread, those to come included (seccomp.egg): what only
+    // setting up needs (the VM made, its state booted or loaded, files and
+    // sockets opened) is done. The last thing that may fail.
+    if (!seccomp.install(a, rep.seccomp)) {
+        if (rep.lg.on(log.ERROR)) {
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] the seccomp filter could not be installed")
+        }
+        close_blks(a, opened.blks)
+        close_nets(a, opened.nets)
+        return error.SeccompFailed
+    }
     // Past here nothing fails: the devices, and the channels and Atomics
     // made from here, go to the vCPU threads.
     // Each network interface's frames from its TAP device come on a

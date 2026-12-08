@@ -13,11 +13,11 @@
 # eth0: 172.16.0.2, reachable from the VM as root@172.16.0.2 with
 # ~/fc/ubuntu-24.04.id_rsa.
 #
-# Overrides: OMARCHY_HOST (default femto@192.168.109.129), EGG_DIR (the Egg
+# Overrides: OMARCHY_HOST (default femto@192.168.71.4), EGG_DIR (the Egg
 # compiler checkout, default ../egg), KERNEL (path on Omarchy).
 set -euo pipefail
 
-HOST="${OMARCHY_HOST:-femto@192.168.109.129}"
+HOST="${OMARCHY_HOST:-femto@192.168.71.4}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 EGG_DIR="${EGG_DIR:-$HERE/../egg}"
 KERNEL="${KERNEL:-fc/vmlinux-6.18.62}"   # relative to the home directory on Omarchy
