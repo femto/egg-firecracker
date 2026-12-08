@@ -1,0 +1,37 @@
+// The seccomp filter's program run as the kernel would (seccomp.verdict):
+// the calls on its list let through, others refused as the level says; ioctl
+// held to the requests used once running, socket to AF_UNIX; and another
+// architecture's numbers killed at any level. Needs no KVM.
+uses io, alloc
+const seccomp = @import("firecracker/seccomp")
+const kvm = @import("firecracker/kvm")
+
+const X86_64: u64 = 0xc000003e
+const I386: u64 = 0x40000003
+
+fn name(v: u64) str {
+    if (v == seccomp.RET_ALLOW) {
+        return "allow"
+    }
+    if (v == seccomp.RET_LOG) {
+        return "log"
+    }
+    if (v == seccomp.RET_KILL_PROCESS) {
+        return "kill"
+    }
+    return "?"
+}
+
+fn main(io: Io, a: Allocator) void {
+    const kill = seccomp.program(a, seccomp.KILL)
+    defer a.free(kill)
+    const lg = seccomp.program(a, seccomp.LOG)
+    defer a.free(lg)
+    io.print("instructions: ", @len(kill) / 8)
+    // read, futex, clone3 (the first, a middle one, the last), execve, bind.
+    io.print("read ", name(seccomp.verdict(kill, X86_64, 0, 0, 0)), ", futex ", name(seccomp.verdict(kill, X86_64, 202, 0, 0)), ", clone3 ", name(seccomp.verdict(kill, X86_64, 435, 0, 0)))
+    io.print("execve ", name(seccomp.verdict(kill, X86_64, 59, 0, 0)), " (log: ", name(seccomp.verdict(lg, X86_64, 59, 0, 0)), "), bind ", name(seccomp.verdict(kill, X86_64, 49, 0, 0)), ", 436 ", name(seccomp.verdict(kill, X86_64, 436, 0, 0)))
+    io.print("ioctl KVM_RUN ", name(seccomp.verdict(kill, X86_64, 16, 7, kvm.KVM_RUN)), ", TCSETSF2 ", name(seccomp.verdict(kill, X86_64, 16, 0, 0x402c542d)), ", KVM_CREATE_VCPU ", name(seccomp.verdict(kill, X86_64, 16, 4, kvm.KVM_CREATE_VCPU)), " (log: ", name(seccomp.verdict(lg, X86_64, 16, 4, kvm.KVM_CREATE_VCPU)), ")")
+    io.print("socket AF_UNIX ", name(seccomp.verdict(kill, X86_64, 41, 1, 1)), ", AF_INET ", name(seccomp.verdict(kill, X86_64, 41, 2, 1)), " (log: ", name(seccomp.verdict(lg, X86_64, 41, 2, 1)), ")")
+    io.print("i386 read ", name(seccomp.verdict(kill, I386, 0, 0, 0)), " (log: ", name(seccomp.verdict(lg, I386, 0, 0, 0)), ")")
+}

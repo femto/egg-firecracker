@@ -422,6 +422,25 @@ namespace, has a mount namespace of one mount (against the host's 32),
 sees only `api.sock dev firecracker rootfs.ext4 vmlinux` as `/`, and its
 cgroup and limits are those asked.
 
+The VMM filters its own system calls with seccomp (`src/seccomp.egg`), as
+Firecracker does: once the VM is set up, before its threads start, every
+thread may make only the 47 calls the VMM needs from then on, `ioctl` only
+with the 30 requests used once running (`KVM_RUN`, the interrupt lines, a
+snapshot's reads of KVM's state, the TAP's offloads, the terminal's) and
+`socket` only for `AF_UNIX`; another architecture's calls are refused
+too. Anything else kills the process (`SIGSYS`). `--seccomp-log` lets
+such calls through and has the kernel log each (`journalctl -k`, `audit:
+type=1326 ... syscall=N`), for finding what a new feature needs;
+`--no-seccomp` installs none. The list is what an `strace -ff` of the VMM
+driven through every feature showed it making once running, and what the
+code reaches that the trace did not. On Omarchy, with the filter killing,
+the VMM boots Ubuntu through the API with two vCPUs, two drives (one
+rate-limited), a TAP with MMDS, vsock, the balloon and metrics, is paused,
+snapshotted, resumed and rebooted, and loads that snapshot; on the
+command line it boots on a terminal, takes a login and stops with `^A x`,
+the terminal's settings put back; in LOG mode the same runs log nothing.
+The statically linked VMM makes the same calls.
+
 ## Running
 
 Needs x86_64 Linux with KVM (`/dev/kvm` readable and writable) and a C
@@ -432,8 +451,8 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 eggc build --release src/main.egg -o build/firecracker
 CC=tools/cc-static.sh eggc build --release src/main.egg -o build/firecracker   # for the jailer
 eggc build --release src/jailer.egg -o build/jailer
-./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [CMDLINE]
-./build/firecracker --api-sock PATH
+./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--no-seccomp | --seccomp-log] [CMDLINE]
+./build/firecracker --api-sock PATH [--no-seccomp | --seccomp-log]
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src
 ```
@@ -441,10 +460,10 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/jail.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/jail.egg`, `test/seccomp.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
-device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.
+device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; the seccomp test runs the filter's program as the kernel would; and the ACPI test follows the tables from the RSDP.
 `run-omarchy.sh [--initramfs | --ubuntu]` syncs this and the Egg compiler
 to a Linux VM over ssh, builds there and boots; `--ubuntu` boots a copy of
 Firecracker's `ubuntu-24.04.ext4`, so the guest's writes never reach the

@@ -1,0 +1,6 @@
+instructions: 92
+read allow, futex allow, clone3 allow
+execve kill (log: log), bind kill, 436 kill
+ioctl KVM_RUN allow, TCSETSF2 allow, KVM_CREATE_VCPU kill (log: log)
+socket AF_UNIX allow, AF_INET kill (log: log)
+i386 read kill (log: kill)
