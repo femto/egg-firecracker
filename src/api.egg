@@ -639,7 +639,8 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
         } else {
             a.append_str(&body, "false")
         }
-        if (cfg.huge_pages) {
+        // A snapshot loaded is in ordinary pages (kvm.Vm.add_memory_from_file).
+        if (cfg.huge_pages and !cfg.restoring) {
             a.append_str(&body, ", \"huge_pages\": \"2M\"}")
         } else {
             a.append_str(&body, ", \"huge_pages\": \"None\"}")

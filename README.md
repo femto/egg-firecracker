@@ -197,7 +197,10 @@ says how many it needs and stops before the guest runs, rather than
 failing as the guest touches its memory. As in Firecracker, a balloon is
 refused with huge pages (a page given back would be a whole 2 MiB or
 nothing). Snapshots and diffs work as without; a snapshot is loaded into
-ordinary pages (Firecracker loads huge pages only through UFFD). On
+ordinary pages (Firecracker loads huge pages only through UFFD), and
+`GET /machine-config` then says `"None"`. Too few huge pages is told from
+a mapping that failed otherwise by `/proc/meminfo` (`HugePages_Free` less
+`HugePages_Rsvd`). On
 Omarchy, with 640 huge pages reserved, a 512 MiB guest early in its boot
 holds 23 of them and has the other 233 reserved; Ubuntu with 1 GiB,
 dirty pages tracked, a drive, `tap0` and entropy boots in 8 s, pings the

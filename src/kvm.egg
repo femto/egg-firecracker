@@ -402,6 +402,67 @@ fn unmap(p: *u8, len: i64) void {
     _ = munmap(p, @as(usize, len))
 }
 
+const HUGE_PAGE = 2 * 1024 * 1024
+
+// The huge pages of 2 MiB free and not yet reserved for a mapping
+// (/proc/meminfo's HugePages_Free less HugePages_Rsvd); -1 when it cannot
+// be read.
+fn huge_pages_available(a: Allocator) i64 {
+    const fd = open(a.cstr("/proc/meminfo"), O_CLOEXEC, 0)   // O_RDONLY
+    if (fd < 0) {
+        return -1
+    }
+    defer close_fd(fd)
+    // Its size is 0 to lseek: read to the end.
+    var text = Buf(u8).empty
+    defer a.free(text)
+    const chunk = a.alloc(4096, @as(u8, 0))
+    defer a.free(chunk)
+    while (true) {
+        const n = read(fd, @bufPtr(chunk), 4096)
+        if (n <= 0) {
+            break
+        }
+        var i = 0
+        while (i < n) {
+            a.push(&text, chunk[i])
+            i = i + 1
+        }
+    }
+    const free = meminfo_field(text[0..], "HugePages_Free:")
+    const rsvd = meminfo_field(text[0..], "HugePages_Rsvd:")
+    if (free < 0 or rsvd < 0) {
+        return -1
+    }
+    return free - rsvd
+}
+
+// The number after name in /proc/meminfo's text; -1 when it is not there.
+fn meminfo_field(text: []u8, name: str) i64 {
+    var i = 0
+    while (i + @len(name) <= @len(text)) {
+        if ((i == 0 or text[i - 1] == '\n') and text[i..i + @len(name)] == name) {
+            var j = i + @len(name)
+            while (j < @len(text) and text[j] == ' ') {
+                j = j + 1
+            }
+            var v = 0
+            var digits = 0
+            while (j < @len(text) and text[j] >= '0' and text[j] <= '9') {
+                v = v * 10 + @as(i64, text[j] - '0')
+                digits = digits + 1
+                j = j + 1
+            }
+            if (digits == 0) {
+                return -1
+            }
+            return v
+        }
+        i = i + 1
+    }
+    return -1
+}
+
 // Puts standard input, when it is a terminal, in raw mode: every byte as it
 // is typed, unechoed, with ^C and ^Z bytes like the rest, for the guest.
 // Output keeps its processing, so a newline still starts a line. Gives the
@@ -1536,13 +1597,19 @@ const Vm = struct {
     // huge_pages "2M" has it: fewer pages for the host and KVM to map, so
     // fewer TLB misses. The pages are reserved as the memory is mapped, so
     // that too few of them free (vm.nr_hugepages) fails here, not as the
-    // guest touches its memory. Linux only.
+    // guest touches its memory: TooFewHugePages when /proc/meminfo shows
+    // fewer free and unreserved than it needs, HugePagesUnavailable for a
+    // mapping that failed otherwise. Linux only.
     fn add_huge_memory(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64) !GuestMemory {
         if (!on_linux(a)) {
             return error.HugePagesNeedLinux
         }
         const p = map(size, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1) catch {
-            return error.TooFewHugePages
+            const free = huge_pages_available(a)
+            if (free >= 0 and free < size / HUGE_PAGE) {
+                return error.TooFewHugePages
+            }
+            return error.HugePagesUnavailable
         }
         return self.register(a, slot, gpa, size, p)
     }

@@ -770,6 +770,8 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     var mem = guest_memory(a, vm, mem_size, snap, snap_mem, huge) catch |e| {
         if (e == error.TooFewHugePages and rep.lg.on(log.ERROR)) {
             io.eprint(rep.lg.tag(log.ERROR), "[vmm] ", mem_size / api.MIB, " MiB of memory needs ", mem_size / (2 * api.MIB), " huge pages of 2 MiB free: see HugePages_Free in /proc/meminfo, and reserve them with sysctl vm.nr_hugepages")
+        } else if (e == error.HugePagesUnavailable and rep.lg.on(log.ERROR)) {
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] the guest's memory could not be mapped in huge pages of 2 MiB, though enough are free")
         }
         return e
     }
