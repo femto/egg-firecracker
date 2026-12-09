@@ -253,6 +253,13 @@ const EXIT_INTERNAL_ERROR = 17
 const EXIT_SYSTEM_EVENT = 24
 // KVM_RUN gave way to a signal (EINTR): a kick.
 const EXIT_INTR = 10
+// Not KVM's: KVM_RUN said EAGAIN, a vCPU waiting for its INIT woken.
+const EXIT_AGAIN = -2
+
+// errno values (Linux x86_64's), as @errno() reads them.
+const ENXIO: i32 = 6
+const EAGAIN: i32 = 11
+const ENOMEM: i32 = 12
 
 // Kicking a vCPU out of KVM_RUN, without a signal handler, as QEMU does:
 // each vCPU thread blocks SIGURG, and has KVM unblock it only while the
@@ -300,7 +307,6 @@ fn take_kick(a: Allocator) bool {
 }
 // struct kvm_mp_state: a vCPU no INIT has reached yet, as the vCPUs
 // other than 0 start.
-const MP_STATE_UNINITIALIZED: u64 = 1
 
 // kvm_regs, as indexes of u64
 const RAX = 0
@@ -400,67 +406,6 @@ fn anon_memory(a: Allocator, size: i64) !GuestMemory {
 
 fn unmap(p: *u8, len: i64) void {
     _ = munmap(p, @as(usize, len))
-}
-
-const HUGE_PAGE = 2 * 1024 * 1024
-
-// The huge pages of 2 MiB free and not yet reserved for a mapping
-// (/proc/meminfo's HugePages_Free less HugePages_Rsvd); -1 when it cannot
-// be read.
-fn huge_pages_available(a: Allocator) i64 {
-    const fd = open(a.cstr("/proc/meminfo"), O_CLOEXEC, 0)   // O_RDONLY
-    if (fd < 0) {
-        return -1
-    }
-    defer close_fd(fd)
-    // Its size is 0 to lseek: read to the end.
-    var text = Buf(u8).empty
-    defer a.free(text)
-    const chunk = a.alloc(4096, @as(u8, 0))
-    defer a.free(chunk)
-    while (true) {
-        const n = read(fd, @bufPtr(chunk), 4096)
-        if (n <= 0) {
-            break
-        }
-        var i = 0
-        while (i < n) {
-            a.push(&text, chunk[i])
-            i = i + 1
-        }
-    }
-    const free = meminfo_field(text[0..], "HugePages_Free:")
-    const rsvd = meminfo_field(text[0..], "HugePages_Rsvd:")
-    if (free < 0 or rsvd < 0) {
-        return -1
-    }
-    return free - rsvd
-}
-
-// The number after name in /proc/meminfo's text; -1 when it is not there.
-fn meminfo_field(text: []u8, name: str) i64 {
-    var i = 0
-    while (i + @len(name) <= @len(text)) {
-        if ((i == 0 or text[i - 1] == '\n') and text[i..i + @len(name)] == name) {
-            var j = i + @len(name)
-            while (j < @len(text) and text[j] == ' ') {
-                j = j + 1
-            }
-            var v = 0
-            var digits = 0
-            while (j < @len(text) and text[j] >= '0' and text[j] <= '9') {
-                v = v * 10 + @as(i64, text[j] - '0')
-                digits = digits + 1
-                j = j + 1
-            }
-            if (digits == 0) {
-                return -1
-            }
-            return v
-        }
-        i = i + 1
-    }
-    return -1
 }
 
 // Puts standard input, when it is a terminal, in raw mode: every byte as it
@@ -1255,14 +1200,12 @@ fn rebase(a: Allocator, base_path: str, diff_path: str) !i64 {
     var copied = 0
     var at = 0
     while (at < size) {
-        // The next data. A seek that finds none, where a seek to a hole
-        // still works, is the end (ENXIO, which errno would say, out of
-        // Egg's reach); both failing is a filesystem that cannot seek to
-        // data at all, a failure, as a rebase that copied nothing must not
-        // pass for one done.
+        // The next data. None past at is the end (ENXIO); any other
+        // failure, a filesystem that cannot seek to data at all, is one,
+        // as a rebase that copied nothing must not pass for one done.
         const from = lseek(diff, at, SEEK_DATA_LINUX)
         if (from < 0) {
-            if (lseek(diff, at, SEEK_HOLE_LINUX) >= 0) {
+            if (@errno() == ENXIO) {
                 break
             }
             return error.SeekDataFailed
@@ -1597,16 +1540,16 @@ const Vm = struct {
     // huge_pages "2M" has it: fewer pages for the host and KVM to map, so
     // fewer TLB misses. The pages are reserved as the memory is mapped, so
     // that too few of them free (vm.nr_hugepages) fails here, not as the
-    // guest touches its memory: TooFewHugePages when /proc/meminfo shows
-    // fewer free and unreserved than it needs, HugePagesUnavailable for a
-    // mapping that failed otherwise. Linux only.
+    // guest touches its memory: TooFewHugePages when there are not
+    // enough (ENOMEM), HugePagesUnavailable for a mapping that failed
+    // otherwise. Linux only.
     fn add_huge_memory(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64) !GuestMemory {
         if (!on_linux(a)) {
             return error.HugePagesNeedLinux
         }
-        const p = map(size, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1) catch {
-            const free = huge_pages_available(a)
-            if (free >= 0 and free < size / HUGE_PAGE) {
+        const p = mmap(null, @as(usize, size), PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0)
+        if (@intFromPtr(p) == MAP_FAILED) {
+            if (@errno() == ENOMEM) {
                 return error.TooFewHugePages
             }
             return error.HugePagesUnavailable
@@ -2117,8 +2060,14 @@ const Vcpu = struct {
         // tells a kick (EXIT_INTR) from the rest.
         @ptrAdd(self.run_page, 8).* = 0
         if (ioctl(self.fd, KVM_RUN, 0) < 0) {
+            const e = @errno()
             if (le(@sliceFromPtr(self.run_page, self.run_size), 8, 4) == @as(u64, EXIT_INTR)) {
                 return Exit.other(EXIT_INTR, 0)
+            }
+            // A vCPU waiting for its INIT (UNINITIALIZED), woken: by the
+            // INIT, or by nothing; either way it is run again.
+            if (e == EAGAIN) {
+                return Exit.other(EXIT_AGAIN, 0)
             }
             return error.KvmFailed
         }
