@@ -256,6 +256,22 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 33, \"mem_size_mib\": 1024}")
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 4, \"mem_size_mib\": 1024}")
     one(io, a, &cfg, "GET", "/machine-config", "")
+    // Huge pages: "2M" or "None", 2M with an even number of MiB; a PUT
+    // leaving it out goes back to None; with a balloon, refused at the
+    // start.
+    var hp = api.Config.init()
+    defer hp.deinit(a)
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 129, \"huge_pages\": \"2M\"}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"huge_pages\": \"1G\"}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"huge_pages\": 2}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 129, \"huge_pages\": \"None\"}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"huge_pages\": \"2M\"}")
+    one(io, a, &hp, "GET", "/machine-config", "")
+    one(io, a, &hp, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &hp, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": false}")
+    one(io, a, &hp, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256}")
+    one(io, a, &hp, "GET", "/machine-config", "")
     one(io, a, &cfg, "DELETE", "/drives/rootfs", "")
     one(io, a, &cfg, "PUT", "/snapshot/create", "{}")
     one(io, a, &cfg, "PUT", "/drives/", "{}")

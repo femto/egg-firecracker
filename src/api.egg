@@ -11,7 +11,8 @@
 //     PATCH /network-interfaces/{id}   iface_id, rx_rate_limiter,
 //                                      tx_rate_limiter (running)
 //     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib,
-//                                      track_dirty_pages
+//                                      track_dirty_pages, huge_pages (None,
+//                                      2M)
 //     PUT /actions                     action_type: InstanceStart,
 //                                      SendCtrlAltDel, FlushMetrics
 //     PUT /logger                      log_path, level, show_level
@@ -134,6 +135,8 @@ const Config = owned struct {
     // /snapshot/load); the snapshot asked for a diff.
     track_dirty: bool
     snap_diff: bool
+    // Guest memory in huge pages of 2 MiB (huge_pages "2M").
+    huge_pages: bool
     // A vsock device (PUT /vsock): the guest's CID and the host's socket;
     // none while the path is empty.
     vsock_cid: u64
@@ -181,7 +184,7 @@ const Config = owned struct {
     mmds_store: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .has_entropy = false, .entropy_rates = limiter.no_rates(), .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .huge_pages = false, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .has_entropy = false, .entropy_rates = limiter.no_rates(), .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -632,9 +635,15 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
         a.append_int(&body, cfg.mem_mib)
         a.append_str(&body, ", \"smt\": false, \"track_dirty_pages\": ")
         if (cfg.track_dirty) {
-            a.append_str(&body, "true}")
+            a.append_str(&body, "true")
         } else {
-            a.append_str(&body, "false}")
+            a.append_str(&body, "false")
+        }
+        // A snapshot loaded is in ordinary pages (kvm.Vm.add_memory_from_file).
+        if (cfg.huge_pages and !cfg.restoring) {
+            a.append_str(&body, ", \"huge_pages\": \"2M\"}")
+        } else {
+            a.append_str(&body, ", \"huge_pages\": \"None\"}")
         }
         return Reply{ .status = 200, .body = body }
     }
@@ -771,9 +780,23 @@ fn machine_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
     const track = (json.boolean(body, "track_dirty_pages") catch {
         return fault(a, "track_dirty_pages must be a boolean.")
     }) orelse false
+    // Memory in huge pages of 2 MiB ("2M"), or ordinary ones ("None",
+    // and when left out), a whole number of them.
+    const pages = (json.string(a, body, "huge_pages") catch {
+        return fault(a, "huge_pages must be \"None\" or \"2M\".")
+    }) orelse a.concat("None", "")
+    defer a.free(pages)
+    if (pages != "None" and pages != "2M") {
+        return fault(a, "huge_pages must be \"None\" or \"2M\".")
+    }
+    const huge = pages == "2M"
+    if (huge and mem % 2 != 0) {
+        return fault(a, "With huge_pages \"2M\", mem_size_mib must be a whole number of 2 MiB pages: an even number.")
+    }
     cfg.vcpus = vcpus
     cfg.mem_mib = mem
     cfg.track_dirty = track
+    cfg.huge_pages = huge
     return done()
 }
 
@@ -1570,6 +1593,11 @@ fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
         }
         if (cfg.has_balloon and cfg.balloon_mib > cfg.mem_mib) {
             return fault(a, "The balloon's amount_mib is more than the microVM's memory.")
+        }
+        // A page given back is a whole huge page or nothing: as in
+        // Firecracker, the two do not go together.
+        if (cfg.has_balloon and cfg.huge_pages) {
+            return fault(a, "The balloon does not work with huge_pages: set huge_pages to \"None\", or leave the balloon out.")
         }
         // A default MAC can be one given to another interface.
         const macs = cfg.macs(a)

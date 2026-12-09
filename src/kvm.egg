@@ -114,6 +114,9 @@ const MAP_PRIVATE: i32 = 0x02
 const MAP_ANONYMOUS: i32 = 0x20
 const MAP_ANON_BSD: i32 = 0x1000
 const MAP_NORESERVE: i32 = 0x4000
+// Huge pages, of 2 MiB (MAP_HUGE_SHIFT 26, log2 of the size, 21).
+const MAP_HUGETLB: i32 = 0x40000
+const MAP_HUGE_2MB: i32 = 21 << 26
 const MAP_FAILED: usize = 18446744073709551615
 const SEEK_END_: i32 = 2
 const SEEK_DATA_LINUX: i32 = 3
@@ -250,6 +253,13 @@ const EXIT_INTERNAL_ERROR = 17
 const EXIT_SYSTEM_EVENT = 24
 // KVM_RUN gave way to a signal (EINTR): a kick.
 const EXIT_INTR = 10
+// Not KVM's: KVM_RUN said EAGAIN, a vCPU waiting for its INIT woken.
+const EXIT_AGAIN = -2
+
+// errno values (Linux x86_64's), as @errno() reads them.
+const ENXIO: i32 = 6
+const EAGAIN: i32 = 11
+const ENOMEM: i32 = 12
 
 // Kicking a vCPU out of KVM_RUN, without a signal handler, as QEMU does:
 // each vCPU thread blocks SIGURG, and has KVM unblock it only while the
@@ -297,7 +307,6 @@ fn take_kick(a: Allocator) bool {
 }
 // struct kvm_mp_state: a vCPU no INIT has reached yet, as the vCPUs
 // other than 0 start.
-const MP_STATE_UNINITIALIZED: u64 = 1
 
 // kvm_regs, as indexes of u64
 const RAX = 0
@@ -1191,14 +1200,12 @@ fn rebase(a: Allocator, base_path: str, diff_path: str) !i64 {
     var copied = 0
     var at = 0
     while (at < size) {
-        // The next data. A seek that finds none, where a seek to a hole
-        // still works, is the end (ENXIO, which errno would say, out of
-        // Egg's reach); both failing is a filesystem that cannot seek to
-        // data at all, a failure, as a rebase that copied nothing must not
-        // pass for one done.
+        // The next data. None past at is the end (ENXIO); any other
+        // failure, a filesystem that cannot seek to data at all, is one,
+        // as a rebase that copied nothing must not pass for one done.
         const from = lseek(diff, at, SEEK_DATA_LINUX)
         if (from < 0) {
-            if (lseek(diff, at, SEEK_HOLE_LINUX) >= 0) {
+            if (@errno() == ENXIO) {
                 break
             }
             return error.SeekDataFailed
@@ -1525,6 +1532,28 @@ const Vm = struct {
     // Anonymous memory of size bytes, seen by the guest at gpa.
     fn add_memory(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64) !GuestMemory {
         const p = try map(size, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1)
+        return self.register(a, slot, gpa, size, p)
+    }
+
+    // Anonymous memory of size bytes (a whole number of 2 MiB) in huge
+    // pages of 2 MiB, seen by the guest at gpa, as Firecracker's
+    // huge_pages "2M" has it: fewer pages for the host and KVM to map, so
+    // fewer TLB misses. The pages are reserved as the memory is mapped, so
+    // that too few of them free (vm.nr_hugepages) fails here, not as the
+    // guest touches its memory: TooFewHugePages when there are not
+    // enough (ENOMEM), HugePagesUnavailable for a mapping that failed
+    // otherwise. Linux only.
+    fn add_huge_memory(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64) !GuestMemory {
+        if (!on_linux(a)) {
+            return error.HugePagesNeedLinux
+        }
+        const p = mmap(null, @as(usize, size), PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0)
+        if (@intFromPtr(p) == MAP_FAILED) {
+            if (@errno() == ENOMEM) {
+                return error.TooFewHugePages
+            }
+            return error.HugePagesUnavailable
+        }
         return self.register(a, slot, gpa, size, p)
     }
 
@@ -2031,8 +2060,14 @@ const Vcpu = struct {
         // tells a kick (EXIT_INTR) from the rest.
         @ptrAdd(self.run_page, 8).* = 0
         if (ioctl(self.fd, KVM_RUN, 0) < 0) {
+            const e = @errno()
             if (le(@sliceFromPtr(self.run_page, self.run_size), 8, 4) == @as(u64, EXIT_INTR)) {
                 return Exit.other(EXIT_INTR, 0)
+            }
+            // A vCPU waiting for its INIT (UNINITIALIZED), woken: by the
+            // INIT, or by nothing; either way it is run again.
+            if (e == EAGAIN) {
+                return Exit.other(EXIT_AGAIN, 0)
             }
             return error.KvmFailed
         }

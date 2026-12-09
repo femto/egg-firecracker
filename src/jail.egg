@@ -490,7 +490,8 @@ fn make_dirs(a: Allocator, path: str) bool {
     while (i <= @len(path)) {
         if (i == @len(path) or path[i] == '/') {
             const part = a.leak(path[0..i])
-            // One there already is no failure (errno is out of reach).
+            // One there already is no failure, if it is a directory:
+            // EEXIST would not say that.
             if (kvm.sys_path(a, kvm.SYS_MKDIR, part, 0x1ed, 0) < 0 and !kvm.dir_exists(a, part)) {
                 return false
             }
