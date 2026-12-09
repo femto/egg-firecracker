@@ -43,7 +43,7 @@ const devices = @import("devices.egg")
 const snapshot = @import("snapshot.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
 // Messages between the vsock device and its muxer, waiting at most: the
@@ -95,6 +95,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     var level = seccomp.KILL
     var seccomp_set = false
     var rng = false
+    var huge = false
     var i = 2
     while (i < args.len()) {
         const arg = args.get(i)
@@ -129,6 +130,9 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
                 return
             }
             i = i + 2
+        } else if (arg == "--huge-pages") {
+            huge = true
+            i = i + 1
         } else if (arg == "--entropy") {
             if (!rng and @len(drives) + @len(taps) + vsock_count(vsock_path) + 1 > virtq.SLOTS) {
                 io.eprint("firecracker: drives, TAP devices, vsock and the entropy device are at most 19 together")
@@ -165,7 +169,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full, level, rng) catch |e| {
+    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full, level, rng, huge) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
@@ -431,10 +435,14 @@ fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kv
 
 // The guest's memory: from a snapshot, its memory file mapped (see
 // kvm.Vm.add_memory_from_file); for a boot, anonymous memory the kernel is
-// loaded into.
-fn guest_memory(a: Allocator, vm: kvm.Vm, size: i64, snap: Buf(u8), snap_mem: str) !kvm.GuestMemory {
+// loaded into, in huge pages of 2 MiB when huge (kvm.Vm.add_huge_memory).
+// A snapshot's memory is the file's pages, huge or not before.
+fn guest_memory(a: Allocator, vm: kvm.Vm, size: i64, snap: Buf(u8), snap_mem: str, huge: bool) !kvm.GuestMemory {
     if (@len(snap) > 0) {
         return vm.add_memory_from_file(a, 0, 0, size, snap_mem)
+    }
+    if (huge) {
+        return vm.add_huge_memory(a, 0, 0, size)
     }
     return vm.add_memory(a, 0, 0, size)
 }
@@ -686,6 +694,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str, level:
     const cfg_restoring = cfg.restoring
     const cfg_resume = !cfg.paused
     const cfg_track = cfg.track_dirty
+    const cfg_huge = cfg.huge_pages
     const vsock_cid = cfg.vsock_cid
     const vsock_path = a.leak(cfg.vsock_path)
     const snap_state = a.leak(cfg.snap_state)
@@ -716,10 +725,10 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str, level:
         snap_mem = snap_mem_path
     }
     defer a.free(snap)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, ecfg, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, ecfg, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track, cfg_huge)
 }
 
-fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str, level: i64, rng: bool) !void {
+fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str, level: i64, rng: bool, huge: bool) !void {
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
     try vm.create_irqchip(a)
@@ -744,7 +753,7 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     defer lims.deinit(a)
     const report = Report.none(level)
     defer report.deinit(a)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, ecfg, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, ecfg, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false, huge)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
@@ -756,9 +765,17 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // Then vsock, the balloon (bcfg, its state shared with the API thread
 // in blink) and the entropy device (ecfg). They take the slots in that
 // order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, ecfg: EntropyCfg, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool, track_dirty: bool) !void {
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, ecfg: EntropyCfg, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool, track_dirty: bool, huge: bool) !void {
     const start = time.monotonic()
-    var mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
+    var mem = guest_memory(a, vm, mem_size, snap, snap_mem, huge) catch |e| {
+        if (e == error.TooFewHugePages and rep.lg.on(log.ERROR)) {
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] ", mem_size / api.MIB, " MiB of memory needs ", mem_size / (2 * api.MIB), " huge pages of 2 MiB free: see HugePages_Free in /proc/meminfo, and reserve them with sysctl vm.nr_hugepages")
+        }
+        return e
+    }
+    if (huge and @len(snap) == 0 and rep.lg.on(log.INFO)) {
+        io.eprint(rep.lg.tag(log.INFO), "[vmm] memory: ", mem_size / api.MIB, " MiB in huge pages of 2 MiB")
+    }
     // Its pages written tracked, for diff snapshots.
     if (track_dirty) {
         try vm.track_dirty(a, 0, &mem)

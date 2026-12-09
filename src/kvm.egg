@@ -114,6 +114,9 @@ const MAP_PRIVATE: i32 = 0x02
 const MAP_ANONYMOUS: i32 = 0x20
 const MAP_ANON_BSD: i32 = 0x1000
 const MAP_NORESERVE: i32 = 0x4000
+// Huge pages, of 2 MiB (MAP_HUGE_SHIFT 26, log2 of the size, 21).
+const MAP_HUGETLB: i32 = 0x40000
+const MAP_HUGE_2MB: i32 = 21 << 26
 const MAP_FAILED: usize = 18446744073709551615
 const SEEK_END_: i32 = 2
 const SEEK_DATA_LINUX: i32 = 3
@@ -1525,6 +1528,22 @@ const Vm = struct {
     // Anonymous memory of size bytes, seen by the guest at gpa.
     fn add_memory(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64) !GuestMemory {
         const p = try map(size, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1)
+        return self.register(a, slot, gpa, size, p)
+    }
+
+    // Anonymous memory of size bytes (a whole number of 2 MiB) in huge
+    // pages of 2 MiB, seen by the guest at gpa, as Firecracker's
+    // huge_pages "2M" has it: fewer pages for the host and KVM to map, so
+    // fewer TLB misses. The pages are reserved as the memory is mapped, so
+    // that too few of them free (vm.nr_hugepages) fails here, not as the
+    // guest touches its memory. Linux only.
+    fn add_huge_memory(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64) !GuestMemory {
+        if (!on_linux(a)) {
+            return error.HugePagesNeedLinux
+        }
+        const p = map(size, PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1) catch {
+            return error.TooFewHugePages
+        }
         return self.register(a, slot, gpa, size, p)
     }
 

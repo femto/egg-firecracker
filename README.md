@@ -186,6 +186,25 @@ is the fixed 4 KiB form, without the AMX state of hosts that have it, and
 a packet from the TAP device still waiting for room in the guest's
 receive buffers is lost, as if dropped on the wire.
 
+With `huge_pages: "2M"` in `PUT /machine-config` (`"None"`, the
+default, otherwise), or `--huge-pages` on the command line, the guest's
+memory is in huge pages of 2 MiB, as Firecracker's is
+(`MAP_HUGETLB`, anonymous): fewer pages for the host and KVM to map, so
+fewer TLB misses. `mem_size_mib` must then be even. The pages come from
+those the host has reserved (`sysctl vm.nr_hugepages`), and all the
+guest's are reserved as its memory is mapped: too few free, and the VMM
+says how many it needs and stops before the guest runs, rather than
+failing as the guest touches its memory. As in Firecracker, a balloon is
+refused with huge pages (a page given back would be a whole 2 MiB or
+nothing). Snapshots and diffs work as without; a snapshot is loaded into
+ordinary pages (Firecracker loads huge pages only through UFFD). On
+Omarchy, with 640 huge pages reserved, a 512 MiB guest early in its boot
+holds 23 of them and has the other 233 reserved; Ubuntu with 1 GiB,
+dirty pages tracked, a drive, `tap0` and entropy boots in 8 s, pings the
+host and reads `/dev/hwrng`; a full snapshot and a diff are taken and the
+full one loaded; and a guest of 1.5 GiB stops at once, asking for 768
+pages.
+
 With `track_dirty_pages` (in `PUT /machine-config`, or at
 `PUT /snapshot/load`), a snapshot may be a diff (`"snapshot_type":
 "Diff"`): its memory file holds only the pages written since the
@@ -467,7 +486,7 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 eggc build --release src/main.egg -o build/firecracker
 CC=tools/cc-static.sh eggc build --release src/main.egg -o build/firecracker   # for the jailer
 eggc build --release src/jailer.egg -o build/jailer
-./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--no-seccomp | --seccomp-log] [CMDLINE]
+./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--no-seccomp | --seccomp-log] [CMDLINE]
 ./build/firecracker --api-sock PATH [--no-seccomp | --seccomp-log]
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src
