@@ -39,4 +39,5 @@ C3: parsed true, 10 CPUID modifiers, missing entry -1; eax ebx ecx edx after:
   0x80000008.0 flags 0 0xffffffff 0xffffffff 0xffffffff 0xffffffff
 a modifier for leaf 0x14, not there: modifier 1 missing
 host: Intel true, family and model 1621 (6 * 256 + 0x55 = 1621), qualified true
+  "GenuAAAAntel": Intel false
 static names: T2 true, C3 true, T2S false

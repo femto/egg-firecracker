@@ -198,14 +198,16 @@ are Firecracker's, as its own JSON for them, for Intel hosts; the last of
 the two is the one applied. The CPUID modifiers change the CPUID KVM
 supports before each vCPU's own entries (its APIC ID and topology) are
 written over it, a modifier for an entry KVM does not have stopping the
-start; the MSR modifiers change each vCPU's MSRs as KVM has them; a
+start (`T2` and `C3` too, on an Intel host without a leaf they change);
+the MSR modifiers change each vCPU's MSRs as KVM has them; a
 capability in `kvm_capabilities` must be one KVM has (`"!N"` takes one
 off this VMM's checks, of which it has none). Firecracker refuses `T2` and
-`C3` on a host other than a Skylake, Cascade Lake or Ice Lake; here that
-is a warning, and only a host that is not Intel is refused. On the
-command line, `--cpu-template T2|C3` or `--cpu-config FILE`. A snapshot
-keeps the CPUID and MSRs its guest had, whatever template there is when
-it is loaded.
+`C3` on a host other than a Skylake, Cascade Lake or Ice Lake; here the
+model is only a warning, and a host that is not Intel is refused. On the
+command line, `--cpu-template T2|C3|None` or `--cpu-config FILE`. A
+snapshot keeps the CPUID and MSRs its guest had, so `PUT /snapshot/load`
+is refused while a CPU template is set, rather than the template going
+unapplied.
 
 With `huge_pages: "2M"` in `PUT /machine-config` (`"None"`, the
 default, otherwise), or `--huge-pages` on the command line, the guest's
@@ -509,7 +511,7 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 eggc build --release src/main.egg -o build/firecracker
 CC=tools/cc-static.sh eggc build --release src/main.egg -o build/firecracker   # for the jailer
 eggc build --release src/jailer.egg -o build/jailer
-./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--cpu-template T2|C3 | --cpu-config FILE] [--no-seccomp | --seccomp-log] [CMDLINE]
+./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--cpu-template T2|C3|None | --cpu-config FILE] [--no-seccomp | --seccomp-log] [CMDLINE]
 ./build/firecracker --api-sock PATH [--no-seccomp | --seccomp-log]
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src

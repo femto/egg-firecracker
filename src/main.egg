@@ -44,7 +44,7 @@ const devices = @import("devices.egg")
 const snapshot = @import("snapshot.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--cpu-template T2|C3 | --cpu-config FILE] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--cpu-template T2|C3|None | --cpu-config FILE] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
 // Messages between the vsock device and its muxer, waiting at most: the

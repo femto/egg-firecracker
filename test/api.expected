@@ -67,6 +67,12 @@ PUT /cpu-config -> 400 {"fault_message": "A CPU template takes kvm_capabilities,
   (0 bytes wait for more)
 PUT /machine-config -> 204 
   (0 bytes wait for more)
+machine-config without cpu_template: the custom one kept true, 152 bytes
+PUT /machine-config -> 400 {"fault_message": "cpu_template must be \"None\", \"T2\" or \"C3\" (T2S, T2CL and T2A are not here; a custom template goes to PUT /cpu-config)."}
+  (0 bytes wait for more)
+an empty cpu_template refused, the custom one still there: 152 bytes
+PUT /snapshot/load -> 400 {"fault_message": "A snapshot keeps the CPU its guest had, so a CPU template does not apply to it: set cpu_template to \"None\" in PUT /machine-config, or leave out PUT /cpu-config, before loading one."}
+  (0 bytes wait for more)
 GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "cpu_template": "None", "huge_pages": "None"}
   (0 bytes wait for more)
 PUT /machine-config -> 204 

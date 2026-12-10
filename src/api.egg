@@ -817,7 +817,9 @@ fn machine_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "cpu_template must be \"None\", \"T2\" or \"C3\".")
     }) orelse a.concat("", "")
     defer a.free(n)
-    if (@len(n) > 0 and n != "None" and @len(cputemplate.static_json(n[0..])) == 0) {
+    // Given, it must name one: only leaving it out keeps the template.
+    const given = json.has(body, "cpu_template")
+    if (given and n != "None" and @len(cputemplate.static_json(n[0..])) == 0) {
         return fault(a, "cpu_template must be \"None\", \"T2\" or \"C3\" (T2S, T2CL and T2A are not here; a custom template goes to PUT /cpu-config).")
     }
     if (huge and mem % 2 != 0) {
@@ -830,7 +832,7 @@ fn machine_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (n == "None") {
         set(a, &cfg.cpu_template, "")
         set(a, &cfg.cpu_template_name, "")
-    } else if (@len(n) > 0) {
+    } else if (given) {
         set(a, &cfg.cpu_template, cputemplate.static_json(n[0..]))
         set(a, &cfg.cpu_template_name, n[0..])
     }
@@ -1463,6 +1465,11 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
 fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (cfg.started) {
         return fault(a, "The microVM is already running.")
+    }
+    // The guest's CPU is the snapshot's (its CPUID and MSRs, restored):
+    // a CPU template would not be applied, so it is refused, not ignored.
+    if (@len(cfg.cpu_template) > 0) {
+        return fault(a, "A snapshot keeps the CPU its guest had, so a CPU template does not apply to it: set cpu_template to \"None\" in PUT /machine-config, or leave out PUT /cpu-config, before loading one.")
     }
     const state_path = (json.string(a, body, "snapshot_path") catch {
         return fault(a, "snapshot_path must be a string.")

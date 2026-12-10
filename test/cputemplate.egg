@@ -3,7 +3,7 @@
 // templates refused for what Firecracker refuses; T2 and C3 applied to
 // a CPUID of all ones, each register as the template leaves it, flags
 // set, other entries untouched; a modifier for an entry the CPUID lacks
-// found; vendor and model read from leaves 0 and 1.
+// found; vendor (all twelve bytes) and model read from leaves 0 and 1.
 uses io, alloc, fs
 const cputemplate = @import("firecracker/cputemplate")
 const kvm = @import("firecracker/kvm")
@@ -68,7 +68,10 @@ fn ones(a: Allocator) Buf(u8) {
         kvm.put_le(&b[0..], 8 + i * kvm.CPUID_ENTRY_SIZE + 8, 4, 0)
         i = i + 1
     }
+    // "GenuineIntel": EBX, EDX, ECX.
     kvm.put_le(&b[0..], 8 + 16, 4, 0x756e6547)
+    kvm.put_le(&b[0..], 8 + 24, 4, 0x49656e69)
+    kvm.put_le(&b[0..], 8 + 20, 4, 0x6c65746e)
     kvm.put_le(&b[0..], 8 + kvm.CPUID_ENTRY_SIZE + 12, 4, 0x50657)
     kvm.put_le(&b[0..], 0, 4, 8)
     return b
@@ -145,5 +148,8 @@ fn main(io: Io, a: Allocator) void {
     defer a.free(b)
     io.print("a modifier for leaf 0x14, not there: modifier ", cputemplate.apply_cpuid(&b, t), " missing")
     io.print("host: Intel ", cputemplate.intel(b), ", family and model ", cputemplate.family_model(b), " (6 * 256 + 0x55 = 1621), qualified ", cputemplate.qualified(b))
+    // "Genu" and then not "ineIntel": not Intel.
+    kvm.put_le(&b[0..], 8 + 24, 4, 0x41414141)
+    io.print("  \"GenuAAAAntel\": Intel ", cputemplate.intel(b))
     io.print("static names: T2 ", @len(cputemplate.static_json("T2")) > 0, ", C3 ", @len(cputemplate.static_json("C3")) > 0, ", T2S ", @len(cputemplate.static_json("T2S")) > 0)
 }

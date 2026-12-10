@@ -412,11 +412,11 @@ fn append_u64(a: Allocator, inout b: Buf(u8), v: u64) void {
     }
 }
 
-// Whether leaf 0 of cpuid names Intel ("GenuineIntel"): EBX, its first
-// four bytes.
+// Whether leaf 0 of cpuid names Intel: "GenuineIntel" in EBX, EDX and
+// ECX, in that order.
 fn intel(cpuid: Buf(u8)) bool {
     const e = entry_at(cpuid, 0, 0)
-    return e >= 0 and kvm.le(cpuid[0..], e + 16, 4) == 0x756e6547
+    return e >= 0 and kvm.le(cpuid[0..], e + 16, 4) == 0x756e6547 and kvm.le(cpuid[0..], e + 24, 4) == 0x49656e69 and kvm.le(cpuid[0..], e + 20, 4) == 0x6c65746e
 }
 
 // The host's family and model from leaf 1's EAX (the extended fields
