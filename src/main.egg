@@ -30,10 +30,14 @@ const acpi = @import("acpi.egg")
 const vnet = @import("net.egg")
 const vsock = @import("vsock.egg")
 const balloon = @import("balloon.egg")
+const entropy = @import("entropy.egg")
 const limiter = @import("limiter.egg")
 const log = @import("log.egg")
 const metrics = @import("metrics.egg")
 const mmds = @import("mmds.egg")
+const seccomp = @import("seccomp.egg")
+const cputemplate = @import("cputemplate.egg")
+const uffd = @import("uffd.egg")
 const virtq = @import("virtq.egg")
 const api = @import("api.egg")
 const i8042 = @import("i8042.egg")
@@ -41,7 +45,7 @@ const devices = @import("devices.egg")
 const snapshot = @import("snapshot.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [CMDLINE]\n       firecracker --api-sock PATH"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--cpu-template T2|C3|None | --cpu-config FILE] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
 // Messages between the vsock device and its muxer, waiting at most: the
@@ -59,11 +63,19 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
         return
     }
     if (args.get(1) == "--api-sock") {
-        if (args.len() != 3) {
+        if (args.len() < 3 or args.len() > 4) {
             io.eprint(USAGE)
             return
         }
-        from_api(io, files, a, threads, args.get(2)) catch |e| {
+        var level = seccomp.KILL
+        if (args.len() == 4) {
+            level = seccomp_level(args.get(3))
+            if (level < 0) {
+                io.eprint(USAGE)
+                return
+            }
+        }
+        from_api(io, files, a, threads, args.get(2), level) catch |e| {
             io.eprint("firecracker: ", @errorName(e))
         }
         return
@@ -82,10 +94,18 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     var cmdline = ""
     // Given, even as "": the defaults are only for no CMDLINE at all.
     var have_cmdline = false
+    var level = seccomp.KILL
+    var seccomp_set = false
+    var rng = false
+    var huge = false
+    // The last of --cpu-template and --cpu-config, as Firecracker takes
+    // the last of its two.
+    var tmpl_name = ""
+    var tmpl_path = ""
     var i = 2
     while (i < args.len()) {
         const arg = args.get(i)
-        if (arg == "--initrd" or arg == "--drive" or arg == "--ro-drive" or arg == "--tap" or arg == "--vsock" or arg == "--vcpus") {
+        if (arg == "--initrd" or arg == "--drive" or arg == "--ro-drive" or arg == "--tap" or arg == "--vsock" or arg == "--vcpus" or arg == "--cpu-template" or arg == "--cpu-config") {
             if (i + 1 == args.len()) {
                 io.eprint(USAGE)
                 return
@@ -101,6 +121,18 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
                     io.eprint("firecracker: --vsock takes a path of 1 to 96 bytes")
                     return
                 }
+            } else if (arg == "--cpu-template") {
+                tmpl_name = args.get(i + 1)
+                if (tmpl_name == "None") {
+                    tmpl_name = ""
+                } else if (@len(cputemplate.static_json(tmpl_name)) == 0) {
+                    io.eprint("firecracker: --cpu-template takes T2, C3 or None")
+                    return
+                }
+                tmpl_path = ""
+            } else if (arg == "--cpu-config") {
+                tmpl_path = args.get(i + 1)
+                tmpl_name = ""
             } else if (arg == "--vcpus") {
                 vcpus = count(args.get(i + 1))
                 if (vcpus < 1 or vcpus > MAX_VCPUS) {
@@ -111,11 +143,30 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
                 a.push(&macs, vnet.default_mac(@len(taps)))
                 a.push(&taps, args.get(i + 1))
             }
-            if (@len(drives) + @len(taps) + vsock_count(vsock_path) > virtq.SLOTS) {
-                io.eprint("firecracker: drives, TAP devices and vsock are at most 19 together")
+            if (@len(drives) + @len(taps) + vsock_count(vsock_path) + bool_count(rng) > virtq.SLOTS) {
+                io.eprint("firecracker: drives, TAP devices, vsock and the entropy device are at most 19 together")
                 return
             }
             i = i + 2
+        } else if (arg == "--huge-pages") {
+            huge = true
+            i = i + 1
+        } else if (arg == "--entropy") {
+            if (!rng and @len(drives) + @len(taps) + vsock_count(vsock_path) + 1 > virtq.SLOTS) {
+                io.eprint("firecracker: drives, TAP devices, vsock and the entropy device are at most 19 together")
+                return
+            }
+            rng = true
+            i = i + 1
+        } else if (seccomp_level(arg) >= 0) {
+            // One of them, once: they ask for different filters.
+            if (seccomp_set) {
+                io.eprint(USAGE)
+                return
+            }
+            level = seccomp_level(arg)
+            seccomp_set = true
+            i = i + 1
         } else {
             cmdline = arg
             have_cmdline = true
@@ -136,7 +187,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full) catch |e| {
+    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full, level, rng, huge, tmpl_name, tmpl_path) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
@@ -344,7 +395,7 @@ fn pausable(ids: Buf(i64)) bool {
 // The guest booted from its kernel: loaded where its ELF says, its boot
 // data and ACPI tables written, and its vCPUs made, vCPU 0 at the kernel's
 // entry.
-fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), kernel: str, initrd: str, drives: i64, taps: i64, vsocks: i64, vcpus: i64, cmdline: str) !void {
+fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), kernel: str, initrd: str, drives: i64, taps: i64, vsocks: i64, vcpus: i64, cmdline: str, tmpl: cputemplate.Template) !void {
     const image = try kvm.read_file(a, kernel)
     defer a.free(image)
     const loaded = try boot.load_elf(mem, image[0..])
@@ -368,14 +419,23 @@ fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kv
     // The vCPUs: each with its APIC ID in its CPUID, as the MADT lists
     // them. vCPU 0, the bootstrap processor, starts at the kernel's entry;
     // the others wait, in KVM, for the kernel to start them (INIT, SIPI).
-    const cpuid = try k.supported_cpuid(a)
+    // The CPU template (cputemplate.egg) changes the CPUID KVM supports
+    // first; each vCPU's own entries are written over it.
+    var cpuid = try k.supported_cpuid(a)
     defer a.free(cpuid)
+    try apply_template(io, a, lg, k, &cpuid, tmpl)
     var id = 0
     while (id < vcpus) {
         const vcpu = try vm.create_vcpu(@as(u64, id))
         const own = kvm.cpuid_for(a, cpuid, @as(u64, id), @as(u64, vcpus))
         defer a.free(own)
         try vcpu.set_cpuid(own)
+        cputemplate.apply_msrs(a, vcpu, tmpl) catch |e| {
+            if (lg.on(log.ERROR)) {
+                io.eprint(lg.tag(log.ERROR), "[vmm] the CPU template changes an MSR KVM does not have, or KVM refused it")
+            }
+            return e
+        }
         if (id == 0) {
             var sregs = try vcpu.get_sregs(a)
             defer a.free(sregs)
@@ -402,10 +462,81 @@ fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kv
 
 // The guest's memory: from a snapshot, its memory file mapped (see
 // kvm.Vm.add_memory_from_file); for a boot, anonymous memory the kernel is
-// loaded into.
-fn guest_memory(a: Allocator, vm: kvm.Vm, size: i64, snap: Buf(u8), snap_mem: str) !kvm.GuestMemory {
-    if (@len(snap) > 0) {
+// loaded into, in huge pages of 2 MiB when huge (kvm.Vm.add_huge_memory).
+// A snapshot's memory is the file's pages, huge or not before.
+// The CPU template onto cpuid, KVM's: a static one (T2, C3) only on an
+// Intel host, with a warning on a model Firecracker has not qualified it
+// on; the KVM capabilities it asks for, there; each CPUID entry it
+// changes, there.
+fn apply_template(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, inout cpuid: Buf(u8), t: cputemplate.Template) !void {
+    if (t.empty() and @len(t.name) == 0) {
+        return
+    }
+    if (@len(t.name) > 0) {
+        if (!cputemplate.intel(cpuid)) {
+            if (lg.on(log.ERROR)) {
+                io.eprint(lg.tag(log.ERROR), "[vmm] the CPU template ", t.name, " is for Intel CPUs, and this host's is not one")
+            }
+            return error.CpuVendorMismatched
+        }
+        if (!cputemplate.qualified(cpuid) and lg.on(log.WARN)) {
+            const fm = cputemplate.family_model(cpuid)
+            io.eprint(lg.tag(log.WARN), "[vmm] Firecracker qualifies the CPU template ", t.name, " on Skylake, Cascade Lake and Ice Lake; this host is family ", fm / 256, ", model ", fm % 256)
+        }
+    }
+    var i = 0
+    while (i < @len(t.caps)) {
+        if (!k.has_cap(t.caps[i])) {
+            if (lg.on(log.ERROR)) {
+                io.eprint(lg.tag(log.ERROR), "[vmm] the CPU template asks for KVM capability ", t.caps[i], ", which this host's KVM has not")
+            }
+            return error.KvmCapabilityMissing
+        }
+        i = i + 1
+    }
+    const missing = cputemplate.apply_cpuid(&cpuid, t)
+    if (missing >= 0) {
+        if (lg.on(log.ERROR)) {
+            const leaf = cputemplate.hex(a, t.cpuid[missing].leaf)
+            defer a.free(leaf)
+            const sub = cputemplate.hex(a, t.cpuid[missing].subleaf)
+            defer a.free(sub)
+            io.eprint(lg.tag(log.ERROR), "[vmm] the CPU template changes CPUID leaf ", leaf, ", subleaf ", sub, ", which KVM does not have")
+        }
+        return error.CpuidFeatureNotSupported
+    }
+    if (lg.on(log.INFO)) {
+        if (@len(t.name) > 0) {
+            io.eprint(lg.tag(log.INFO), "[vmm] CPU template ", t.name)
+        } else {
+            io.eprint(lg.tag(log.INFO), "[vmm] custom CPU template: ", @len(t.cpuid), " CPUID and ", @len(t.msrs), " MSR modifiers")
+        }
+    }
+}
+
+// From a snapshot with the Uffd memory backend (from_uffd), snap_mem is
+// the page fault handler's socket: the memory is anonymous, as for a
+// boot (huge pages too), and given to the handler to fill (uffd.attach),
+// before anything touches it. Its userfault descriptor stays open as long
+// as the process does.
+fn guest_memory(a: Allocator, vm: kvm.Vm, size: i64, snap: Buf(u8), snap_mem: str, huge: bool, from_uffd: bool) !kvm.GuestMemory {
+    if (@len(snap) > 0 and !from_uffd) {
         return vm.add_memory_from_file(a, 0, 0, size, snap_mem)
+    }
+    const mem = try anonymous_memory(a, vm, size, huge)
+    if (@len(snap) > 0) {
+        var page = 4096
+        if (huge) {
+            page = 2 * 1024 * 1024
+        }
+        _ = try uffd.attach(a, snap_mem, mem.host_addr(), size, page)
+    }
+    return mem
+}
+
+fn anonymous_memory(a: Allocator, vm: kvm.Vm, size: i64, huge: bool) !kvm.GuestMemory {
+    if (huge) {
+        return vm.add_huge_memory(a, 0, 0, size)
     }
     return vm.add_memory(a, 0, 0, size)
 }
@@ -415,7 +546,7 @@ fn guest_memory(a: Allocator, vm: kvm.Vm, size: i64, snap: Buf(u8), snap_mem: st
 // its state; no kernel loaded, as all of it is in the memory.
 // start: when run began, before the memory was mapped, so that the time it
 // says covers the whole restore.
-fn restore_guest(io: Io, a: Allocator, lg: log.Log, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), snap: Buf(u8), snap_mem: str, vcpus: i64, start: i64) !void {
+fn restore_guest(io: Io, a: Allocator, lg: log.Log, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), snap: Buf(u8), snap_mem: str, from_uffd: bool, vcpus: i64, start: i64) !void {
     try snapshot.restore_vm(a, vm, snap[0..])
     var id = 0
     while (id < vcpus) {
@@ -431,7 +562,11 @@ fn restore_guest(io: Io, a: Allocator, lg: log.Log, vm: kvm.Vm, mem: kvm.GuestMe
         id = id + 1
     }
     if (lg.on(log.INFO)) {
-        io.eprint(lg.tag(log.INFO), "[vmm] restored from a snapshot in ", (time.monotonic() - start) / 1000000, " ms: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, memory mapped from ", snap_mem)
+        var from = "memory mapped from "
+        if (from_uffd) {
+            from = "memory from the page fault handler at "
+        }
+        io.eprint(lg.tag(log.INFO), "[vmm] restored from a snapshot in ", (time.monotonic() - start) / 1000000, " ms: ", vcpus, " vCPUs, ", mem.size / 1024 / 1024, " MiB, ", from, snap_mem)
     }
 }
 
@@ -444,10 +579,21 @@ const BalloonCfg = struct {
 }
 
 fn balloon_count(b: BalloonCfg) i64 {
-    if (b.on) {
+    return bool_count(b.on)
+}
+
+fn bool_count(on: bool) i64 {
+    if (on) {
         return 1
     }
     return 0
+}
+
+// An entropy device as configured (PUT /entropy, --entropy): there, and
+// its rate limiter.
+const EntropyCfg = struct {
+    on: bool
+    rates: limiter.Rates
 }
 
 // The rate limiters configured: each drive's, in the drives' order, and
@@ -479,9 +625,12 @@ const Report = owned struct {
     mmds_v2: bool
     mmds_ip: u64
     mmds_store: str
+    // The seccomp filter's level (seccomp.egg): KILL unless --no-seccomp
+    // or --seccomp-log.
+    seccomp: i64
 
-    fn none() Report {
-        return Report{ .lg = log.default(), .metrics_path = "", .drive_ids = Buf(str).empty, .iface_ids = Buf(str).empty, .mmds_on = Buf(bool).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = "{}" }
+    fn none(level: i64) Report {
+        return Report{ .lg = log.default(), .metrics_path = "", .drive_ids = Buf(str).empty, .iface_ids = Buf(str).empty, .mmds_on = Buf(bool).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = "{}", .seccomp = level }
     }
 
     fn deinit(sink self: Report, a: Allocator) void {
@@ -586,9 +735,20 @@ fn count(s: str) i64 {
     return n
 }
 
+// The seccomp level a flag asks for (seccomp.egg); -1 for no such flag.
+fn seccomp_level(flag: str) i64 {
+    if (flag == "--no-seccomp") {
+        return seccomp.OFF
+    }
+    if (flag == "--seccomp-log") {
+        return seccomp.LOG
+    }
+    return -1
+}
+
 // The guest as the API configures it: requests until InstanceStart, then
 // the run, with the API answering on a thread of its own.
-fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void {
+fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str, level: i64) !void {
     // The VM made first, for the API thread to raise the keyboard's IRQ.
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
@@ -625,13 +785,20 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     const lims = Limits{ .drives = cfg.drive_rates(a), .rx = cfg.iface_rates(a, true), .tx = cfg.iface_rates(a, false) }
     defer lims.deinit(a)
     // The log and metrics as configured, and the ids the metrics name.
-    const report = Report{ .lg = cfg.log, .metrics_path = a.leak(cfg.metrics_path), .drive_ids = cfg.drive_ids(a), .iface_ids = cfg.iface_ids(a), .mmds_on = api.mmds_ifaces_of(cfg, a), .mmds_v2 = cfg.mmds_v2, .mmds_ip = cfg.mmds_ip, .mmds_store = a.leak(api.mmds_text(cfg)) }
+    const report = Report{ .lg = cfg.log, .metrics_path = a.leak(cfg.metrics_path), .drive_ids = cfg.drive_ids(a), .iface_ids = cfg.iface_ids(a), .mmds_on = api.mmds_ifaces_of(cfg, a), .mmds_v2 = cfg.mmds_v2, .mmds_ip = cfg.mmds_ip, .mmds_store = a.leak(api.mmds_text(cfg)), .seccomp = level }
     defer report.deinit(a)
     const mem_size = cfg.mem_mib * api.MIB
     const vcpus = cfg.vcpus
     const cfg_restoring = cfg.restoring
     const cfg_resume = !cfg.paused
     const cfg_track = cfg.track_dirty
+    const cfg_huge = cfg.huge_pages
+    const cfg_uffd = cfg.snap_uffd
+    // The CPU template, checked as PUT (cpu-config, machine-config).
+    var tmpl = cputemplate.Template.none()
+    defer tmpl.deinit(a)
+    _ = cputemplate.parse(a, cfg.cpu_template[0..], &tmpl)
+    tmpl.set_name(a.leak(cfg.cpu_template_name))
     const vsock_cid = cfg.vsock_cid
     const vsock_path = a.leak(cfg.vsock_path)
     const snap_state = a.leak(cfg.snap_state)
@@ -639,6 +806,7 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
     // The balloon's shared state: the API thread's handles in cfg, for
     // PATCH /balloon and GET /balloon/statistics; the device's to run.
     const bcfg = BalloonCfg{ .on = cfg.has_balloon, .deflate = cfg.balloon_deflate, .stats = cfg.balloon_interval > 0 }
+    const ecfg = EntropyCfg{ .on = cfg.has_entropy, .rates = cfg.entropy_rates }
     const blink = balloon.Link.init(threads, a, cfg.balloon_mib, cfg.balloon_interval)
     defer blink.deinit(a)
     if (bcfg.on) {
@@ -661,10 +829,10 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str) !void 
         snap_mem = snap_mem_path
     }
     defer a.free(snap)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, ecfg, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track, cfg_huge, cfg_uffd, tmpl)
 }
 
-fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str) !void {
+fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str, level: i64, rng: bool, huge: bool, tmpl_name: str, tmpl_path: str) !void {
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
     try vm.create_irqchip(a)
@@ -682,13 +850,29 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     const none = Buf(u8).empty
     defer a.free(none)
     const off = BalloonCfg{ .on = false, .deflate = false, .stats = false }
+    const ecfg = EntropyCfg{ .on = rng, .rates = limiter.no_rates() }
     const unused = balloon.Link.init(threads, a, 0, 0)
     defer unused.deinit(a)
     const lims = Limits{ .drives = Buf(limiter.Rates).empty, .rx = Buf(limiter.Rates).empty, .tx = Buf(limiter.Rates).empty }
     defer lims.deinit(a)
-    const report = Report.none()
+    const report = Report.none(level)
     defer report.deinit(a)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false)
+    // --cpu-template's static template, or --cpu-config's file.
+    var tmpl = cputemplate.Template.none()
+    defer tmpl.deinit(a)
+    if (@len(tmpl_name) > 0) {
+        _ = cputemplate.parse(a, cputemplate.static_json(tmpl_name), &tmpl)
+        tmpl.set_name(tmpl_name)
+    } else if (@len(tmpl_path) > 0) {
+        const text = try kvm.read_file(a, tmpl_path)
+        defer a.free(text)
+        const bad = cputemplate.parse(a, text[0..], &tmpl)
+        if (@len(bad) > 0) {
+            io.eprint("firecracker: ", tmpl_path, ": ", bad)
+            return error.BadCpuTemplate
+        }
+    }
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, ecfg, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false, huge, false, tmpl)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
@@ -697,11 +881,27 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // answered on replies once done (steer).
 // drives: the disk images, the root's first, and whether each is
 // read-only; taps and macs: the network interfaces' TAP devices and MACs.
-// Then vsock and the balloon (bcfg, its state shared with the API thread
-// in blink). They take the slots in that order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool, track_dirty: bool) !void {
+// Then vsock, the balloon (bcfg, its state shared with the API thread
+// in blink) and the entropy device (ecfg). They take the slots in that
+// order (virtq.slot_base).
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, ecfg: EntropyCfg, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool, track_dirty: bool, huge: bool, from_uffd: bool, tmpl: cputemplate.Template) !void {
     const start = time.monotonic()
-    var mem = try guest_memory(a, vm, mem_size, snap, snap_mem)
+    var mem = guest_memory(a, vm, mem_size, snap, snap_mem, huge, from_uffd) catch |e| {
+        if (e == error.UffdNotAllowed and rep.lg.on(log.ERROR)) {
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] userfaultfd is not this user's to use: let it at /dev/userfaultfd (sudo setfacl -m u:$USER:rw /dev/userfaultfd), set vm.unprivileged_userfaultfd = 1, or run it with CAP_SYS_PTRACE")
+        } else if (e == error.UffdHandlerUnreachable and rep.lg.on(log.ERROR)) {
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] no page fault handler answers at ", snap_mem)
+        }
+        if (e == error.TooFewHugePages and rep.lg.on(log.ERROR)) {
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] ", mem_size / api.MIB, " MiB of memory needs ", mem_size / (2 * api.MIB), " huge pages of 2 MiB free: see HugePages_Free in /proc/meminfo, and reserve them with sysctl vm.nr_hugepages")
+        } else if (e == error.HugePagesUnavailable and rep.lg.on(log.ERROR)) {
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] the guest's memory could not be mapped in huge pages of 2 MiB, though enough are free")
+        }
+        return e
+    }
+    if (huge and @len(snap) == 0 and rep.lg.on(log.INFO)) {
+        io.eprint(rep.lg.tag(log.INFO), "[vmm] memory: ", mem_size / api.MIB, " MiB in huge pages of 2 MiB")
+    }
     // Its pages written tracked, for diff snapshots.
     if (track_dirty) {
         try vm.track_dirty(a, 0, &mem)
@@ -710,9 +910,9 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     var cpus = Buf(kvm.Vcpu).empty
     defer a.free(cpus)
     if (@len(snap) == 0) {
-        try boot_guest(io, a, rep.lg, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path) + balloon_count(bcfg), vcpus, cmdline)
+        try boot_guest(io, a, rep.lg, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path) + balloon_count(bcfg) + bool_count(ecfg.on), vcpus, cmdline, tmpl)
     } else {
-        try restore_guest(io, a, rep.lg, vm, mem, &cpus, snap, snap_mem, vcpus, start)
+        try restore_guest(io, a, rep.lg, vm, mem, &cpus, snap, snap_mem, from_uffd, vcpus, start)
     }
 
     // The input thread keeps its own copy of the terminal's settings, to
@@ -742,6 +942,18 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     errdefer kvm.close_file(vwake.r)
     errdefer kvm.close_file(vwake.w)
     var opened = try open_devices(io, a, rep.lg, drives, read_only, taps, macs)
+    // From here on, only the system calls the VMM needs once running, on
+    // every thread, those to come included (seccomp.egg): what only
+    // setting up needs (the VM made, its state booted or loaded, files and
+    // sockets opened) is done. The last thing that may fail.
+    if (!seccomp.install(a, rep.seccomp)) {
+        if (rep.lg.on(log.ERROR)) {
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] the seccomp filter could not be installed")
+        }
+        close_blks(a, opened.blks)
+        close_nets(a, opened.nets)
+        return error.SeccompFailed
+    }
     // Past here nothing fails: the devices, and the channels and Atomics
     // made from here, go to the vCPU threads.
     // Each network interface's frames from its TAP device come on a
@@ -839,7 +1051,23 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
         waits.close()
         b = b + 1
     }
-    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, balloons, timers, rep.lg, live, rx, rx_on, keys.clone(), kbd_on.clone())
+    // The entropy device, after the balloon, and its timer after the
+    // interfaces'.
+    var rngs = Buf(entropy.Entropy).empty
+    if (ecfg.on) {
+        const slot = @len(opened.blks) + @len(opened.nets) + @len(vsocks) + @len(balloons)
+        var rng = entropy.Entropy.init(slot)
+        rng.lim = limiter.Limiter.init(ecfg.rates, now)
+        const waits = threads.channel(i64, 1)
+        const wake = waits.sender()
+        const woken = threads.atomic(0)
+        const deadline = threads.atomic(0)
+        threads.spawn(limiter.timer_loop, waits.clone(), woken.clone(), deadline.clone(), a, vm, rng.irq, false).detach()
+        a.push(&timers, limiter.Timer.init(wake, woken, deadline))
+        waits.close()
+        a.push(&rngs, rng)
+    }
+    var d = devices.Devices.init(mem, vm, opened.blks, opened.nets, ports, vsocks, balloons, rngs, timers, rep.lg, live, rx, rx_on, keys.clone(), kbd_on.clone())
     if (@len(snap) > 0) {
         d.restore(a, snap[0..]) catch |e| {
             if (rep.lg.on(log.ERROR)) {

@@ -37,8 +37,10 @@ extern fn flock(fd: i32, op: i32) i32 uses fs
 // system's open flags to use, as the tests run on macOS too.
 extern fn getpid() i32 uses fs
 // Linux system calls with no libc name Egg may declare (pthread_kill,
-// sigprocmask and the like are in headers eggc includes): see kick.
-extern fn syscall(n: i64, a: i64, b: i64, c: i64, d: i64) i64 uses fs
+// sigprocmask and the like are in headers eggc includes): see kick. Five
+// arguments, 0 for those a call does not take: some (prctl's) must be 0.
+extern fn syscall(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64) i64 uses fs
+extern fn mount(src: *u8, target: *u8, fstype: *u8, flags: u64, data: *u8) i32 uses fs
 extern fn uname(buf: *u8) i32 uses fs
 // fcntl is variadic; F_GETFD takes no third argument, and 0 is passed.
 extern fn fcntl(fd: i32, cmd: i32, arg: i32) i32 uses fs
@@ -112,6 +114,9 @@ const MAP_PRIVATE: i32 = 0x02
 const MAP_ANONYMOUS: i32 = 0x20
 const MAP_ANON_BSD: i32 = 0x1000
 const MAP_NORESERVE: i32 = 0x4000
+// Huge pages, of 2 MiB (MAP_HUGE_SHIFT 26, log2 of the size, 21).
+const MAP_HUGETLB: i32 = 0x40000
+const MAP_HUGE_2MB: i32 = 21 << 26
 const MAP_FAILED: usize = 18446744073709551615
 const SEEK_END_: i32 = 2
 const SEEK_DATA_LINUX: i32 = 3
@@ -145,6 +150,7 @@ const TCSANOW: i32 = 0
 // ioctl numbers: _IO(0xAE, n), or _IOR/_IOW/_IOWR with the struct's size.
 const KVM_GET_API_VERSION: u64 = 0xAE00
 const KVM_CREATE_VM: u64 = 0xAE01
+const KVM_CHECK_EXTENSION: u64 = 0xAE03
 const KVM_GET_VCPU_MMAP_SIZE: u64 = 0xAE04
 const KVM_GET_SUPPORTED_CPUID: u64 = 0xC008AE05
 const KVM_CREATE_VCPU: u64 = 0xAE41
@@ -248,6 +254,13 @@ const EXIT_INTERNAL_ERROR = 17
 const EXIT_SYSTEM_EVENT = 24
 // KVM_RUN gave way to a signal (EINTR): a kick.
 const EXIT_INTR = 10
+// Not KVM's: KVM_RUN said EAGAIN, a vCPU waiting for its INIT woken.
+const EXIT_AGAIN = -2
+
+// errno values (Linux x86_64's), as @errno() reads them.
+const ENXIO: i32 = 6
+const EAGAIN: i32 = 11
+const ENOMEM: i32 = 12
 
 // Kicking a vCPU out of KVM_RUN, without a signal handler, as QEMU does:
 // each vCPU thread blocks SIGURG, and has KVM unblock it only while the
@@ -275,13 +288,13 @@ fn urg_set(a: Allocator) Buf(u8) {
 fn block_kick(a: Allocator) i64 {
     const set = urg_set(a)
     defer a.free(set)
-    _ = syscall(SYS_RT_SIGPROCMASK, SIG_BLOCK, @as(i64, @intFromPtr(@bufPtr(set))), 0, KERNEL_SIGSET)
-    return syscall(SYS_GETTID, 0, 0, 0, 0)
+    _ = syscall(SYS_RT_SIGPROCMASK, SIG_BLOCK, @as(i64, @intFromPtr(@bufPtr(set))), 0, KERNEL_SIGSET, 0)
+    return syscall(SYS_GETTID, 0, 0, 0, 0, 0)
 }
 
 // Makes thread tid's KVM_RUN return (EXIT_INTR).
 fn kick(tid: i64) bool {
-    return syscall(SYS_TGKILL, @as(i64, getpid()), tid, SIGURG, 0) == 0
+    return syscall(SYS_TGKILL, @as(i64, getpid()), tid, SIGURG, 0, 0) == 0
 }
 
 // Takes a kick waiting for this thread, if one is: whether there was one.
@@ -291,11 +304,10 @@ fn take_kick(a: Allocator) bool {
     // struct timespec: no time at all.
     const zero = a.alloc(16, @as(u8, 0))
     defer a.free(zero)
-    return syscall(SYS_RT_SIGTIMEDWAIT, @as(i64, @intFromPtr(@bufPtr(set))), 0, @as(i64, @intFromPtr(@bufPtr(zero))), KERNEL_SIGSET) == SIGURG
+    return syscall(SYS_RT_SIGTIMEDWAIT, @as(i64, @intFromPtr(@bufPtr(set))), 0, @as(i64, @intFromPtr(@bufPtr(zero))), KERNEL_SIGSET, 0) == SIGURG
 }
 // struct kvm_mp_state: a vCPU no INIT has reached yet, as the vCPUs
 // other than 0 start.
-const MP_STATE_UNINITIALIZED: u64 = 1
 
 // kvm_regs, as indexes of u64
 const RAX = 0
@@ -616,7 +628,7 @@ fn write_byte(a: Allocator, fd: i32) void {
 // poll(2) on n struct pollfd (fd: i32, events: i16, revents: i16) in fds,
 // waiting as long as it takes: how many are ready, negative on an error.
 fn poll_fds(fds: Buf(u8), n: i64) i64 {
-    return syscall(SYS_POLL, @as(i64, @intFromPtr(@bufPtr(fds))), n, -1, 0)
+    return syscall(SYS_POLL, @as(i64, @intFromPtr(@bufPtr(fds))), n, -1, 0, 0)
 }
 
 // b to fd in one write, as a TAP device takes one frame per write.
@@ -642,7 +654,7 @@ fn redirect_stderr(a: Allocator, fd: i32) bool {
     if (!on_linux(a)) {
         return false
     }
-    return syscall(SYS_DUP2, @as(i64, fd), 2, 0, 0) == 2
+    return syscall(SYS_DUP2, @as(i64, fd), 2, 0, 0, 0) == 2
 }
 
 // A line to fd, opened without blocking (open_append), whole or not at
@@ -687,6 +699,199 @@ fn random_bytes(a: Allocator, inout b: Buf(u8)) bool {
         done = done + n
     }
     return true
+}
+
+// The jailer's system calls (jail.egg), Linux x86_64's numbers: each the
+// kernel's result, below 0 for an error.
+const SYS_GETPID = 39
+const SYS_GETRANDOM = 318
+const SYS_FORK = 57
+const SYS_EXECVE = 59
+const SYS_CHDIR = 80
+const SYS_MKDIR = 83
+const SYS_RMDIR = 84
+const SYS_CHMOD = 90
+const SYS_CHOWN = 92
+const SYS_SETUID = 105
+const SYS_SETGID = 106
+const SYS_SETSID = 112
+const SYS_SETGROUPS = 116
+const SYS_MKNOD = 133
+const SYS_PIVOT_ROOT = 155
+const SYS_SETRLIMIT = 160
+const SYS_UMOUNT2 = 166
+const SYS_UNSHARE = 272
+const SYS_SETNS = 308
+const SYS_LSTAT = 6
+const SYS_EXIT_GROUP = 231
+const SYS_CLOSE_RANGE = 436
+const SYS_PRCTL = 157
+const SYS_SECCOMP = 317
+const PR_SET_NO_NEW_PRIVS: i64 = 38
+const SECCOMP_SET_MODE_FILTER: i64 = 1
+const SECCOMP_FILTER_FLAG_TSYNC: i64 = 1
+const CLOSE_RANGE_CLOEXEC: i64 = 4
+
+const CLONE_NEWNS: i64 = 0x20000
+const CLONE_NEWPID: i64 = 0x20000000
+const CLONE_NEWNET: i64 = 0x40000000
+const MS_BIND: u64 = 4096
+const MS_REC: u64 = 16384
+const MS_SLAVE: u64 = 1 << 19
+const MNT_DETACH: i64 = 2
+const S_IFCHR: i64 = 0x2000
+const O_DIRECTORY_LINUX: i32 = 0x10000
+
+// A system call with a path as its first argument.
+fn sys_path(a: Allocator, n: i64, path: str, x: i64, y: i64) i64 {
+    return syscall(n, @as(i64, @intFromPtr(a.cstr(path))), x, y, 0, 0)
+}
+
+// One with two paths.
+fn sys_paths(a: Allocator, n: i64, p: str, q: str) i64 {
+    return syscall(n, @as(i64, @intFromPtr(a.cstr(p))), @as(i64, @intFromPtr(a.cstr(q))), 0, 0, 0)
+}
+
+// One with numbers only.
+fn sys_n(n: i64, x: i64, y: i64, z: i64) i64 {
+    return syscall(n, x, y, z, 0, 0)
+}
+
+// mount(2) with no filesystem type or data: a bind (flags MS_BIND) or a
+// change of propagation (MS_SLAVE).
+fn mount_flags(a: Allocator, src: str, target: str, flags: u64) i32 {
+    const none = a.cstr("")
+    return mount(a.cstr(src), a.cstr(target), none, flags, none)
+}
+
+// The device number mknod(2) takes for major and minor.
+fn makedev(major: i64, minor: i64) i64 {
+    return (minor & 0xff) | (major << 8) | ((minor & ~0xff) << 12)
+}
+
+// setrlimit(2) of resource, soft and hard limit both n.
+fn set_limit(a: Allocator, resource: i64, n: i64) i64 {
+    var lim = a.alloc(16, @as(u8, 0))
+    defer a.free(lim)
+    put_le(&lim[0..], 0, 8, @as(u64, n))
+    put_le(&lim[0..], 8, 8, @as(u64, n))
+    return syscall(SYS_SETRLIMIT, resource, @as(i64, @intFromPtr(@bufPtr(lim))), 0, 0, 0)
+}
+
+// The process becomes path, with args (args[0] its name), the
+// environment empty; only returns when it could not (the error).
+fn exec(a: Allocator, path: str, args: Buf(str)) i64 {
+    var argv = a.alloc(8 * (@len(args) + 1), @as(u8, 0))
+    defer a.free(argv)
+    var i = 0
+    while (i < @len(args)) {
+        put_le(&argv[0..], i * 8, 8, @as(u64, @intFromPtr(a.cstr(args[i]))))
+        i = i + 1
+    }
+    const envp = a.alloc(8, @as(u8, 0))
+    defer a.free(envp)
+    return syscall(SYS_EXECVE, @as(i64, @intFromPtr(a.cstr(path))), @as(i64, @intFromPtr(@bufPtr(argv))), @as(i64, @intFromPtr(@bufPtr(envp))), 0, 0)
+}
+
+// A seccomp filter (seccomp.egg's program, sock_filter instructions)
+// installed on every thread of the process (SECCOMP_FILTER_FLAG_TSYNC),
+// after no_new_privs, which lets a process without root install one.
+// Whether it was; Linux only.
+fn seccomp_install(a: Allocator, program: Buf(u8)) bool {
+    if (!on_linux(a)) {
+        return false
+    }
+    if (syscall(SYS_PRCTL, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) {
+        return false
+    }
+    // struct sock_fprog: len (u16, in instructions), then the pointer.
+    var prog = a.alloc(16, @as(u8, 0))
+    defer a.free(prog)
+    put_le(&prog[0..], 0, 2, @as(u64, @len(program) / 8))
+    put_le(&prog[0..], 8, 8, @as(u64, @intFromPtr(@bufPtr(program))))
+    return syscall(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, @as(i64, @intFromPtr(@bufPtr(prog))), 0, 0) == 0
+}
+
+// The device number of the character device at path (stat's st_rdev, at
+// 40, as mknod takes it); -1 when path is not one.
+fn char_rdev(a: Allocator, path: str) i64 {
+    const st = a.alloc(144, @as(u8, 0))
+    defer a.free(st)
+    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(path))), @as(i64, @intFromPtr(@bufPtr(st))), 0, 0, 0) != 0) {
+        return -1
+    }
+    if ((le(st[0..], 24, 4) & 0xf000) != 0x2000) {
+        return -1
+    }
+    return @as(i64, le(st[0..], 40, 8))
+}
+
+// Whether path is a Unix socket (stat: S_IFSOCK in st_mode, at 24).
+fn is_socket(a: Allocator, path: str) bool {
+    const st = a.alloc(144, @as(u8, 0))
+    defer a.free(st)
+    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(path))), @as(i64, @intFromPtr(@bufPtr(st))), 0, 0, 0) != 0) {
+        return false
+    }
+    return (le(st[0..], 24, 4) & 0xf000) == 0xc000
+}
+
+// Whether path is a symbolic link (lstat, which does not follow one).
+fn is_symlink(a: Allocator, path: str) bool {
+    const st = a.alloc(144, @as(u8, 0))
+    defer a.free(st)
+    if (syscall(SYS_LSTAT, @as(i64, @intFromPtr(a.cstr(path))), @as(i64, @intFromPtr(@bufPtr(st))), 0, 0, 0) < 0) {
+        return false
+    }
+    // struct stat's st_mode, at 24 on x86_64: S_IFLNK.
+    return (le(st[0..], 24, 4) & 0xf000) == 0xa000
+}
+
+// Every descriptor above 2 closed when the process execs: close_range
+// (Linux 5.11) marking them all, else each of the first 4096 marked.
+fn cloexec_from_3() void {
+    if (syscall(SYS_CLOSE_RANGE, 3, 0x7fffffff, CLOSE_RANGE_CLOEXEC, 0, 0) == 0) {
+        return
+    }
+    var fd: i32 = 3
+    while (fd < 4096) {
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        fd = fd + 1
+    }
+}
+
+fn set_cloexec(fd: i32) void {
+    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+}
+
+// The process ends now, with status (no defers run): a child that failed.
+fn exit_status(status: i64) void {
+    _ = syscall(SYS_EXIT_GROUP, status, 0, 0, 0, 0)
+}
+
+// Whether path is a directory there (open with O_DIRECTORY).
+fn dir_exists(a: Allocator, path: str) bool {
+    const fd = open(a.cstr(path), O_RDONLY | O_DIRECTORY_LINUX | O_CLOEXEC, 0)
+    if (fd < 0) {
+        return false
+    }
+    close_fd(fd)
+    return true
+}
+
+// fd made target (dup2); whether it was.
+fn dup_onto(fd: i32, target: i32) bool {
+    return syscall(SYS_DUP2, @as(i64, fd), @as(i64, target), 0, 0, 0) == @as(i64, target)
+}
+
+// Text into a file that is there (cgroup files), from its start.
+fn write_existing(a: Allocator, path: str, text: []u8) bool {
+    const fd = open(a.cstr(path), O_WRONLY | O_CLOEXEC, 0)
+    if (fd < 0) {
+        return false
+    }
+    defer close_fd(fd)
+    return write_text(fd, text)
 }
 
 // Text to fd, all of it or as much as it takes; whether all went.
@@ -875,7 +1080,7 @@ fn rename_path(a: Allocator, from: str, to: str) !void {
     if (!on_linux(a)) {
         return error.Unsupported
     }
-    if (syscall(SYS_RENAME, @as(i64, @intFromPtr(a.cstr(from))), @as(i64, @intFromPtr(a.cstr(to))), 0, 0) != 0) {
+    if (syscall(SYS_RENAME, @as(i64, @intFromPtr(a.cstr(from))), @as(i64, @intFromPtr(a.cstr(to))), 0, 0, 0) != 0) {
         return error.RenameFailed
     }
 }
@@ -889,10 +1094,10 @@ fn same_file(a: Allocator, p: str, q: str) bool {
     defer a.free(x)
     const y = a.alloc(STAT_SIZE, @as(u8, 0))
     defer a.free(y)
-    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(p))), @as(i64, @intFromPtr(@bufPtr(x))), 0, 0) != 0) {
+    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(p))), @as(i64, @intFromPtr(@bufPtr(x))), 0, 0, 0) != 0) {
         return false
     }
-    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(q))), @as(i64, @intFromPtr(@bufPtr(y))), 0, 0) != 0) {
+    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(q))), @as(i64, @intFromPtr(@bufPtr(y))), 0, 0, 0) != 0) {
         return false
     }
     return le(x[0..], 0, 8) == le(y[0..], 0, 8) and le(x[0..], 8, 8) == le(y[0..], 8, 8)
@@ -1020,14 +1225,12 @@ fn rebase(a: Allocator, base_path: str, diff_path: str) !i64 {
     var copied = 0
     var at = 0
     while (at < size) {
-        // The next data. A seek that finds none, where a seek to a hole
-        // still works, is the end (ENXIO, which errno would say, out of
-        // Egg's reach); both failing is a filesystem that cannot seek to
-        // data at all, a failure, as a rebase that copied nothing must not
-        // pass for one done.
+        // The next data. None past at is the end (ENXIO); any other
+        // failure, a filesystem that cannot seek to data at all, is one,
+        // as a rebase that copied nothing must not pass for one done.
         const from = lseek(diff, at, SEEK_DATA_LINUX)
         if (from < 0) {
-            if (lseek(diff, at, SEEK_HOLE_LINUX) >= 0) {
+            if (@errno() == ENXIO) {
                 break
             }
             return error.SeekDataFailed
@@ -1150,6 +1353,11 @@ const Kvm = struct {
             tries = tries + 1
         }
         return error.KvmFailed
+    }
+
+    // Whether KVM has capability cap (KVM_CAP_*, KVM_CHECK_EXTENSION).
+    fn has_cap(self: Kvm, cap: u64) bool {
+        return ioctl(self.fd, KVM_CHECK_EXTENSION, cap) > 0
     }
 
     // struct kvm_cpuid2: nent, padding, then nent kvm_cpuid_entry2.
@@ -1357,6 +1565,28 @@ const Vm = struct {
         return self.register(a, slot, gpa, size, p)
     }
 
+    // Anonymous memory of size bytes (a whole number of 2 MiB) in huge
+    // pages of 2 MiB, seen by the guest at gpa, as Firecracker's
+    // huge_pages "2M" has it: fewer pages for the host and KVM to map, so
+    // fewer TLB misses. The pages are reserved as the memory is mapped, so
+    // that too few of them free (vm.nr_hugepages) fails here, not as the
+    // guest touches its memory: TooFewHugePages when there are not
+    // enough (ENOMEM), HugePagesUnavailable for a mapping that failed
+    // otherwise. Linux only.
+    fn add_huge_memory(self: Vm, a: Allocator, slot: u32, gpa: u64, size: i64) !GuestMemory {
+        if (!on_linux(a)) {
+            return error.HugePagesNeedLinux
+        }
+        const p = mmap(null, @as(usize, size), PROT_RW, MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0)
+        if (@intFromPtr(p) == MAP_FAILED) {
+            if (@errno() == ENOMEM) {
+                return error.TooFewHugePages
+            }
+            return error.HugePagesUnavailable
+        }
+        return self.register(a, slot, gpa, size, p)
+    }
+
     // Guest memory that is a snapshot's memory file (snapshot.egg), mapped
     // rather than read: copy-on-write (MAP_PRIVATE), so that a page comes
     // from the file, through the page cache, only when the guest first
@@ -1440,6 +1670,11 @@ const GuestMemory = struct {
     track: bool
 
     // The pages of the n bytes at off (within it) marked written.
+    // Where the memory is in this process.
+    fn host_addr(self: GuestMemory) u64 {
+        return @as(u64, @intFromPtr(self.base))
+    }
+
     fn mark(self: GuestMemory, off: i64, n: i64) void {
         if (!self.track or n <= 0) {
             return
@@ -1519,7 +1754,48 @@ const GuestMemory = struct {
             return true
         }
         const at = @as(i64, @intFromPtr(@ptrAdd(self.base, off)))
-        return syscall(SYS_MADVISE, at, n, MADV_DONTNEED, 0) == 0
+        return syscall(SYS_MADVISE, at, n, MADV_DONTNEED, 0, 0) == 0
+    }
+
+    // The n bytes at addr filled with random bytes from the kernel
+    // (getrandom, as Firecracker's entropy device has them; /dev/urandom
+    // on a system other than Linux, the tests). Whether they were.
+    fn fill_random(self: GuestMemory, a: Allocator, addr: u64, n: i64) bool {
+        const off = self.offset(addr, n)
+        if (off < 0) {
+            return false
+        }
+        self.mark(off, n)
+        if (!on_linux(a)) {
+            var b = a.alloc(n, @as(u8, 0))
+            defer a.free(b)
+            if (!random_bytes(a, &b)) {
+                return false
+            }
+            var i = 0
+            while (i < n) {
+                @ptrAdd(self.base, off + i).* = b[i]
+                i = i + 1
+            }
+            return true
+        }
+        // A large request may come back short (or interrupted): the rest
+        // asked again.
+        var done = 0
+        var tries = 0
+        while (done < n) {
+            const at = @as(i64, @intFromPtr(@ptrAdd(self.base, off + done)))
+            const got = syscall(SYS_GETRANDOM, at, n - done, 0, 0, 0)
+            if (got <= 0) {
+                tries = tries + 1
+                if (tries == 3) {
+                    return false
+                }
+            } else {
+                done = done + got
+            }
+        }
+        return true
     }
 
     // Copies bytes into guest memory at guest physical address addr.
@@ -1819,8 +2095,14 @@ const Vcpu = struct {
         // tells a kick (EXIT_INTR) from the rest.
         @ptrAdd(self.run_page, 8).* = 0
         if (ioctl(self.fd, KVM_RUN, 0) < 0) {
+            const e = @errno()
             if (le(@sliceFromPtr(self.run_page, self.run_size), 8, 4) == @as(u64, EXIT_INTR)) {
                 return Exit.other(EXIT_INTR, 0)
+            }
+            // A vCPU waiting for its INIT (UNINITIALIZED), woken: by the
+            // INIT, or by nothing; either way it is run again.
+            if (e == EAGAIN) {
+                return Exit.other(EXIT_AGAIN, 0)
             }
             return error.KvmFailed
         }

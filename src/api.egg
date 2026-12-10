@@ -11,7 +11,11 @@
 //     PATCH /network-interfaces/{id}   iface_id, rx_rate_limiter,
 //                                      tx_rate_limiter (running)
 //     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib,
-//                                      track_dirty_pages
+//                                      track_dirty_pages, huge_pages (None,
+//                                      2M), cpu_template (None, T2, C3)
+//     PUT /cpu-config                  a custom CPU template:
+//                                      kvm_capabilities, cpuid_modifiers,
+//                                      msr_modifiers
 //     PUT /actions                     action_type: InstanceStart,
 //                                      SendCtrlAltDel, FlushMetrics
 //     PUT /logger                      log_path, level, show_level
@@ -24,17 +28,22 @@
 //                                      stats_polling_interval_s
 //     PATCH /balloon                   amount_mib (running too)
 //     PATCH /balloon/statistics        stats_polling_interval_s
+//     PUT /entropy                     rate_limiter
 //     PATCH /vm                        state: Paused, Resumed
 //     PUT /snapshot/create             snapshot_path, mem_file_path,
 //                                      snapshot_type: Full, or Diff with
 //                                      track_dirty_pages (paused)
-//     PUT /snapshot/load               snapshot_path, mem_file_path,
-//                                      resume_vm, track_dirty_pages
+//     PUT /snapshot/load               snapshot_path, mem_file_path or
+//                                      mem_backend (File, or Uffd: a page
+//                                      fault handler's socket),
+//                                      resume_vm, track_dirty_pages,
+//                                      huge_pages (2M with Uffd)
 //                                      (before the start)
 //     GET /, GET /machine-config, GET /balloon,
 //     GET /balloon/statistics (running)
 //
-// Drives, network interfaces, vsock and balloon, at most 19 together
+// Drives, network interfaces, vsock, balloon and entropy device, at most
+// 19 together
 // (virtq.SLOTS), one
 // drive the root; 1 to 32 vCPUs. Once the guest runs, the API still
 // answers, and a change to the configuration is refused.
@@ -47,6 +56,8 @@ const virtq = @import("virtq.egg")
 const snapshot = @import("snapshot.egg")
 const virtio = @import("virtio.egg")
 const balloon = @import("balloon.egg")
+const entropy = @import("entropy.egg")
+const cputemplate = @import("cputemplate.egg")
 const limiter = @import("limiter.egg")
 const mmds = @import("mmds.egg")
 const log = @import("log.egg")
@@ -125,12 +136,22 @@ const Config = owned struct {
     want: i64
     snap_state: Buf(u8)
     snap_mem: Buf(u8)
+    // Loaded with the Uffd memory backend: snap_mem is the page fault
+    // handler's socket (uffd.egg).
+    snap_uffd: bool
     // Started from a snapshot (PUT /snapshot/load): its files.
     restoring: bool
     // Pages written tracked, for diff snapshots (PUT /machine-config, or
     // /snapshot/load); the snapshot asked for a diff.
     track_dirty: bool
     snap_diff: bool
+    // Guest memory in huge pages of 2 MiB (huge_pages "2M").
+    huge_pages: bool
+    // The CPU template, as its JSON (cputemplate.egg): the last of PUT
+    // /cpu-config's and PUT /machine-config's cpu_template; and the
+    // latter's name ("T2", "C3"), empty for the former or none.
+    cpu_template: Buf(u8)
+    cpu_template_name: Buf(u8)
     // A vsock device (PUT /vsock): the guest's CID and the host's socket;
     // none while the path is empty.
     vsock_cid: u64
@@ -147,6 +168,9 @@ const Config = owned struct {
     balloon_link: Buf(balloon.Link)
     balloon_irq: u64
     balloon_kick: bool
+    // An entropy device (PUT /entropy), and its rate limiter.
+    has_entropy: bool
+    entropy_rates: limiter.Rates
     // A PATCH of rate limiters to carry out (RATES): drive or interface
     // (devices.DRIVE, IFACE), its index among the devices, and the rates
     // each way given (a drive's in rx).
@@ -175,13 +199,15 @@ const Config = owned struct {
     mmds_store: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .snap_uffd = false, .restoring = false, .track_dirty = false, .huge_pages = false, .cpu_template = Buf(u8).empty, .cpu_template_name = Buf(u8).empty, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .has_entropy = false, .entropy_rates = limiter.no_rates(), .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
         a.free(self.kernel)
         a.free(self.initrd)
         a.free(self.boot_args)
+        a.free(self.cpu_template)
+        a.free(self.cpu_template_name)
         // a.free frees what each element holds too: the ids, paths and
         // TAP names.
         a.free(self.drives)
@@ -357,6 +383,9 @@ const Config = owned struct {
             n = n + 1
         }
         if (self.has_balloon) {
+            n = n + 1
+        }
+        if (self.has_entropy) {
             n = n + 1
         }
         return n >= virtq.SLOTS
@@ -623,9 +652,22 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
         a.append_int(&body, cfg.mem_mib)
         a.append_str(&body, ", \"smt\": false, \"track_dirty_pages\": ")
         if (cfg.track_dirty) {
-            a.append_str(&body, "true}")
+            a.append_str(&body, "true")
         } else {
-            a.append_str(&body, "false}")
+            a.append_str(&body, "false")
+        }
+        a.append_str(&body, ", \"cpu_template\": \"")
+        if (@len(cfg.cpu_template_name) > 0) {
+            a.append_str(&body, cfg.cpu_template_name[0..])
+        } else {
+            a.append_str(&body, "None")
+        }
+        a.append_str(&body, "\"")
+        // A load sets it too: 2M only through a page fault handler.
+        if (cfg.huge_pages) {
+            a.append_str(&body, ", \"huge_pages\": \"2M\"}")
+        } else {
+            a.append_str(&body, ", \"huge_pages\": \"None\"}")
         }
         return Reply{ .status = 200, .body = body }
     }
@@ -665,7 +707,7 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     if (m != "PUT") {
         return unknown(a, req)
     }
-    const known = p == "/boot-source" or p == "/machine-config" or p == "/actions" or p == "/vsock" or under(p, "/drives/") or under(p, "/network-interfaces/")
+    const known = p == "/boot-source" or p == "/machine-config" or p == "/actions" or p == "/vsock" or p == "/entropy" or p == "/cpu-config" or under(p, "/drives/") or under(p, "/network-interfaces/")
     if (!known) {
         return unknown(a, req)
     }
@@ -689,6 +731,12 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     }
     if (p == "/vsock") {
         return vsock_device(a, &cfg, req.body)
+    }
+    if (p == "/entropy") {
+        return entropy_device(a, &cfg, req.body)
+    }
+    if (p == "/cpu-config") {
+        return cpu_config(a, &cfg, req.body)
     }
     return interface(a, &cfg, p[@len("/network-interfaces/")..], req.body)
 }
@@ -759,9 +807,41 @@ fn machine_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
     const track = (json.boolean(body, "track_dirty_pages") catch {
         return fault(a, "track_dirty_pages must be a boolean.")
     }) orelse false
+    // Memory in huge pages of 2 MiB ("2M"), or ordinary ones ("None",
+    // and when left out), a whole number of them.
+    const pages = (json.string(a, body, "huge_pages") catch {
+        return fault(a, "huge_pages must be \"None\" or \"2M\".")
+    }) orelse a.concat("None", "")
+    defer a.free(pages)
+    if (pages != "None" and pages != "2M") {
+        return fault(a, "huge_pages must be \"None\" or \"2M\".")
+    }
+    const huge = pages == "2M"
+    // A static CPU template, replacing the CPU template there is; left out,
+    // that one stays.
+    const n = (json.string(a, body, "cpu_template") catch {
+        return fault(a, "cpu_template must be \"None\", \"T2\" or \"C3\".")
+    }) orelse a.concat("", "")
+    defer a.free(n)
+    // Given, it must name one: only leaving it out keeps the template.
+    const given = json.has(body, "cpu_template")
+    if (given and n != "None" and @len(cputemplate.static_json(n[0..])) == 0) {
+        return fault(a, "cpu_template must be \"None\", \"T2\" or \"C3\" (T2S, T2CL and T2A are not here; a custom template goes to PUT /cpu-config).")
+    }
+    if (huge and mem % 2 != 0) {
+        return fault(a, "With huge_pages \"2M\", mem_size_mib must be a whole number of 2 MiB pages: an even number.")
+    }
     cfg.vcpus = vcpus
     cfg.mem_mib = mem
     cfg.track_dirty = track
+    cfg.huge_pages = huge
+    if (n == "None") {
+        set(a, &cfg.cpu_template, "")
+        set(a, &cfg.cpu_template_name, "")
+    } else if (given) {
+        set(a, &cfg.cpu_template, cputemplate.static_json(n[0..]))
+        set(a, &cfg.cpu_template_name, n[0..])
+    }
     return done()
 }
 
@@ -813,7 +893,7 @@ fn drive(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
+        return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
     }
     const d = Drive{ .id = a.concat(drive_id, ""), .path = a.concat(path, ""), .root = root, .read_only = ro_now, .rates = rates }
     if (at >= 0) {
@@ -877,7 +957,7 @@ fn interface(a: Allocator, inout cfg: Config, id: []u8, body: []u8) Reply {
         i = i + 1
     }
     if (at < 0 and cfg.full()) {
-        return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
+        return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
     }
     var on = false
     if (at >= 0) {
@@ -1385,12 +1465,20 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
 // PUT /snapshot/load: the guest started from a snapshot rather than a
 // kernel, before InstanceStart. Its drives and interfaces are the ones
 // configured (PUT /drives, /network-interfaces), as many as the snapshot
-// had; its vCPUs and memory are the snapshot's. Checked here, the state
-// file whole and the memory file's size, so that a bad one is refused
-// before the guest is made; paused unless resume_vm.
+// had; its vCPUs and memory are the snapshot's. The memory is the file
+// at mem_file_path, or mem_backend's: a File's, or, Uffd, whatever the
+// page fault handler listening at backend_path fills it with (uffd.egg),
+// in huge pages with huge_pages "2M". Checked here, the state file whole
+// and the memory file's size (or the handler's socket there), so that a
+// bad one is refused before the guest is made; paused unless resume_vm.
 fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (cfg.started) {
         return fault(a, "The microVM is already running.")
+    }
+    // The guest's CPU is the snapshot's (its CPUID and MSRs, restored):
+    // a CPU template would not be applied, so it is refused, not ignored.
+    if (@len(cfg.cpu_template) > 0) {
+        return fault(a, "A snapshot keeps the CPU its guest had, so a CPU template does not apply to it: set cpu_template to \"None\" in PUT /machine-config, or leave out PUT /cpu-config, before loading one.")
     }
     const state_path = (json.string(a, body, "snapshot_path") catch {
         return fault(a, "snapshot_path must be a string.")
@@ -1398,12 +1486,70 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "snapshot_path is required.")
     }
     defer a.free(state_path)
-    const mem_path = (json.string(a, body, "mem_file_path") catch {
-        return fault(a, "mem_file_path must be a string.")
-    }) orelse {
-        return fault(a, "mem_file_path is required.")
+    // The memory: mem_file_path, or mem_backend, one of them (Firecracker's
+    // words when not).
+    const has_file = json.has(body, "mem_file_path")
+    const has_backend = json.has(body, "mem_backend")
+    if (has_file and has_backend) {
+        return fault(a, "too many fields: either `mem_backend` or `mem_file_path` exclusively is required")
     }
+    if (!has_file and !has_backend) {
+        return fault(a, "missing field: either `mem_backend` or `mem_file_path` is required")
+    }
+    var use_uffd = false
+    var mem_path = Buf(u8).empty
     defer a.free(mem_path)
+    if (has_file) {
+        const p = (json.string(a, body, "mem_file_path") catch {
+            return fault(a, "mem_file_path must be a string.")
+        }) orelse Buf(u8).empty
+        defer a.free(p)
+        set(a, &mem_path, p[0..])
+    } else {
+        const at = (json.object(body, "mem_backend") catch {
+            return fault(a, "mem_backend must be an object: backend_type and backend_path.")
+        }) orelse json.Span{ .from = 0, .to = 0 }
+        const mb = body[at.from..at.to]
+        if (!json.only(mb, "backend_type backend_path")) {
+            return fault(a, "mem_backend takes backend_type and backend_path, each once.")
+        }
+        const kind = (json.string(a, mb, "backend_type") catch {
+            return fault(a, "backend_type must be \"File\" or \"Uffd\".")
+        }) orelse a.concat("", "")
+        defer a.free(kind)
+        if (kind != "File" and kind != "Uffd") {
+            return fault(a, "backend_type must be \"File\" or \"Uffd\".")
+        }
+        use_uffd = kind == "Uffd"
+        const p = (json.string(a, mb, "backend_path") catch {
+            return fault(a, "backend_path must be a string.")
+        }) orelse {
+            return fault(a, "backend_path is required.")
+        }
+        defer a.free(p)
+        set(a, &mem_path, p[0..])
+    }
+    if (@len(mem_path) == 0) {
+        return fault(a, "The memory's path must not be empty.")
+    }
+    // Huge pages: only memory a page fault handler fills can be in them; a
+    // file is mapped in the kernel's pages.
+    const hp = (json.string(a, body, "huge_pages") catch {
+        return fault(a, "huge_pages must be \"None\" or \"2M\".")
+    }) orelse a.concat("None", "")
+    defer a.free(hp)
+    if (hp != "None" and hp != "2M") {
+        return fault(a, "huge_pages must be \"None\" or \"2M\".")
+    }
+    const huge = hp == "2M"
+    if (huge and !use_uffd) {
+        return fault(a, "huge_pages \"2M\" on a load needs the Uffd memory backend: a memory file is mapped in ordinary pages.")
+    }
+    // A page the balloon gives back is a whole huge page or nothing, as at
+    // the start (action).
+    if (huge and cfg.has_balloon) {
+        return fault(a, "The balloon does not work with huge_pages: load with huge_pages \"None\", or without the balloon.")
+    }
     const resume = (json.boolean(body, "resume_vm") catch {
         return fault(a, "resume_vm must be a boolean.")
     }) orelse false
@@ -1437,6 +1583,12 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (cfg.has_balloon and cfg.balloon_mib * MIB > shape.mem_size) {
         return fault(a, "The balloon's amount_mib is more than the snapshot's memory.")
     }
+    if ((shape.rngs > 0) != cfg.has_entropy) {
+        return fault(a, "The snapshot had an entropy device and none is configured, or the reverse.")
+    }
+    if (shape.rngs > 0 and snapshot.features(bytes[0..], "ENTR", 0) != @as(i64, entropy.FEATURES)) {
+        return fault(a, "The entropy device in the snapshot offered other features than this VMM's.")
+    }
     if (shape.balloons > 0 and snapshot.features(bytes[0..], "BALN", 0) != @as(i64, balloon.features(cfg.balloon_deflate, cfg.balloon_interval > 0))) {
         return fault(a, "The balloon in the snapshot had deflate_on_oom or statistics as not configured, or the reverse.")
     }
@@ -1463,11 +1615,23 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (shape.mem_size < MEM_MIB_MIN * MIB or shape.mem_size > MEM_MIB_MAX * MIB) {
         return fault(a, "The snapshot's memory is outside 128 to 3072 MiB.")
     }
-    if (kvm.file_size(a, a.leak(mem_path)) != shape.mem_size) {
-        return fault(a, "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read.")
+    if (huge and shape.mem_size % (2 * MIB) != 0) {
+        return fault(a, "huge_pages \"2M\" needs a whole number of 2 MiB pages, and the snapshot's memory is not one.")
+    }
+    if (use_uffd) {
+        if (!kvm.on_linux(a)) {
+            return fault(a, "The Uffd memory backend needs Linux: userfaultfd is Linux's.")
+        }
+        if (!kvm.is_socket(a, a.leak(mem_path))) {
+            return fault(a, "backend_path is not a Unix socket: the page fault handler must be listening there before the load.")
+        }
+    } else if (kvm.file_size(a, a.leak(mem_path)) != shape.mem_size) {
+        return fault(a, "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read.")
     }
     set(a, &cfg.snap_state, state_path)
-    set(a, &cfg.snap_mem, mem_path)
+    set(a, &cfg.snap_mem, mem_path[0..])
+    cfg.snap_uffd = use_uffd
+    cfg.huge_pages = huge
     cfg.vcpus = shape.vcpus
     cfg.mem_mib = shape.mem_size / MIB
     cfg.restoring = true
@@ -1503,10 +1667,43 @@ fn vsock_device(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "uds_path must be at most 96 bytes, so that it and its _PORT sockets fit a Unix socket address.")
     }
     if (@len(cfg.vsock_path) == 0 and cfg.full()) {
-        return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
+        return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
     }
     cfg.vsock_cid = @as(u64, cid)
     set(a, &cfg.vsock_path, path)
+    return done()
+}
+
+// PUT /cpu-config: a custom CPU template (cputemplate.egg), checked here
+// and applied as the microVM starts, replacing the CPU template there is.
+fn cpu_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    var t = cputemplate.Template.none()
+    defer t.deinit(a)
+    const bad = cputemplate.parse(a, body, &t)
+    if (@len(bad) > 0) {
+        return fault(a, bad)
+    }
+    set(a, &cfg.cpu_template, body)
+    set(a, &cfg.cpu_template_name, "")
+    return done()
+}
+
+// PUT /entropy: an entropy device, with a rate limiter or none; a second
+// PUT replaces the first's.
+fn entropy_device(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    if (!json.only(body, "rate_limiter")) {
+        return fault(a, "The entropy device takes rate_limiter, once.")
+    }
+    var rates = limiter.no_rates()
+    const bad = parse_rates(body, "rate_limiter", &rates)
+    if (@len(bad) > 0) {
+        return fault(a, bad)
+    }
+    if (!cfg.has_entropy and cfg.full()) {
+        return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
+    }
+    cfg.has_entropy = true
+    cfg.entropy_rates = rates
     return done()
 }
 
@@ -1533,6 +1730,11 @@ fn action(a: Allocator, inout cfg: Config, body: []u8) Reply {
         }
         if (cfg.has_balloon and cfg.balloon_mib > cfg.mem_mib) {
             return fault(a, "The balloon's amount_mib is more than the microVM's memory.")
+        }
+        // A page given back is a whole huge page or nothing: as in
+        // Firecracker, the two do not go together.
+        if (cfg.has_balloon and cfg.huge_pages) {
+            return fault(a, "The balloon does not work with huge_pages: set huge_pages to \"None\", or leave the balloon out.")
         }
         // A default MAC can be one given to another interface.
         const macs = cfg.macs(a)
@@ -1639,7 +1841,7 @@ fn balloon_request(a: Allocator, inout cfg: Config, m: []u8, p: []u8, body: []u8
             return fault(a, "stats_polling_interval_s must be from 0 to 86400.")
         }
         if (!cfg.has_balloon and cfg.full()) {
-            return fault(a, "Drives, network interfaces, vsock and balloon are at most 19 together.")
+            return fault(a, "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together.")
         }
         cfg.has_balloon = true
         cfg.balloon_mib = mib

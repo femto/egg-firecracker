@@ -1,0 +1,155 @@
+// CPU templates (cputemplate.egg) without KVM: bitmaps, a contracted one
+// and one with _ read as Firecracker reads them, and bad ones refused;
+// templates refused for what Firecracker refuses; T2 and C3 applied to
+// a CPUID of all ones, each register as the template leaves it, flags
+// set, other entries untouched; a modifier for an entry the CPUID lacks
+// found; vendor (all twelve bytes) and model read from leaves 0 and 1.
+uses io, alloc, fs
+const cputemplate = @import("firecracker/cputemplate")
+const kvm = @import("firecracker/kvm")
+
+fn hex(a: Allocator, v: u64) Buf(u8) {
+    const digits = "0123456789abcdef"
+    var out = a.concat("0x", "")
+    var shift: u64 = 28
+    var started = false
+    while (true) {
+        const d = (v >> shift) & 0xf
+        if (d != 0 or started or shift == 0) {
+            a.push(&out, digits[@as(i64, d)])
+            started = true
+        }
+        if (shift == 0) {
+            break
+        }
+        shift = shift - 4
+    }
+    return out
+}
+
+fn show_bitmap(io: Io, a: Allocator, s: str, width: i64) void {
+    var b = cputemplate.Bits{ .filter = 0, .value = 0 }
+    if (!cputemplate.bitmap(s, width, &b)) {
+        io.print("  ", s, ": refused")
+        return
+    }
+    const f = hex(a, b.filter)
+    defer a.free(f)
+    const v = hex(a, b.value)
+    defer a.free(v)
+    const r = hex(a, b.apply(0xf0f0f0f0))
+    defer a.free(r)
+    io.print("  ", s, ": filter ", f, ", value ", v, "; 0xf0f0f0f0 becomes ", r)
+}
+
+fn try_parse(io: Io, a: Allocator, text: str) void {
+    var t = cputemplate.Template.none()
+    defer t.deinit(a)
+    const bad = cputemplate.parse(a, text, &t)
+    if (@len(bad) > 0) {
+        io.print("  refused: ", bad)
+    } else {
+        io.print("  taken: ", @len(t.cpuid), " CPUID, ", @len(t.msrs), " MSR modifiers, ", @len(t.caps), " capabilities")
+    }
+}
+
+// A CPUID of the leaves the templates change, every register all ones,
+// leaf 0 Intel's, leaf 1 a Cascade Lake's EAX; and leaf 2, which none
+// changes.
+fn ones(a: Allocator) Buf(u8) {
+    var b = a.alloc(8, @as(u8, 0))
+    const leaves = [8]u64{ 0, 1, 2, 7, 0xd, 0xd, 0x80000001, 0x80000008 }
+    const subs = [8]u64{ 0, 0, 0, 0, 0, 1, 0, 0 }
+    var i = 0
+    while (i < 8) {
+        kvm.cpuid_entry(a, &b, leaves[i], subs[i], 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff)
+        // cpuid_entry marks each index significant: clear it, to see the
+        // templates set it.
+        kvm.put_le(&b[0..], 8 + i * kvm.CPUID_ENTRY_SIZE + 8, 4, 0)
+        i = i + 1
+    }
+    // "GenuineIntel": EBX, EDX, ECX.
+    kvm.put_le(&b[0..], 8 + 16, 4, 0x756e6547)
+    kvm.put_le(&b[0..], 8 + 24, 4, 0x49656e69)
+    kvm.put_le(&b[0..], 8 + 20, 4, 0x6c65746e)
+    kvm.put_le(&b[0..], 8 + kvm.CPUID_ENTRY_SIZE + 12, 4, 0x50657)
+    kvm.put_le(&b[0..], 0, 4, 8)
+    return b
+}
+
+fn show_cpuid(io: Io, a: Allocator, b: Buf(u8)) void {
+    var i = 1
+    while (i < 8) {
+        const e = 8 + i * kvm.CPUID_ENTRY_SIZE
+        var line = a.concat("  ", "")
+        defer a.free(line)
+        const leaf = hex(a, kvm.le(b[0..], e, 4))
+        defer a.free(leaf)
+        a.append_str(&line, leaf)
+        a.append_str(&line, ".")
+        a.append_int(&line, @as(i64, kvm.le(b[0..], e + 4, 4)))
+        a.append_str(&line, " flags ")
+        a.append_int(&line, @as(i64, kvm.le(b[0..], e + 8, 4)))
+        var r = 0
+        while (r < 4) {
+            a.append_str(&line, " ")
+            const v = hex(a, kvm.le(b[0..], e + 12 + 4 * r, 4))
+            defer a.free(v)
+            a.append_str(&line, v)
+            r = r + 1
+        }
+        io.print(line[0..])
+        i = i + 1
+    }
+}
+
+fn apply_static(io: Io, a: Allocator, name: str) void {
+    var t = cputemplate.Template.none()
+    defer t.deinit(a)
+    const bad = cputemplate.parse(a, cputemplate.static_json(name), &t)
+    var b = ones(a)
+    defer a.free(b)
+    const missing = cputemplate.apply_cpuid(&b, t)
+    io.print(name, ": parsed ", @len(bad) == 0, ", ", @len(t.cpuid), " CPUID modifiers, missing entry ", missing, "; eax ebx ecx edx after:")
+    show_cpuid(io, a, b)
+}
+
+fn main(io: Io, a: Allocator) void {
+    io.print("bitmaps (32 bits):")
+    show_bitmap(io, a, "0b101", 32)
+    show_bitmap(io, a, "0b1111_0000_xxxx_xxxx", 32)
+    show_bitmap(io, a, "0bxxxx000000000011xx00011011110010", 32)
+    show_bitmap(io, a, "0bx0000000000000000000000000000000x", 32)
+    show_bitmap(io, a, "0b10x2", 32)
+    show_bitmap(io, a, "0b", 32)
+    show_bitmap(io, a, "101", 32)
+    show_bitmap(io, a, "0b___", 32)
+    io.print("templates:")
+    try_parse(io, a, "{}")
+    try_parse(io, a, "{\"kvm_capabilities\": [\"56\", \"!171\"], \"cpuid_modifiers\": [{\"leaf\": \"0x1\", \"subleaf\": \"0\", \"flags\": 0, \"modifiers\": [{\"register\": \"eax\", \"bitmap\": \"0b1\"}, {\"register\": \"edx\", \"bitmap\": \"0b0x\"}]}], \"msr_modifiers\": [{\"addr\": \"0x10a\", \"bitmap\": \"0b0\"}]}")
+    try_parse(io, a, "{\"reg_modifiers\": []}")
+    try_parse(io, a, "{\"kvm_capabilities\": [56]}")
+    try_parse(io, a, "{\"kvm_capabilities\": [\"!x\"]}")
+    try_parse(io, a, "{\"cpuid_modifiers\": {}}")
+    try_parse(io, a, "{\"cpuid_modifiers\": [{\"leaf\": 1, \"subleaf\": \"0x0\", \"flags\": 0, \"modifiers\": []}]}")
+    try_parse(io, a, "{\"cpuid_modifiers\": [{\"leaf\": \"0x100000000\", \"subleaf\": \"0x0\", \"flags\": 0, \"modifiers\": []}]}")
+    try_parse(io, a, "{\"cpuid_modifiers\": [{\"leaf\": \"0x1\", \"subleaf\": \"0x0\", \"flags\": 0, \"modifiers\": [{\"register\": \"rax\", \"bitmap\": \"0b1\"}]}]}")
+    try_parse(io, a, "{\"cpuid_modifiers\": [{\"leaf\": \"0x1\", \"subleaf\": \"0x0\", \"flags\": 0, \"modifiers\": [{\"register\": \"eax\", \"bitmap\": \"0b111111111111111111111111111111111\"}]}]}")
+    try_parse(io, a, "{\"cpuid_modifiers\": [{\"leaf\": \"0x1\", \"subleaf\": \"0x0\", \"flags\": 0, \"extra\": 1, \"modifiers\": []}]}")
+    try_parse(io, a, "{\"msr_modifiers\": [{\"addr\": \"0x10a\"}]}")
+    try_parse(io, a, "{\"msr_modifiers\": [{\"addr\": \"0x10a\", \"bitmap\": \"0b11111111111111111111111111111111111111111111111111111111111111111\"}]}")
+    apply_static(io, a, "T2")
+    apply_static(io, a, "C3")
+    // A modifier for leaf 0x14, which the CPUID has not.
+    var t = cputemplate.Template.none()
+    defer t.deinit(a)
+    _ = cputemplate.parse(a, "{\"cpuid_modifiers\": [{\"leaf\": \"0x1\", \"subleaf\": \"0x0\", \"flags\": 0, \"modifiers\": []}, {\"leaf\": \"0x14\", \"subleaf\": \"0x0\", \"flags\": 0, \"modifiers\": []}]}", &t)
+    var b = ones(a)
+    defer a.free(b)
+    io.print("a modifier for leaf 0x14, not there: modifier ", cputemplate.apply_cpuid(&b, t), " missing")
+    io.print("host: Intel ", cputemplate.intel(b), ", family and model ", cputemplate.family_model(b), " (6 * 256 + 0x55 = 1621), qualified ", cputemplate.qualified(b))
+    // "Genu" and then not "ineIntel": not Intel.
+    kvm.put_le(&b[0..], 8 + 24, 4, 0x41414141)
+    io.print("  \"GenuAAAAntel\": Intel ", cputemplate.intel(b))
+    io.print("static names: T2 ", @len(cputemplate.static_json("T2")) > 0, ", C3 ", @len(cputemplate.static_json("C3")) > 0, ", T2S ", @len(cputemplate.static_json("T2S")) > 0)
+}

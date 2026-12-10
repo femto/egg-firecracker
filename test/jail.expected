@@ -1,0 +1,25 @@
+nothing: refused: --id, --exec-file, --uid and --gid are required, the uid and gid numbers
+no uid: refused: --id, --exec-file, --uid and --gid are required, the uid and gid numbers
+uid not a number: refused: --id, --exec-file, --uid and --gid are required, the uid and gid numbers
+uid past 2^32 - 2: refused: --uid and --gid: from 0 to 4294967294
+gid -1 as 2^32 - 1: refused: --uid and --gid: from 0 to 4294967294
+id with a slash: refused: --id: 1 to 64 letters, digits and dashes
+id too long: refused: --id: 1 to 64 letters, digits and dashes
+relative exec file: refused: --exec-file: an absolute path, its file name containing "firecracker"
+exec file not firecracker: refused: --exec-file: an absolute path, its file name containing "firecracker"
+base dir with ..: refused: --chroot-base-dir: an absolute path, without ..
+empty base dir: refused: --chroot-base-dir: an absolute path, without ..
+cgroup value empty: refused: --cgroup: FILE=VALUE, FILE a controller's (memory.max, cpu.max, ...), VALUE not empty
+cgroups v1: refused: --cgroup-version: only cgroups v2 are supported
+cgroup file without a controller: refused: --cgroup: FILE=VALUE, FILE a controller's (memory.max, cpu.max, ...), VALUE not empty
+cgroup file with a slash: refused: --cgroup: FILE=VALUE, FILE a controller's (memory.max, cpu.max, ...), VALUE not empty
+parent cgroup with ..: refused: --parent-cgroup: a path under the cgroup root, without ..
+unknown limit: refused: --resource-limit: fsize=N or no-file=N
+unknown option: refused: an option it does not know
+an option without its value: refused: an option without its value
+the least: root /srv/jailer/firecracker/a1/root, uid 1000 gid 1000, daemonize false, new pid ns false, netns []
+all of it: root /tmp/jails/firecracker/vm-7/root, uid 1000 gid 100, daemonize true, new pid ns true, netns [/var/run/netns/vm7]
+  cgroup /sys/fs/cgroup/fc/vm-7 with 2 files, first memory.max=1073741824
+  limit 0: no-file=1024
+  VMM argument 0: --api-sock
+  VMM argument 1: /run/api.sock

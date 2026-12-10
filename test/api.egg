@@ -13,6 +13,7 @@ const api = @import("firecracker/api")
 const state = @import("firecracker/state")
 const vsock = @import("firecracker/vsock")
 const balloon = @import("firecracker/balloon")
+const entropy = @import("firecracker/entropy")
 const limiter = @import("firecracker/limiter")
 const log = @import("firecracker/log")
 const serial = @import("firecracker/serial")
@@ -112,12 +113,12 @@ fn devices(io: Io, a: Allocator, cfg: api.Config) void {
 // KVM's sections zeros: vsock 0 without a VSCK section, 1 with one, 2
 // with one whose device offered a feature more.
 fn state_file(a: Allocator, threads: Threads, path: str, vsk: i64) !void {
-    try state_file_with(a, threads, path, vsk, false)
+    try state_file_with(a, threads, path, vsk, false, false)
 }
 
 // The same, with a balloon's section (deflate_on_oom, no statistics) when
-// bal.
-fn state_file_with(a: Allocator, threads: Threads, path: str, vsk: i64, bal: bool) !void {
+// bal, and an entropy device's when rng.
+fn state_file_with(a: Allocator, threads: Threads, path: str, vsk: i64, bal: bool, rng: bool) !void {
     var f = Buf(u8).empty
     defer a.free(f)
     a.append_str(&f, state.MAGIC)
@@ -177,6 +178,33 @@ fn state_file_with(a: Allocator, threads: Threads, path: str, vsk: i64, bal: boo
         b.deinit(a)
         state.put_section(a, &f, "BALN", 0, x)
     }
+    if (rng) {
+        var x = Buf(u8).empty
+        defer a.free(x)
+        entropy.Entropy.init(0).save(a, &x)
+        state.put_section(a, &f, "ENTR", 0, x)
+    }
+    kvm.remove_path(a, path)
+    try kvm.write_file(a, path, f)
+}
+
+// A state file with no entropy device, then an ENTR section added: one
+// whose device offered bit 0 too (more), or two (twice).
+fn rng_state(a: Allocator, threads: Threads, path: str, more: bool, twice: bool) !void {
+    try state_file(a, threads, path, 0)
+    var f = try kvm.read_file(a, path)
+    defer a.free(f)
+    var x = Buf(u8).empty
+    defer a.free(x)
+    entropy.Entropy.init(0).save(a, &x)
+    if (more) {
+        // The transport's features, after its device type.
+        x[8] = x[8] | 1
+    }
+    state.put_section(a, &f, "ENTR", 0, x)
+    if (twice) {
+        state.put_section(a, &f, "ENTR", 1, x)
+    }
     kvm.remove_path(a, path)
     try kvm.write_file(a, path, f)
 }
@@ -228,6 +256,50 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 33, \"mem_size_mib\": 1024}")
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 4, \"mem_size_mib\": 1024}")
     one(io, a, &cfg, "GET", "/machine-config", "")
+    // CPU templates: T2 and C3 by name; others refused; a custom one at
+    // /cpu-config, checked, and the last of the two kept; a machine-config
+    // without cpu_template leaves the template; None clears it; refused
+    // once running.
+    var ct = api.Config.init()
+    defer ct.deinit(a)
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"cpu_template\": \"T2\"}")
+    io.print("T2: ", @len(ct.cpu_template) > 0, " ", ct.cpu_template_name)
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"cpu_template\": \"T2S\"}")
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"cpu_template\": 2}")
+    one(io, a, &ct, "PUT", "/cpu-config", "{\"cpuid_modifiers\": [{\"leaf\": \"0x7\", \"subleaf\": \"0x0\", \"flags\": 1, \"modifiers\": [{\"register\": \"ebx\", \"bitmap\": \"0bxxxxxxxxxxxxxxxxxxxxxxxxxx0xxxxx\"}]}]}")
+    io.print("custom after T2: name [", ct.cpu_template_name, "], ", @len(ct.cpu_template), " bytes")
+    one(io, a, &ct, "PUT", "/cpu-config", "{\"cpuid_modifiers\": [{\"leaf\": \"0x7\", \"subleaf\": \"0x0\", \"flags\": 1, \"modifiers\": [{\"register\": \"xmm0\", \"bitmap\": \"0b0\"}]}]}")
+    one(io, a, &ct, "PUT", "/cpu-config", "{\"vcpu_features\": []}")
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256}")
+    io.print("machine-config without cpu_template: the custom one kept ", ct.cpu_template[0..20] == "{\"cpuid_modifiers\": ", ", ", @len(ct.cpu_template), " bytes")
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"cpu_template\": \"\"}")
+    io.print("an empty cpu_template refused, the custom one still there: ", @len(ct.cpu_template), " bytes")
+    one(io, a, &ct, "PUT", "/snapshot/load", "{\"snapshot_path\": \"/s\", \"mem_file_path\": \"/m\"}")
+    one(io, a, &ct, "GET", "/machine-config", "")
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"cpu_template\": \"C3\"}")
+    one(io, a, &ct, "GET", "/machine-config", "")
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"cpu_template\": \"None\"}")
+    io.print("None: ", @len(ct.cpu_template), " bytes, name [", ct.cpu_template_name, "]")
+    one(io, a, &ct, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &ct, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &ct, "PUT", "/cpu-config", "{}")
+
+    // Huge pages: "2M" or "None", 2M with an even number of MiB; a PUT
+    // leaving it out goes back to None; with a balloon, refused at the
+    // start.
+    var hp = api.Config.init()
+    defer hp.deinit(a)
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 129, \"huge_pages\": \"2M\"}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"huge_pages\": \"1G\"}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"huge_pages\": 2}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 129, \"huge_pages\": \"None\"}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"huge_pages\": \"2M\"}")
+    one(io, a, &hp, "GET", "/machine-config", "")
+    one(io, a, &hp, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &hp, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": false}")
+    one(io, a, &hp, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &hp, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256}")
+    one(io, a, &hp, "GET", "/machine-config", "")
     one(io, a, &cfg, "DELETE", "/drives/rootfs", "")
     one(io, a, &cfg, "PUT", "/snapshot/create", "{}")
     one(io, a, &cfg, "PUT", "/drives/", "{}")
@@ -320,10 +392,66 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &withv, "PUT", "/snapshot/load", load)
     try state_file(a, threads, st, 1)
     one(io, a, &withv, "PUT", "/snapshot/load", load)
+    // The memory's source: mem_file_path or mem_backend, one of them;
+    // backend_type File or Uffd; huge_pages 2M only with Uffd.
+    const sp = "\"snapshot_path\": \"/tmp/egg-firecracker-api-test.state\""
+    var mb = api.Config.init()
+    defer mb.deinit(a)
+    one(io, a, &mb, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
+    var lb = a.concat("{", sp)
+    defer a.free(lb)
+    a.append_str(&lb, ", \"mem_file_path\": \"/m\", \"mem_backend\": {\"backend_type\": \"File\", \"backend_path\": \"/m\"}}")
+    one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    a.resize(&lb, 0, 0)
+    a.append_str(&lb, "{")
+    a.append_str(&lb, sp)
+    a.append_str(&lb, "}")
+    one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    a.resize(&lb, 0, 0)
+    a.append_str(&lb, "{")
+    a.append_str(&lb, sp)
+    a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"Disk\", \"backend_path\": \"/m\"}}")
+    one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    a.resize(&lb, 0, 0)
+    a.append_str(&lb, "{")
+    a.append_str(&lb, sp)
+    a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"Uffd\", \"backend_path\": \"/u\", \"timeout\": 1}}")
+    one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    a.resize(&lb, 0, 0)
+    a.append_str(&lb, "{")
+    a.append_str(&lb, sp)
+    a.append_str(&lb, ", \"mem_backend\": \"/m\"}")
+    one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    a.resize(&lb, 0, 0)
+    a.append_str(&lb, "{")
+    a.append_str(&lb, sp)
+    a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"File\", \"backend_path\": \"/no/such/mem\"}, \"huge_pages\": \"2M\"}")
+    one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    a.resize(&lb, 0, 0)
+    a.append_str(&lb, "{")
+    a.append_str(&lb, sp)
+    a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"Uffd\", \"backend_path\": \"/tmp\"}, \"huge_pages\": \"1G\"}")
+    one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    // (A Uffd backend_path that is not a socket is refused on Linux; on
+    // another system, Uffd is: one message would not serve both.)
+    a.resize(&lb, 0, 0)
+    a.append_str(&lb, "{")
+    a.append_str(&lb, sp)
+    a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"File\", \"backend_path\": \"/no/such/mem\"}}")
+    one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    // Uffd and 2M with a balloon configured: refused, as at the start.
+    var bl2 = api.Config.init()
+    defer bl2.deinit(a)
+    one(io, a, &bl2, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": false}")
+    a.resize(&lb, 0, 0)
+    a.append_str(&lb, "{")
+    a.append_str(&lb, sp)
+    a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"Uffd\", \"backend_path\": \"/tmp\"}, \"huge_pages\": \"2M\"}")
+    one(io, a, &bl2, "PUT", "/snapshot/load", lb[0..])
     // A balloon in the snapshot (deflate_on_oom, no statistics): none
     // configured; one without deflate_on_oom; one asking more than the
     // snapshot's 512 MiB; one alike, refused only for the memory file.
-    try state_file_with(a, threads, st, 0, true)
+    try state_file_with(a, threads, st, 0, true, false)
     one(io, a, &plain, "PUT", "/snapshot/load", load)
     var withb = api.Config.init()
     defer withb.deinit(a)
@@ -333,6 +461,32 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &withb, "PUT", "/snapshot/load", load)
     one(io, a, &withb, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": true}")
     one(io, a, &withb, "PUT", "/snapshot/load", load)
+
+    // The entropy device: PUT with no rate limiter, a bad one, an unknown
+    // field, then one with a limiter replacing it; refused once running.
+    // Loads: an entropy device in the snapshot and none configured, the
+    // reverse, and one alike, refused only for the memory file.
+    var en = api.Config.init()
+    defer en.deinit(a)
+    one(io, a, &en, "PUT", "/entropy", "{}")
+    one(io, a, &en, "PUT", "/entropy", "{\"rate_limiter\": {\"bandwidth\": {\"size\": -1, \"refill_time\": 100}}}")
+    one(io, a, &en, "PUT", "/entropy", "{\"rate_limiter\": null, \"rate\": 1}")
+    one(io, a, &en, "PUT", "/entropy", "{\"rate_limiter\": {\"bandwidth\": {\"size\": 1000, \"refill_time\": 100}, \"ops\": {\"size\": 10, \"refill_time\": 1000}}}")
+    io.print("entropy: ", en.has_entropy, ", bandwidth ", en.entropy_rates.bandwidth.size, " per ", en.entropy_rates.bandwidth.refill_ms, " ms, ops ", en.entropy_rates.ops.size)
+    one(io, a, &en, "GET", "/entropy", "")
+    try state_file_with(a, threads, st, 0, false, true)
+    one(io, a, &plain, "PUT", "/snapshot/load", load)
+    one(io, a, &en, "PUT", "/snapshot/load", load)
+    try state_file(a, threads, st, 0)
+    one(io, a, &en, "PUT", "/snapshot/load", load)
+    // Its device offering a feature more; and a second ENTR section.
+    try rng_state(a, threads, st, true, false)
+    one(io, a, &en, "PUT", "/snapshot/load", load)
+    try rng_state(a, threads, st, false, true)
+    one(io, a, &en, "PUT", "/snapshot/load", load)
+    one(io, a, &en, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &en, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &en, "PUT", "/entropy", "{}")
 
     // The balloon: PUT before the start, its fields checked; GET; PATCH
     // of the amount and the interval; statistics once running; the amount
@@ -523,7 +677,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &shared, "PUT", "/drives/b", "{\"drive_id\": \"b\", \"path_on_host\": \"/img\", \"is_root_device\": false, \"is_read_only\": true}")
     one(io, a, &shared, "PUT", "/drives/c", "{\"drive_id\": \"c\", \"path_on_host\": \"/img\", \"is_root_device\": false}")
 
-    // 19 devices at most, drives and interfaces together.
+    // 19 devices at most, drives, interfaces and the rest together.
     var many = api.Config.init()
     defer many.deinit(a)
     var body2 = Buf(u8).empty
@@ -560,6 +714,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &many, "PUT", "/network-interfaces/eth0", "{\"iface_id\": \"eth0\", \"host_dev_name\": \"tap0\"}")
     one(io, a, &many, "PUT", "/vsock", "{\"guest_cid\": 3, \"uds_path\": \"/v.sock\"}")
     one(io, a, &many, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": false}")
+    one(io, a, &many, "PUT", "/entropy", "{}")
     const first = many.drive_paths(a)
     defer a.free(first)
     io.print(@len(first), " drives, the first ", first[0], ", the second ", first[1])

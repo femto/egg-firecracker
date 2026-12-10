@@ -130,12 +130,12 @@ From the host, `ssh -i ubuntu-24.04.id_rsa root@172.16.0.2` logs in.
 With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
-`/machine-config`, `/vsock`, `/balloon`, `/logger`, `/metrics`, `/mmds/config`, `/mmds` and `/actions` with `InstanceStart`, `SendCtrlAltDel` or `FlushMetrics`,
+`/machine-config`, `/cpu-config`, `/vsock`, `/balloon`, `/entropy`, `/logger`, `/metrics`, `/mmds/config`, `/mmds` and `/actions` with `InstanceStart`, `SendCtrlAltDel` or `FlushMetrics`,
 `PATCH /vm`, `/balloon`, `/balloon/statistics`, `/drives/{id}`,
 `/network-interfaces/{id}` and `/mmds`, `PUT /snapshot/create`,
 `PUT /snapshot/load`, and `GET /`, `/machine-config`, `/balloon` and
 `/balloon/statistics` and `/mmds`,
-answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces, vsock and balloon, at most 19
+answered 204, 200 or 400 with a `fault_message`. Drives, network interfaces, vsock, balloon and entropy device, at most 19
 together; 1 to 32 vCPUs; memory from 128 to 3072 MiB.
 While the guest runs the API still answers, and refuses configuration
 changes; `PATCH /vm`, `PATCH /balloon`, `PATCH /balloon/statistics`,
@@ -185,6 +185,83 @@ Firecracker's. Two things are left out: XSAVE
 is the fixed 4 KiB form, without the AMX state of hosts that have it, and
 a packet from the TAP device still waiting for room in the guest's
 receive buffers is lost, as if dropped on the wire.
+
+`PUT /snapshot/load` takes the memory as `mem_file_path`, or as
+Firecracker's `mem_backend`: `{"backend_type": "File", "backend_path":
+...}`, the same, or `"Uffd"`, whose `backend_path` is the Unix socket of a
+page fault handler (`src/uffd.egg`), as Firecracker's is. The guest's
+memory is then anonymous and registered with a userfault descriptor
+(`/dev/userfaultfd`, or the `userfaultfd` system call): a page the guest,
+KVM or the VMM first touches stops whoever touched it until the handler
+fills it (`UFFDIO_COPY`). The VMM connects to the socket and sends the
+descriptor (`SCM_RIGHTS`) with the memory's layout, Firecracker's JSON
+(`base_host_virt_addr`, `size`, `offset`, `page_size`), and goes on with
+the restore; nothing more passes between them. A page the balloon gives
+back makes a remove event for the handler. With `huge_pages: "2M"` the
+memory is in huge pages, filled 2 MiB at a time (not with a balloon); a
+memory file cannot be. The user needs `/dev/userfaultfd` (`setfacl -m
+u:$USER:rw /dev/userfaultfd`, as Firecracker's docs have it) or
+`vm.unprivileged_userfaultfd = 1` (or `CAP_SYS_PTRACE`, for the system
+call), and the jailer makes
+`/dev/userfaultfd` in the jail when the host has one.
+`tools/uffd_handler.egg SOCKET MEM_FILE` is a handler, as Firecracker's
+example `on_demand_handler` is: each page from the memory file as it is
+first touched, a page whose copy must wait for a remove event tried
+again, a removed range unregistered so that the guest finds it zero, a
+fault it cannot serve ending the VMM (`SIGKILL` through its pidfd)
+rather than leaving it waiting for ever; it
+watches the VMM through a pidfd (the socket's peer), as the VMM closes
+the socket once it has sent the descriptor. On Omarchy, a snapshot of
+Ubuntu with 512 MiB is restored in 2 ms, the VMM then holding 2 MB; the
+guest reads a file written before the snapshot, pings the host and
+works, the handler serving 12,140 faults (47 MiB) and 32,511 remove events
+as the balloon takes 128 MiB; loaded into huge pages, 175 faults of 2 MiB;
+and a snapshot of a guest so restored, which reads every page the guest
+did not touch through the handler, loads from its file.
+
+CPU templates change what the guest is told of its CPU, as Firecracker's
+do (`src/cputemplate.egg`), so that guests on hosts of several CPU models
+see one set of features, and a snapshot taken on one runs on another. A
+template is a list of bitmaps over CPUID registers (leaf, subleaf, `eax`
+to `edx`) and MSRs, each bit `0` (cleared), `1` (set) or `x` (left);
+`PUT /cpu-config` takes Firecracker's custom-template JSON
+(`kvm_capabilities`, `cpuid_modifiers`, `msr_modifiers`), and
+`cpu_template` in `PUT /machine-config` the static `T2` and `C3`, which
+are Firecracker's, as its own JSON for them, for Intel hosts; the last of
+the two is the one applied. The CPUID modifiers change the CPUID KVM
+supports before each vCPU's own entries (its APIC ID and topology) are
+written over it, a modifier for an entry KVM does not have stopping the
+start (`T2` and `C3` too, on an Intel host without a leaf they change);
+the MSR modifiers change each vCPU's MSRs as KVM has them; a
+capability in `kvm_capabilities` must be one KVM has (`"!N"` takes one
+off this VMM's checks, of which it has none). Firecracker refuses `T2` and
+`C3` on a host other than a Skylake, Cascade Lake or Ice Lake; here the
+model is only a warning, and a host that is not Intel is refused. On the
+command line, `--cpu-template T2|C3|None` or `--cpu-config FILE`. A
+snapshot keeps the CPUID and MSRs its guest had, so `PUT /snapshot/load`
+is refused while a CPU template is set, rather than the template going
+unapplied.
+
+With `huge_pages: "2M"` in `PUT /machine-config` (`"None"`, the
+default, otherwise), or `--huge-pages` on the command line, the guest's
+memory is in huge pages of 2 MiB, as Firecracker's is
+(`MAP_HUGETLB`, anonymous): fewer pages for the host and KVM to map, so
+fewer TLB misses. `mem_size_mib` must then be even. The pages come from
+those the host has reserved (`sysctl vm.nr_hugepages`), and all the
+guest's are reserved as its memory is mapped: too few free, and the VMM
+says how many it needs and stops before the guest runs, rather than
+failing as the guest touches its memory. As in Firecracker, a balloon is
+refused with huge pages (a page given back would be a whole 2 MiB or
+nothing). Snapshots and diffs work as without; a snapshot is loaded into
+ordinary pages (Firecracker loads huge pages only through UFFD), and
+`GET /machine-config` then says `"None"`. Too few huge pages is told from
+a mapping that failed otherwise by its `ENOMEM` (`@errno()`). On
+Omarchy, with 640 huge pages reserved, a 512 MiB guest early in its boot
+holds 23 of them and has the other 233 reserved; Ubuntu with 1 GiB,
+dirty pages tracked, a drive, `tap0` and entropy boots in 8 s, pings the
+host and reads `/dev/hwrng`; a full snapshot and a diff are taken and the
+full one loaded; and a guest of 1.5 GiB stops at once, asking for 768
+pages.
 
 With `track_dirty_pages` (in `PUT /machine-config`, or at
 `PUT /snapshot/load`), a snapshot may be a diff (`"snapshot_type":
@@ -333,6 +410,22 @@ MiB again. A snapshot of a guest of 1 GiB with 500 MiB in the balloon
 writes a memory file of 1 GiB that takes 228 MB on disk: the pages given
 back are zeros, left as holes.
 
+With `PUT /entropy` (`rate_limiter`), or `--entropy` on the command
+line, the guest gets a virtio entropy device (virtio-rng) in the slot
+after the balloon (`src/entropy.egg`), as Firecracker's: the driver hands
+over buffers, and the device fills each with random bytes from the host
+kernel (`getrandom`), straight into guest memory; the guest's kernel takes
+it as its hardware RNG (`/dev/hwrng`). A chain with a buffer the device
+may not write, or one outside guest memory, is given back with nothing
+written. Its rate limiter counts each request as an operation and its
+bytes against the bandwidth, as the drives' do. The device is in
+snapshots, and the VMM that loads one needs it configured alike. Its
+metrics are Firecracker's `entropy` group. On Omarchy, Ubuntu takes
+`virtio_rng.0` as its current RNG and reads 20 KiB from `/dev/hwrng` in
+0.12 s, and in 1.97 s with a limit of 1000 bytes per 100 ms (304 requests
+held, each taken up again by the timer); after a snapshot is loaded,
+`/dev/hwrng` reads on.
+
 A drive's `rate_limiter`, and an interface's `rx_rate_limiter` and
 `tx_rate_limiter`, hold it to Firecracker's two token buckets
 (`src/limiter.egg`): `bandwidth` in bytes and `ops` in requests or
@@ -371,8 +464,8 @@ neither.) The metrics file gets a line of JSON every minute and at
 `PUT /actions` `FlushMetrics` (`src/metrics.egg`), with Firecracker's
 names: the time, then each counter since the line before, the drives'
 together (`block`) and each by its id (`block_rootfs`), the network
-interfaces' the same way (`net`, `net_eth0`), the vCPUs' exits, vsock's
-and the balloon's. The devices count as they go; the main thread takes
+interfaces' the same way (`net`, `net_eth0`), the vCPUs' exits, vsock's,
+the balloon's and the entropy device's. The devices count as they go; the main thread takes
 them between exits to write the line and clear the counters, as it does
 for a snapshot. On Omarchy, a FlushMetrics after the guest read 20 MiB
 from a second drive gives `block_data` 20971520 `read_bytes`.
@@ -399,6 +492,48 @@ token (401), gets one, reads the AMI id, the keys, the meta-data as JSON
 and a two-line user-data, and after a `PATCH /mmds` from the host reads
 the new value; the guest's other traffic goes on to the TAP as before.
 
+`build/jailer` is Firecracker's jailer (`src/jail.egg`, `src/jailer.egg`):
+run as root, it sets up a jail for one microVM and then becomes the VMM
+in it. It makes the jail's root, `DIR/firecracker/ID/root` (DIR
+`/srv/jailer` by default), gives it to `--uid` and `--gid`, and copies
+the VMM in; with `--cgroup FILE=VALUE`, puts itself in a cgroup v2 of its
+own (`firecracker/ID`) with those files written; sets
+`--resource-limit`s, joins `--netns`, and with `--daemonize` and
+`--new-pid-ns` detaches and starts the VMM as the first process of a PID
+namespace of its own (its PID in `firecracker.pid` beside the root).
+Then, in a mount namespace of its own, it makes the jail's root its root
+with `pivot_root`, the old one unmounted, makes `/dev/kvm`,
+`/dev/net/tun` and `/dev/urandom` in it for the uid, drops its groups,
+takes the gid and uid, and runs the VMM with the arguments after `--`.
+The jail holds no shared libraries, so the VMM it runs is linked
+statically, as Firecracker's is: `CC=tools/cc-static.sh eggc build
+--release src/main.egg -o build/firecracker`. On Omarchy, jailed as uid
+1000 with a 1.5 GiB memory cgroup, 64 processes and 1024 open files, the
+VMM boots Ubuntu through its socket at `/api.sock` in the jail; from
+outside it runs as uid 1000 with no groups, is PID 1 of its own PID
+namespace, has a mount namespace of one mount (against the host's 32),
+sees only `api.sock dev firecracker rootfs.ext4 vmlinux` as `/`, and its
+cgroup and limits are those asked.
+
+The VMM filters its own system calls with seccomp (`src/seccomp.egg`), as
+Firecracker does: once the VM is set up, before the device and vCPU
+threads start, every thread (the API's, already running, too) may make only the 47 calls the VMM needs from then on, `ioctl` only
+with the 30 requests used once running (`KVM_RUN`, the interrupt lines, a
+snapshot's reads of KVM's state, the TAP's offloads, the terminal's) and
+`socket` only for `AF_UNIX`; another architecture's calls are refused
+too. Anything else kills the process (`SIGSYS`). `--seccomp-log` lets
+x86_64's other calls through and has the kernel log each (`journalctl -k`, `audit:
+type=1326 ... syscall=N`), for finding what a new feature needs
+(another architecture's are still killed); `--no-seccomp` installs none. The list is what an `strace -ff` of the VMM
+driven through every feature showed it making once running, and what the
+code reaches that the trace did not. On Omarchy, with the filter killing,
+the VMM boots Ubuntu through the API with two vCPUs, two drives (one
+rate-limited), a TAP with MMDS, vsock, the balloon and metrics, is paused,
+snapshotted, resumed and rebooted, and loads that snapshot; on the
+command line it boots on a terminal, takes a login and stops with `^A x`,
+the terminal's settings put back; in LOG mode the same runs log nothing.
+The statically linked VMM makes the same calls.
+
 ## Running
 
 Needs x86_64 Linux with KVM (`/dev/kvm` readable and writable) and a C
@@ -407,8 +542,11 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 
 ```bash
 eggc build --release src/main.egg -o build/firecracker
-./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [CMDLINE]
-./build/firecracker --api-sock PATH
+CC=tools/cc-static.sh eggc build --release src/main.egg -o build/firecracker   # for the jailer
+eggc build --release src/jailer.egg -o build/jailer
+eggc build --release tools/uffd_handler.egg --pkg firecracker=src -o build/uffd_handler   # a page fault handler for Uffd loads
+./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--cpu-template T2|C3|None | --cpu-config FILE] [--no-seccomp | --seccomp-log] [CMDLINE]
+./build/firecracker --api-sock PATH [--no-seccomp | --seccomp-log]
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src
 ```
@@ -416,10 +554,10 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg`, `test/balloon.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg`, `test/entropy.egg`, `test/cputemplate.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/jail.egg`, `test/seccomp.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
-device; the balloon test holds the API's side of the device's state; the vsock test plays the muxer over the device's channels; and the ACPI test follows the tables from the RSDP.
+device; the balloon test holds the API's side of the device's state; the entropy test drives the device as Linux's virtio_rng does; the vsock test plays the muxer over the device's channels; the seccomp test runs the filter's program as the kernel would; and the ACPI test follows the tables from the RSDP.
 `run-omarchy.sh [--initramfs | --ubuntu]` syncs this and the Egg compiler
 to a Linux VM over ssh, builds there and boots; `--ubuntu` boots a copy of
 Firecracker's `ubuntu-24.04.ext4`, so the guest's writes never reach the

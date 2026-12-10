@@ -1,0 +1,43 @@
+bitmaps (32 bits):
+  0b101: filter 0x7, value 0x5; 0xf0f0f0f0 becomes 0xf0f0f0f5
+  0b1111_0000_xxxx_xxxx: filter 0xff00, value 0xf000; 0xf0f0f0f0 becomes 0xf0f0f0f0
+  0bxxxx000000000011xx00011011110010: filter 0xfff3fff, value 0x306f2; 0xf0f0f0f0 becomes 0xf003c6f2
+  0bx0000000000000000000000000000000x: refused
+  0b10x2: refused
+  0b: refused
+  101: refused
+  0b___: refused
+templates:
+  taken: 0 CPUID, 0 MSR modifiers, 0 capabilities
+  taken: 2 CPUID, 1 MSR modifiers, 1 capabilities
+  refused: A CPU template takes kvm_capabilities, cpuid_modifiers and msr_modifiers, each once (and no others on x86_64).
+  refused: kvm_capabilities must be strings: a number, or ! and a number.
+  refused: kvm_capabilities must be strings: a number, or ! and a number.
+  refused: cpuid_modifiers must be a list of objects.
+  refused: A CPUID modifier's leaf and subleaf must be strings holding numbers below 2^32, as "0x7".
+  refused: A CPUID modifier's leaf and subleaf must be strings holding numbers below 2^32, as "0x7".
+  refused: A CPUID register modifier's register must be eax, ebx, ecx or edx.
+  refused: A CPUID register modifier's bitmap must be 0b and at most 32 of 0, 1 and x (_ between them allowed).
+  refused: A CPUID modifier takes leaf, subleaf, flags and modifiers, each once.
+  refused: An MSR modifier's bitmap must be 0b and at most 64 of 0, 1 and x (_ between them allowed).
+  refused: An MSR modifier's bitmap must be 0b and at most 64 of 0, 1 and x (_ between them allowed).
+T2: parsed true, 11 CPUID modifiers, missing entry -1; eax ebx ecx edx after:
+  0x1.0 flags 0 0x306f2 0xffffffff 0xfffb3203 0x179bffff
+  0x2.0 flags 0 0xffffffff 0xffffffff 0xffffffff 0xffffffff
+  0x7.0 flags 1 0xffffffff 0x1027eb 0xbfbea0a1 0xfffffee3
+  0xd.0 flags 1 0xfffffd07 0xffffffff 0xffffffff 0xffffffff
+  0xd.1 flags 1 0xfffffff1 0xffffffff 0xffffffff 0xffffffff
+  0x80000001.0 flags 0 0xffffffff 0xffffffff 0xdffffeff 0xfbffffff
+  0x80000008.0 flags 0 0xffffffff 0xfffffdff 0xffffffff 0xffffffff
+C3: parsed true, 10 CPUID modifiers, missing entry -1; eax ebx ecx edx after:
+  0x1.0 flags 0 0x306e4 0xffffffff 0xffbf22c3 0x579bffff
+  0x2.0 flags 0 0xffffffff 0xffffffff 0xffffffff 0xffffffff
+  0x7.0 flags 1 0xffffffff 0x5022c3 0xbfbeb7e1 0xfffffff3
+  0xd.0 flags 1 0xfffffd07 0xffffffff 0xffffffff 0xffffffff
+  0xd.1 flags 1 0xfffffff1 0xffffffff 0xffffffff 0xffffffff
+  0x80000001.0 flags 0 0xffffffff 0xffffffff 0xfffffedf 0xfbffffff
+  0x80000008.0 flags 0 0xffffffff 0xffffffff 0xffffffff 0xffffffff
+a modifier for leaf 0x14, not there: modifier 1 missing
+host: Intel true, family and model 1621 (6 * 256 + 0x55 = 1621), qualified true
+  "GenuAAAAntel": Intel false
+static names: T2 true, C3 true, T2S false

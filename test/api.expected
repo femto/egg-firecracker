@@ -49,7 +49,66 @@ PUT /machine-config -> 400 {"fault_message": "vcpu_count must be from 1 to 32."}
   (0 bytes wait for more)
 PUT /machine-config -> 204 
   (0 bytes wait for more)
-GET /machine-config -> 200 {"vcpu_count": 4, "mem_size_mib": 1024, "smt": false, "track_dirty_pages": false}
+GET /machine-config -> 200 {"vcpu_count": 4, "mem_size_mib": 1024, "smt": false, "track_dirty_pages": false, "cpu_template": "None", "huge_pages": "None"}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+T2: true T2
+PUT /machine-config -> 400 {"fault_message": "cpu_template must be \"None\", \"T2\" or \"C3\" (T2S, T2CL and T2A are not here; a custom template goes to PUT /cpu-config)."}
+  (0 bytes wait for more)
+PUT /machine-config -> 400 {"fault_message": "cpu_template must be \"None\", \"T2\" or \"C3\"."}
+  (0 bytes wait for more)
+PUT /cpu-config -> 204 
+  (0 bytes wait for more)
+custom after T2: name [], 152 bytes
+PUT /cpu-config -> 400 {"fault_message": "A CPUID register modifier's register must be eax, ebx, ecx or edx."}
+  (0 bytes wait for more)
+PUT /cpu-config -> 400 {"fault_message": "A CPU template takes kvm_capabilities, cpuid_modifiers and msr_modifiers, each once (and no others on x86_64)."}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+machine-config without cpu_template: the custom one kept true, 152 bytes
+PUT /machine-config -> 400 {"fault_message": "cpu_template must be \"None\", \"T2\" or \"C3\" (T2S, T2CL and T2A are not here; a custom template goes to PUT /cpu-config)."}
+  (0 bytes wait for more)
+an empty cpu_template refused, the custom one still there: 152 bytes
+PUT /snapshot/load -> 400 {"fault_message": "A snapshot keeps the CPU its guest had, so a CPU template does not apply to it: set cpu_template to \"None\" in PUT /machine-config, or leave out PUT /cpu-config, before loading one."}
+  (0 bytes wait for more)
+GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "cpu_template": "None", "huge_pages": "None"}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "cpu_template": "C3", "huge_pages": "None"}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+None: 0 bytes, name []
+PUT /boot-source -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 204 
+  (0 bytes wait for more)
+PUT /cpu-config -> 400 {"fault_message": "The requested operation is not supported after starting the microVM."}
+  (0 bytes wait for more)
+PUT /machine-config -> 400 {"fault_message": "With huge_pages \"2M\", mem_size_mib must be a whole number of 2 MiB pages: an even number."}
+  (0 bytes wait for more)
+PUT /machine-config -> 400 {"fault_message": "huge_pages must be \"None\" or \"2M\"."}
+  (0 bytes wait for more)
+PUT /machine-config -> 400 {"fault_message": "huge_pages must be \"None\" or \"2M\"."}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "cpu_template": "None", "huge_pages": "2M"}
+  (0 bytes wait for more)
+PUT /boot-source -> 204 
+  (0 bytes wait for more)
+PUT /balloon -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 400 {"fault_message": "The balloon does not work with huge_pages: set huge_pages to \"None\", or leave the balloon out."}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "cpu_template": "None", "huge_pages": "None"}
   (0 bytes wait for more)
 DELETE /drives/rootfs -> 400 {"fault_message": "Invalid request method and/or path: DELETE /drives/rootfs"}
   (0 bytes wait for more)
@@ -110,7 +169,7 @@ PUT /actions -> 400 {"fault_message": "Cannot start the microVM without a kernel
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "snapshot_path cannot be read."}
   (0 bytes wait for more)
-PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is required."}
+PUT /snapshot/load -> 400 {"fault_message": "missing field: either `mem_backend` or `mem_file_path` is required"}
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "resume_vm must be a boolean."}
   (0 bytes wait for more)
@@ -157,7 +216,29 @@ PUT /snapshot/load -> 400 {"fault_message": "The snapshot had a vsock device and
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "The vsock device in the snapshot offered other features than this VMM's."}
   (0 bytes wait for more)
-PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
+PUT /snapshot/load -> 400 {"fault_message": "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read."}
+  (0 bytes wait for more)
+PUT /vsock -> 204 
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "too many fields: either `mem_backend` or `mem_file_path` exclusively is required"}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "missing field: either `mem_backend` or `mem_file_path` is required"}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "backend_type must be \"File\" or \"Uffd\"."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "mem_backend takes backend_type and backend_path, each once."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "mem_backend must be an object: backend_type and backend_path."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "huge_pages \"2M\" on a load needs the Uffd memory backend: a memory file is mapped in ordinary pages."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "huge_pages must be \"None\" or \"2M\"."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read."}
+  (0 bytes wait for more)
+PUT /balloon -> 204 
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The balloon does not work with huge_pages: load with huge_pages \"None\", or without the balloon."}
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "The snapshot had a balloon device and none is configured, or the reverse."}
   (0 bytes wait for more)
@@ -171,7 +252,34 @@ PUT /snapshot/load -> 400 {"fault_message": "The balloon's amount_mib is more th
   (0 bytes wait for more)
 PUT /balloon -> 204 
   (0 bytes wait for more)
-PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
+PUT /snapshot/load -> 400 {"fault_message": "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read."}
+  (0 bytes wait for more)
+PUT /entropy -> 204 
+  (0 bytes wait for more)
+PUT /entropy -> 400 {"fault_message": "A token bucket's size must be from 0 to 2^32."}
+  (0 bytes wait for more)
+PUT /entropy -> 400 {"fault_message": "The entropy device takes rate_limiter, once."}
+  (0 bytes wait for more)
+PUT /entropy -> 204 
+  (0 bytes wait for more)
+entropy: true, bandwidth 1000 per 100 ms, ops 10
+GET /entropy -> 400 {"fault_message": "Invalid request method and/or path: GET /entropy"}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The snapshot had an entropy device and none is configured, or the reverse."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The snapshot had an entropy device and none is configured, or the reverse."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The entropy device in the snapshot offered other features than this VMM's."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "snapshot_path is not a whole snapshot state file."}
+  (0 bytes wait for more)
+PUT /boot-source -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 204 
+  (0 bytes wait for more)
+PUT /entropy -> 400 {"fault_message": "The requested operation is not supported after starting the microVM."}
   (0 bytes wait for more)
 GET /balloon -> 400 {"fault_message": "No balloon device is configured."}
   (0 bytes wait for more)
@@ -295,7 +403,7 @@ PUT /snapshot/create -> 400 {"fault_message": "snapshot_type must be Full or Dif
   (0 bytes wait for more)
 PUT /machine-config -> 204 
   (0 bytes wait for more)
-GET /machine-config -> 200 {"vcpu_count": 1, "mem_size_mib": 256, "smt": false, "track_dirty_pages": true}
+GET /machine-config -> 200 {"vcpu_count": 1, "mem_size_mib": 256, "smt": false, "track_dirty_pages": true, "cpu_template": "None", "huge_pages": "None"}
   (0 bytes wait for more)
 PUT /snapshot/create -> 400 {"fault_message": "The microVM must be paused for a snapshot: PATCH /vm first."}
   (0 bytes wait for more)
@@ -396,15 +504,17 @@ PUT /drives/c -> 400 {"fault_message": "path_on_host is another drive's, and not
   (0 bytes wait for more)
 PUT /drives/d18 -> 204 
   (0 bytes wait for more)
-PUT /drives/d19 -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
+PUT /drives/d19 -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
   (0 bytes wait for more)
 PUT /drives/d3 -> 204 
   (0 bytes wait for more)
-PUT /network-interfaces/eth0 -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
+PUT /network-interfaces/eth0 -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
   (0 bytes wait for more)
-PUT /vsock -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
+PUT /vsock -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
   (0 bytes wait for more)
-PUT /balloon -> 400 {"fault_message": "Drives, network interfaces, vsock and balloon are at most 19 together."}
+PUT /balloon -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
+  (0 bytes wait for more)
+PUT /entropy -> 400 {"fault_message": "Drives, network interfaces, vsock, balloon and entropy device are at most 19 together."}
   (0 bytes wait for more)
 19 drives, the first /d3b, the second /d0
   (41 bytes wait for more)
