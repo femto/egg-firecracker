@@ -1,0 +1,317 @@
+// A snapshot's memory from a page fault handler, through userfaultfd, as
+// Firecracker's Uffd memory backend has it (PUT /snapshot/load's
+// mem_backend). The guest's memory is anonymous and registered with a
+// userfault file descriptor: a page the guest, KVM or the VMM touches
+// that is not there yet stops whoever touched it, and the kernel tells
+// the handler, a process of the user's, which fills it (UFFDIO_COPY)
+// from wherever it keeps the memory. The VMM makes the descriptor,
+// registers the memory, connects to the handler's Unix socket and sends
+// it, with the memory's layout as Firecracker sends it (JSON, a mapping
+// per region), and then restores the rest as with a memory file. Nothing
+// more passes between them. A page the balloon gives back makes a remove
+// event (UFFD_FEATURE_EVENT_REMOVE), for the handler to stop serving it.
+//
+// The handler's side is here too (tools/uffd_handler.egg): taking the
+// descriptor and layout, reading events, copying pages in. Linux only.
+uses alloc, fs, io
+allow unsafe
+const kvm = @import("kvm.egg")
+const json = @import("json.egg")
+
+// ioctls: USERFAULTFD_IOC_NEW on /dev/userfaultfd; on the descriptor
+// UFFDIO_API, UFFDIO_REGISTER, UFFDIO_UNREGISTER, UFFDIO_COPY.
+const USERFAULTFD_IOC_NEW: u64 = 0xAA00
+const UFFDIO_API: u64 = 0xC018AA3F
+const UFFDIO_REGISTER: u64 = 0xC020AA00
+const UFFDIO_UNREGISTER: u64 = 0x8010AA01
+const UFFDIO_COPY: u64 = 0xC028AA03
+const UFFD_API: u64 = 0xAA
+const UFFD_FEATURE_EVENT_REMOVE: u64 = 1 << 3
+const UFFDIO_REGISTER_MODE_MISSING: u64 = 1
+const SYS_USERFAULTFD = 323
+const SYS_SENDMSG = 46
+const SYS_RECVMSG = 47
+const SYS_GETSOCKOPT = 55
+const SYS_PIDFD_OPEN = 434
+const SO_PEERCRED = 17
+// struct uffd_msg's event, and its size.
+const EVENT_PAGEFAULT: u64 = 0x12
+const EVENT_REMOVE: u64 = 0x15
+const MSG_SIZE = 32
+const SCM_RIGHTS: u64 = 1
+const ENOENT: i32 = 2
+const EAGAIN: i32 = 11
+const EACCES: i32 = 13
+const EEXIST: i32 = 17
+const EPERM: i32 = 1
+
+// A userfault descriptor, non-blocking and closed on exec, with remove
+// events: from /dev/userfaultfd (Linux 6.1), whose permissions say who
+// may, else the userfaultfd system call. It must handle faults the
+// kernel takes too (KVM's, reading guest memory), which the system call
+// allows only with vm.unprivileged_userfaultfd = 1 or CAP_SYS_PTRACE.
+// error.UffdNotAllowed when neither would.
+fn create(a: Allocator) !i32 {
+    const flags = @as(u64, kvm.O_CLOEXEC | kvm.O_NONBLOCK_LINUX)
+    var fd: i32 = -1
+    const dev = kvm.open(a.cstr("/dev/userfaultfd"), kvm.O_RDWR | kvm.O_CLOEXEC, 0)
+    if (dev >= 0) {
+        fd = kvm.ioctl(dev, USERFAULTFD_IOC_NEW, flags)
+        kvm.close_fd(dev)
+    }
+    if (fd < 0) {
+        const r = kvm.syscall(SYS_USERFAULTFD, @as(i64, flags), 0, 0, 0, 0)
+        if (r < 0) {
+            const e = @errno()
+            if (e == EPERM or e == EACCES) {
+                return error.UffdNotAllowed
+            }
+            return error.UffdUnavailable
+        }
+        fd = @as(i32, r)
+    }
+    errdefer kvm.close_fd(fd)
+    // struct uffdio_api: api, features, ioctls.
+    var api = a.alloc(24, @as(u8, 0))
+    defer a.free(api)
+    kvm.put_le(&api[0..], 0, 8, UFFD_API)
+    kvm.put_le(&api[0..], 8, 8, UFFD_FEATURE_EVENT_REMOVE)
+    if (kvm.ioctl(fd, UFFDIO_API, @as(u64, @intFromPtr(@bufPtr(api)))) < 0) {
+        return error.UffdApiFailed
+    }
+    return fd
+}
+
+// len bytes at addr registered with fd: a missing page there is the
+// handler's to fill.
+fn register(a: Allocator, fd: i32, addr: u64, len: u64) !void {
+    // struct uffdio_register: range (start, len), mode, ioctls.
+    var r = a.alloc(32, @as(u8, 0))
+    defer a.free(r)
+    kvm.put_le(&r[0..], 0, 8, addr)
+    kvm.put_le(&r[0..], 8, 8, len)
+    kvm.put_le(&r[0..], 16, 8, UFFDIO_REGISTER_MODE_MISSING)
+    if (kvm.ioctl(fd, UFFDIO_REGISTER, @as(u64, @intFromPtr(@bufPtr(r)))) < 0) {
+        return error.UffdRegisterFailed
+    }
+}
+
+// Firecracker's mapping for one region: where it is in the VMM, how
+// large, where its bytes are in the memory file, and its page size (also
+// as page_size_kib, which holds bytes too, as Firecracker's does).
+fn mapping_json(a: Allocator, inout out: Buf(u8), base: u64, size: i64, offset: i64, page: i64) void {
+    a.append_str(&out, "{\"base_host_virt_addr\":")
+    a.append_int(&out, @as(i64, base))
+    a.append_str(&out, ",\"size\":")
+    a.append_int(&out, size)
+    a.append_str(&out, ",\"offset\":")
+    a.append_int(&out, offset)
+    a.append_str(&out, ",\"page_size\":")
+    a.append_int(&out, page)
+    a.append_str(&out, ",\"page_size_kib\":")
+    a.append_int(&out, page)
+    a.append_str(&out, "}")
+}
+
+// The guest memory at base (size bytes, pages of page bytes) given to
+// the handler at path: a userfault descriptor made, the memory
+// registered, and the two sent. The descriptor, which the VMM keeps open
+// as long as the guest runs.
+fn attach(a: Allocator, path: str, base: u64, size: i64, page: i64) !i32 {
+    const fd = try create(a)
+    errdefer kvm.close_fd(fd)
+    try register(a, fd, base, @as(u64, size))
+    var layout = a.concat("[", "")
+    defer a.free(layout)
+    mapping_json(a, &layout, base, size, 0, page)
+    a.append_str(&layout, "]")
+    const sock = kvm.connect_unix(a, path) catch {
+        return error.UffdHandlerUnreachable
+    }
+    defer kvm.close_fd(sock)
+    try send_fd(a, sock, layout[0..], fd)
+    return fd
+}
+
+// bytes on sock with fd alongside (SCM_RIGHTS), in one sendmsg.
+fn send_fd(a: Allocator, sock: i32, bytes: []u8, fd: i32) !void {
+    // struct iovec: base, len.
+    var iov = a.alloc(16, @as(u8, 0))
+    defer a.free(iov)
+    kvm.put_le(&iov[0..], 0, 8, @as(u64, @intFromPtr(@strPtr(bytes))))
+    kvm.put_le(&iov[0..], 8, 8, @as(u64, @len(bytes)))
+    // struct cmsghdr: len (CMSG_LEN(4) = 20), level, type, then the fd;
+    // CMSG_SPACE(4) = 24 bytes.
+    var cmsg = a.alloc(24, @as(u8, 0))
+    defer a.free(cmsg)
+    kvm.put_le(&cmsg[0..], 0, 8, 20)
+    kvm.put_le(&cmsg[0..], 8, 4, @as(u64, kvm.SOL_SOCKET_LINUX))
+    kvm.put_le(&cmsg[0..], 12, 4, SCM_RIGHTS)
+    kvm.put_le(&cmsg[0..], 16, 4, @as(u64, fd))
+    const msg = message(a, iov, cmsg)
+    defer a.free(msg)
+    const n = kvm.syscall(SYS_SENDMSG, @as(i64, sock), @as(i64, @intFromPtr(@bufPtr(msg))), 0, 0, 0)
+    if (n != @len(bytes)) {
+        return error.UffdSendFailed
+    }
+}
+
+// struct msghdr: no name, one iovec, the control buffer.
+fn message(a: Allocator, iov: Buf(u8), cmsg: Buf(u8)) Buf(u8) {
+    var msg = a.alloc(56, @as(u8, 0))
+    kvm.put_le(&msg[0..], 16, 8, @as(u64, @intFromPtr(@bufPtr(iov))))
+    kvm.put_le(&msg[0..], 24, 8, 1)
+    kvm.put_le(&msg[0..], 32, 8, @as(u64, @intFromPtr(@bufPtr(cmsg))))
+    kvm.put_le(&msg[0..], 40, 8, @as(u64, @len(cmsg)))
+    return msg
+}
+
+// The handler's side: the layout and the descriptor from sock, the
+// bytes into text (up to 64 KiB); the descriptor, or error.NoUffdSent.
+fn recv_fd(a: Allocator, sock: i32, inout text: Buf(u8)) !i32 {
+    const buf = a.alloc(65536, @as(u8, 0))
+    defer a.free(buf)
+    var iov = a.alloc(16, @as(u8, 0))
+    defer a.free(iov)
+    kvm.put_le(&iov[0..], 0, 8, @as(u64, @intFromPtr(@bufPtr(buf))))
+    kvm.put_le(&iov[0..], 8, 8, 65536)
+    const cmsg = a.alloc(24, @as(u8, 0))
+    defer a.free(cmsg)
+    const msg = message(a, iov, cmsg)
+    defer a.free(msg)
+    const n = kvm.syscall(SYS_RECVMSG, @as(i64, sock), @as(i64, @intFromPtr(@bufPtr(msg))), 0, 0, 0)
+    if (n <= 0) {
+        return error.NoUffdSent
+    }
+    a.append_str(&text, buf[0..n])
+    // The control buffer as the kernel filled it: one SCM_RIGHTS.
+    if (kvm.le(msg[0..], 40, 8) < 20 or kvm.le(cmsg[0..], 12, 4) != SCM_RIGHTS) {
+        return error.NoUffdSent
+    }
+    return @as(i32, kvm.le(cmsg[0..], 16, 4))
+}
+
+// The process at the other end of sock (SO_PEERCRED: struct ucred's
+// pid), as a pidfd (pidfd_open, Linux 5.3), which poll finds readable
+// once that process has ended: the handler's way to know the VMM is
+// gone, as the VMM closes the socket once it has sent what it sends. -1
+// when it cannot be had.
+fn peer_pidfd(a: Allocator, sock: i32) i32 {
+    const cred = a.alloc(12, @as(u8, 0))
+    defer a.free(cred)
+    var len = a.alloc(4, @as(u8, 0))
+    defer a.free(len)
+    kvm.put_le(&len[0..], 0, 4, 12)
+    if (kvm.syscall(SYS_GETSOCKOPT, @as(i64, sock), @as(i64, kvm.SOL_SOCKET_LINUX), SO_PEERCRED, @as(i64, @intFromPtr(@bufPtr(cred))), @as(i64, @intFromPtr(@bufPtr(len)))) != 0) {
+        return -1
+    }
+    const pid = @as(i64, kvm.le(cred[0..], 0, 4))
+    const fd = kvm.syscall(SYS_PIDFD_OPEN, pid, 0, 0, 0, 0)
+    if (fd < 0) {
+        return -1
+    }
+    return @as(i32, fd)
+}
+
+// One region of the layout, as the handler reads it.
+const Mapping = struct {
+    base: u64
+    size: u64
+    offset: u64
+    page: u64
+}
+
+// The layout's regions, from Firecracker's JSON; none when it is not
+// one.
+fn mappings(a: Allocator, text: []u8) Buf(Mapping) {
+    var out = Buf(Mapping).empty
+    // An array, read as the member of an object around it.
+    var wrapped = a.concat("{\"m\":", "")
+    defer a.free(wrapped)
+    a.append_str(&wrapped, text)
+    a.append_str(&wrapped, "}")
+    const items = (json.items(a, wrapped[0..], "m") catch {
+        return out
+    }) orelse Buf(json.Span).empty
+    defer a.free(items)
+    var i = 0
+    while (i < @len(items)) {
+        const m = wrapped[items[i].from..items[i].to]
+        const base = (json.int(m, "base_host_virt_addr") catch null) orelse -1
+        const size = (json.int(m, "size") catch null) orelse -1
+        const offset = (json.int(m, "offset") catch null) orelse -1
+        const page = (json.int(m, "page_size") catch null) orelse -1
+        if (base < 0 or size <= 0 or offset < 0 or page <= 0) {
+            a.resize(&out, 0, Mapping{ .base = 0, .size = 0, .offset = 0, .page = 0 })
+            return out
+        }
+        a.push(&out, Mapping{ .base = @as(u64, base), .size = @as(u64, size), .offset = @as(u64, offset), .page = @as(u64, page) })
+        i = i + 1
+    }
+    return out
+}
+
+// What copying a page in came to.
+const COPIED = 0
+const AGAIN = 1     // a remove event waits: try again once events are read
+const FAILED = 2
+
+// len bytes at src (the handler's) copied to dst (the VMM's), waking
+// whoever waits on them. A page there already (EEXIST: another fault on
+// it served first) is copied as far as the handler is concerned.
+fn copy(a: Allocator, fd: i32, dst: u64, src: u64, len: u64) i64 {
+    // struct uffdio_copy: dst, src, len, mode, copy (the bytes copied, or
+    // -errno).
+    var c = a.alloc(40, @as(u8, 0))
+    defer a.free(c)
+    kvm.put_le(&c[0..], 0, 8, dst)
+    kvm.put_le(&c[0..], 8, 8, src)
+    kvm.put_le(&c[0..], 16, 8, len)
+    if (kvm.ioctl(fd, UFFDIO_COPY, @as(u64, @intFromPtr(@bufPtr(c)))) >= 0) {
+        return COPIED
+    }
+    const e = @errno()
+    if (e == EEXIST) {
+        return COPIED
+    }
+    if (e == EAGAIN) {
+        return AGAIN
+    }
+    return FAILED
+}
+
+// len bytes at start no longer the handler's: a remove event's range,
+// which the guest finds zero when it next touches it, as anonymous
+// memory.
+fn unregister(a: Allocator, fd: i32, start: u64, len: u64) void {
+    var r = a.alloc(16, @as(u8, 0))
+    defer a.free(r)
+    kvm.put_le(&r[0..], 0, 8, start)
+    kvm.put_le(&r[0..], 8, 8, len)
+    _ = kvm.ioctl(fd, UFFDIO_UNREGISTER, @as(u64, @intFromPtr(@bufPtr(r))))
+}
+
+// One event read from fd into msg (MSG_SIZE bytes): its kind (EVENT_*),
+// 0 for none waiting, -1 for the descriptor gone.
+fn read_event(fd: i32, inout msg: Buf(u8)) i64 {
+    const n = kvm.read(fd, @bufPtr(msg), @as(usize, MSG_SIZE))
+    if (n == MSG_SIZE) {
+        return @as(i64, kvm.le(msg[0..], 0, 1))
+    }
+    if (n < 0 and @errno() == EAGAIN) {
+        return 0
+    }
+    return -1
+}
+
+// A page fault's address (struct uffd_msg: pagefault.flags at 8,
+// pagefault.address at 16); a remove event's start and end (at 8, 16).
+fn fault_address(msg: Buf(u8)) u64 {
+    return kvm.le(msg[0..], 16, 8)
+}
+
+fn remove_range(msg: Buf(u8)) Mapping {
+    const start = kvm.le(msg[0..], 8, 8)
+    const end = kvm.le(msg[0..], 16, 8)
+    return Mapping{ .base = start, .size = end - start, .offset = 0, .page = 0 }
+}

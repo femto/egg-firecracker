@@ -169,7 +169,7 @@ PUT /actions -> 400 {"fault_message": "Cannot start the microVM without a kernel
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "snapshot_path cannot be read."}
   (0 bytes wait for more)
-PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is required."}
+PUT /snapshot/load -> 400 {"fault_message": "missing field: either `mem_backend` or `mem_file_path` is required"}
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "resume_vm must be a boolean."}
   (0 bytes wait for more)
@@ -216,7 +216,27 @@ PUT /snapshot/load -> 400 {"fault_message": "The snapshot had a vsock device and
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "The vsock device in the snapshot offered other features than this VMM's."}
   (0 bytes wait for more)
-PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
+PUT /snapshot/load -> 400 {"fault_message": "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read."}
+  (0 bytes wait for more)
+PUT /vsock -> 204 
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "too many fields: either `mem_backend` or `mem_file_path` exclusively is required"}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "missing field: either `mem_backend` or `mem_file_path` is required"}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "backend_type must be \"File\" or \"Uffd\"."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "mem_backend takes backend_type and backend_path, each once."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "mem_backend must be an object: backend_type and backend_path."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "huge_pages \"2M\" on a load needs the Uffd memory backend: a memory file is mapped in ordinary pages."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "huge_pages must be \"None\" or \"2M\"."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "backend_path is not a Unix socket: the page fault handler must be listening there before the load."}
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read."}
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "The snapshot had a balloon device and none is configured, or the reverse."}
   (0 bytes wait for more)
@@ -230,7 +250,7 @@ PUT /snapshot/load -> 400 {"fault_message": "The balloon's amount_mib is more th
   (0 bytes wait for more)
 PUT /balloon -> 204 
   (0 bytes wait for more)
-PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
+PUT /snapshot/load -> 400 {"fault_message": "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read."}
   (0 bytes wait for more)
 PUT /entropy -> 204 
   (0 bytes wait for more)
@@ -245,7 +265,7 @@ GET /entropy -> 400 {"fault_message": "Invalid request method and/or path: GET /
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "The snapshot had an entropy device and none is configured, or the reverse."}
   (0 bytes wait for more)
-PUT /snapshot/load -> 400 {"fault_message": "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read."}
+PUT /snapshot/load -> 400 {"fault_message": "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read."}
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "The snapshot had an entropy device and none is configured, or the reverse."}
   (0 bytes wait for more)

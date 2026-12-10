@@ -266,6 +266,22 @@ const Span = struct {
     to: i64
 }
 
+// The member key, an object, as its place in s (read with these same
+// functions on s[from..to]); error.NotAnObject for anything else.
+fn object(s: []u8, key: str) !?Span {
+    const at = find(s, key)
+    if (at == -1) {
+        return null
+    }
+    if (at < 0) {
+        return error.BadJson
+    }
+    if (s[at] != '{') {
+        return error.NotAnObject
+    }
+    return Span{ .from = at, .to = skip_value(s, at, 1) }
+}
+
 // The member key, an array, as its elements' places in s (each element
 // any value: an object, read with these same functions on
 // s[from..to]); error.NotAList for anything else.

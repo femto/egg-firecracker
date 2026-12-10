@@ -19,6 +19,9 @@
 // the root. Then a mount namespace of its own, the jail's root made its
 // root (pivot_root, the old one unmounted, so nothing outside is left
 // reachable), /dev/kvm, /dev/net/tun and /dev/urandom made in it for
+// UID:GID, and /dev/userfaultfd when the host has one (snapshots loaded
+// through a page fault handler, uffd.egg), as Firecracker's jailer has it,
+// for
 // UID:GID, the groups dropped, GID and UID taken, and the exec file run as
 // /NAME with the arguments after --.
 uses alloc, fs, io
@@ -336,12 +339,18 @@ fn daemonize(a: Allocator) str {
 // every descriptor above 2 closed at the exec, and the VMM run: only
 // returns, with what failed, when something did.
 fn jail_and_exec(a: Allocator, root: str, p: Plan) str {
+    // Its number is the host's to give (a misc device's minor is not
+    // fixed): read before the host's /dev is out of reach.
+    const uffd_dev = kvm.char_rdev(a, "/dev/userfaultfd")
     const why = enter(a, root)
     if (@len(why) > 0) {
         return why
     }
     if (!device(a, "/dev/kvm", 10, 232, p) or !device(a, "/dev/net/tun", 10, 200, p) or !device(a, "/dev/urandom", 1, 9, p)) {
         return "the jail's devices could not be made"
+    }
+    if (uffd_dev >= 0 and !device_number(a, "/dev/userfaultfd", uffd_dev, p)) {
+        return "the jail's /dev/userfaultfd could not be made"
     }
     if (kvm.sys_path(a, kvm.SYS_CHOWN, "/", p.uid, p.gid) < 0) {
         return "the jail's root could not be given to the uid and gid"
@@ -473,12 +482,17 @@ fn enter(a: Allocator, root: str) str {
 // A character device at path in the jail, the uid's and gid's (made
 // anew; its directory too).
 fn device(a: Allocator, path: str, major: i64, minor: i64, p: Plan) bool {
+    return device_number(a, path, kvm.makedev(major, minor), p)
+}
+
+// The same, by its device number as stat gives it.
+fn device_number(a: Allocator, path: str, dev: i64, p: Plan) bool {
     const slash = last_slash(path)
     if (!make_dirs(a, a.leak(path[0..slash]))) {
         return false
     }
     kvm.remove_path(a, path)
-    if (kvm.sys_path(a, kvm.SYS_MKNOD, path, kvm.S_IFCHR | 0x180, kvm.makedev(major, minor)) < 0) {
+    if (kvm.sys_path(a, kvm.SYS_MKNOD, path, kvm.S_IFCHR | 0x180, dev) < 0) {
         return false
     }
     return kvm.sys_path(a, kvm.SYS_CHOWN, path, p.uid, p.gid) >= 0
