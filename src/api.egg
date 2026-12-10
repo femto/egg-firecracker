@@ -33,8 +33,11 @@
 //     PUT /snapshot/create             snapshot_path, mem_file_path,
 //                                      snapshot_type: Full, or Diff with
 //                                      track_dirty_pages (paused)
-//     PUT /snapshot/load               snapshot_path, mem_file_path,
-//                                      resume_vm, track_dirty_pages
+//     PUT /snapshot/load               snapshot_path, mem_file_path or
+//                                      mem_backend (File, or Uffd: a page
+//                                      fault handler's socket),
+//                                      resume_vm, track_dirty_pages,
+//                                      huge_pages (2M with Uffd)
 //                                      (before the start)
 //     GET /, GET /machine-config, GET /balloon,
 //     GET /balloon/statistics (running)
@@ -133,6 +136,9 @@ const Config = owned struct {
     want: i64
     snap_state: Buf(u8)
     snap_mem: Buf(u8)
+    // Loaded with the Uffd memory backend: snap_mem is the page fault
+    // handler's socket (uffd.egg).
+    snap_uffd: bool
     // Started from a snapshot (PUT /snapshot/load): its files.
     restoring: bool
     // Pages written tracked, for diff snapshots (PUT /machine-config, or
@@ -193,7 +199,7 @@ const Config = owned struct {
     mmds_store: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .huge_pages = false, .cpu_template = Buf(u8).empty, .cpu_template_name = Buf(u8).empty, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .has_entropy = false, .entropy_rates = limiter.no_rates(), .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .snap_uffd = false, .restoring = false, .track_dirty = false, .huge_pages = false, .cpu_template = Buf(u8).empty, .cpu_template_name = Buf(u8).empty, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .has_entropy = false, .entropy_rates = limiter.no_rates(), .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
@@ -657,8 +663,8 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
             a.append_str(&body, "None")
         }
         a.append_str(&body, "\"")
-        // A snapshot loaded is in ordinary pages (kvm.Vm.add_memory_from_file).
-        if (cfg.huge_pages and !cfg.restoring) {
+        // A load sets it too: 2M only through a page fault handler.
+        if (cfg.huge_pages) {
             a.append_str(&body, ", \"huge_pages\": \"2M\"}")
         } else {
             a.append_str(&body, ", \"huge_pages\": \"None\"}")
@@ -1459,9 +1465,12 @@ fn snapshot_create(a: Allocator, inout cfg: Config, body: []u8) Reply {
 // PUT /snapshot/load: the guest started from a snapshot rather than a
 // kernel, before InstanceStart. Its drives and interfaces are the ones
 // configured (PUT /drives, /network-interfaces), as many as the snapshot
-// had; its vCPUs and memory are the snapshot's. Checked here, the state
-// file whole and the memory file's size, so that a bad one is refused
-// before the guest is made; paused unless resume_vm.
+// had; its vCPUs and memory are the snapshot's. The memory is the file
+// at mem_file_path, or mem_backend's: a File's, or, Uffd, whatever the
+// page fault handler listening at backend_path fills it with (uffd.egg),
+// in huge pages with huge_pages "2M". Checked here, the state file whole
+// and the memory file's size (or the handler's socket there), so that a
+// bad one is refused before the guest is made; paused unless resume_vm.
 fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (cfg.started) {
         return fault(a, "The microVM is already running.")
@@ -1477,12 +1486,70 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "snapshot_path is required.")
     }
     defer a.free(state_path)
-    const mem_path = (json.string(a, body, "mem_file_path") catch {
-        return fault(a, "mem_file_path must be a string.")
-    }) orelse {
-        return fault(a, "mem_file_path is required.")
+    // The memory: mem_file_path, or mem_backend, one of them (Firecracker's
+    // words when not).
+    const has_file = json.has(body, "mem_file_path")
+    const has_backend = json.has(body, "mem_backend")
+    if (has_file and has_backend) {
+        return fault(a, "too many fields: either `mem_backend` or `mem_file_path` exclusively is required")
     }
+    if (!has_file and !has_backend) {
+        return fault(a, "missing field: either `mem_backend` or `mem_file_path` is required")
+    }
+    var use_uffd = false
+    var mem_path = Buf(u8).empty
     defer a.free(mem_path)
+    if (has_file) {
+        const p = (json.string(a, body, "mem_file_path") catch {
+            return fault(a, "mem_file_path must be a string.")
+        }) orelse Buf(u8).empty
+        defer a.free(p)
+        set(a, &mem_path, p[0..])
+    } else {
+        const at = (json.object(body, "mem_backend") catch {
+            return fault(a, "mem_backend must be an object: backend_type and backend_path.")
+        }) orelse json.Span{ .from = 0, .to = 0 }
+        const mb = body[at.from..at.to]
+        if (!json.only(mb, "backend_type backend_path")) {
+            return fault(a, "mem_backend takes backend_type and backend_path, each once.")
+        }
+        const kind = (json.string(a, mb, "backend_type") catch {
+            return fault(a, "backend_type must be \"File\" or \"Uffd\".")
+        }) orelse a.concat("", "")
+        defer a.free(kind)
+        if (kind != "File" and kind != "Uffd") {
+            return fault(a, "backend_type must be \"File\" or \"Uffd\".")
+        }
+        use_uffd = kind == "Uffd"
+        const p = (json.string(a, mb, "backend_path") catch {
+            return fault(a, "backend_path must be a string.")
+        }) orelse {
+            return fault(a, "backend_path is required.")
+        }
+        defer a.free(p)
+        set(a, &mem_path, p[0..])
+    }
+    if (@len(mem_path) == 0) {
+        return fault(a, "The memory's path must not be empty.")
+    }
+    // Huge pages: only memory a page fault handler fills can be in them; a
+    // file is mapped in the kernel's pages.
+    const hp = (json.string(a, body, "huge_pages") catch {
+        return fault(a, "huge_pages must be \"None\" or \"2M\".")
+    }) orelse a.concat("None", "")
+    defer a.free(hp)
+    if (hp != "None" and hp != "2M") {
+        return fault(a, "huge_pages must be \"None\" or \"2M\".")
+    }
+    const huge = hp == "2M"
+    if (huge and !use_uffd) {
+        return fault(a, "huge_pages \"2M\" on a load needs the Uffd memory backend: a memory file is mapped in ordinary pages.")
+    }
+    // A page the balloon gives back is a whole huge page or nothing, as at
+    // the start (action).
+    if (huge and cfg.has_balloon) {
+        return fault(a, "The balloon does not work with huge_pages: load with huge_pages \"None\", or without the balloon.")
+    }
     const resume = (json.boolean(body, "resume_vm") catch {
         return fault(a, "resume_vm must be a boolean.")
     }) orelse false
@@ -1548,11 +1615,23 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (shape.mem_size < MEM_MIB_MIN * MIB or shape.mem_size > MEM_MIB_MAX * MIB) {
         return fault(a, "The snapshot's memory is outside 128 to 3072 MiB.")
     }
-    if (kvm.file_size(a, a.leak(mem_path)) != shape.mem_size) {
-        return fault(a, "mem_file_path is not the snapshot's memory: its size differs, or it cannot be read.")
+    if (huge and shape.mem_size % (2 * MIB) != 0) {
+        return fault(a, "huge_pages \"2M\" needs a whole number of 2 MiB pages, and the snapshot's memory is not one.")
+    }
+    if (use_uffd) {
+        if (!kvm.on_linux(a)) {
+            return fault(a, "The Uffd memory backend needs Linux: userfaultfd is Linux's.")
+        }
+        if (!kvm.is_socket(a, a.leak(mem_path))) {
+            return fault(a, "backend_path is not a Unix socket: the page fault handler must be listening there before the load.")
+        }
+    } else if (kvm.file_size(a, a.leak(mem_path)) != shape.mem_size) {
+        return fault(a, "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read.")
     }
     set(a, &cfg.snap_state, state_path)
-    set(a, &cfg.snap_mem, mem_path)
+    set(a, &cfg.snap_mem, mem_path[0..])
+    cfg.snap_uffd = use_uffd
+    cfg.huge_pages = huge
     cfg.vcpus = shape.vcpus
     cfg.mem_mib = shape.mem_size / MIB
     cfg.restoring = true

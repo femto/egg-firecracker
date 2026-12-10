@@ -812,6 +812,30 @@ fn seccomp_install(a: Allocator, program: Buf(u8)) bool {
     return syscall(SYS_SECCOMP, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_TSYNC, @as(i64, @intFromPtr(@bufPtr(prog))), 0, 0) == 0
 }
 
+// The device number of the character device at path (stat's st_rdev, at
+// 40, as mknod takes it); -1 when path is not one.
+fn char_rdev(a: Allocator, path: str) i64 {
+    const st = a.alloc(144, @as(u8, 0))
+    defer a.free(st)
+    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(path))), @as(i64, @intFromPtr(@bufPtr(st))), 0, 0, 0) != 0) {
+        return -1
+    }
+    if ((le(st[0..], 24, 4) & 0xf000) != 0x2000) {
+        return -1
+    }
+    return @as(i64, le(st[0..], 40, 8))
+}
+
+// Whether path is a Unix socket (stat: S_IFSOCK in st_mode, at 24).
+fn is_socket(a: Allocator, path: str) bool {
+    const st = a.alloc(144, @as(u8, 0))
+    defer a.free(st)
+    if (syscall(SYS_STAT, @as(i64, @intFromPtr(a.cstr(path))), @as(i64, @intFromPtr(@bufPtr(st))), 0, 0, 0) != 0) {
+        return false
+    }
+    return (le(st[0..], 24, 4) & 0xf000) == 0xc000
+}
+
 // Whether path is a symbolic link (lstat, which does not follow one).
 fn is_symlink(a: Allocator, path: str) bool {
     const st = a.alloc(144, @as(u8, 0))
@@ -1646,6 +1670,11 @@ const GuestMemory = struct {
     track: bool
 
     // The pages of the n bytes at off (within it) marked written.
+    // Where the memory is in this process.
+    fn host_addr(self: GuestMemory) u64 {
+        return @as(u64, @intFromPtr(self.base))
+    }
+
     fn mark(self: GuestMemory, off: i64, n: i64) void {
         if (!self.track or n <= 0) {
             return

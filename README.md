@@ -186,6 +186,39 @@ is the fixed 4 KiB form, without the AMX state of hosts that have it, and
 a packet from the TAP device still waiting for room in the guest's
 receive buffers is lost, as if dropped on the wire.
 
+`PUT /snapshot/load` takes the memory as `mem_file_path`, or as
+Firecracker's `mem_backend`: `{"backend_type": "File", "backend_path":
+...}`, the same, or `"Uffd"`, whose `backend_path` is the Unix socket of a
+page fault handler (`src/uffd.egg`), as Firecracker's is. The guest's
+memory is then anonymous and registered with a userfault descriptor
+(`/dev/userfaultfd`, or the `userfaultfd` system call): a page the guest,
+KVM or the VMM first touches stops whoever touched it until the handler
+fills it (`UFFDIO_COPY`). The VMM connects to the socket and sends the
+descriptor (`SCM_RIGHTS`) with the memory's layout, Firecracker's JSON
+(`base_host_virt_addr`, `size`, `offset`, `page_size`), and goes on with
+the restore; nothing more passes between them. A page the balloon gives
+back makes a remove event for the handler. With `huge_pages: "2M"` the
+memory is in huge pages, filled 2 MiB at a time (not with a balloon); a
+memory file cannot be. The user needs `/dev/userfaultfd` (`setfacl -m
+u:$USER:rw /dev/userfaultfd`, as Firecracker's docs have it) or
+`vm.unprivileged_userfaultfd = 1` (or `CAP_SYS_PTRACE`, for the system
+call), and the jailer makes
+`/dev/userfaultfd` in the jail when the host has one.
+`tools/uffd_handler.egg SOCKET MEM_FILE` is a handler, as Firecracker's
+example `on_demand_handler` is: each page from the memory file as it is
+first touched, a page whose copy must wait for a remove event tried
+again, a removed range unregistered so that the guest finds it zero, a
+fault it cannot serve ending the VMM (`SIGKILL` through its pidfd)
+rather than leaving it waiting for ever; it
+watches the VMM through a pidfd (the socket's peer), as the VMM closes
+the socket once it has sent the descriptor. On Omarchy, a snapshot of
+Ubuntu with 512 MiB is restored in 2 ms, the VMM then holding 2 MB; the
+guest reads a file written before the snapshot, pings the host and
+works, the handler serving 12,140 faults (47 MiB) and 32,511 remove events
+as the balloon takes 128 MiB; loaded into huge pages, 175 faults of 2 MiB;
+and a snapshot of a guest so restored, which reads every page the guest
+did not touch through the handler, loads from its file.
+
 CPU templates change what the guest is told of its CPU, as Firecracker's
 do (`src/cputemplate.egg`), so that guests on hosts of several CPU models
 see one set of features, and a snapshot taken on one runs on another. A
@@ -511,6 +544,7 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 eggc build --release src/main.egg -o build/firecracker
 CC=tools/cc-static.sh eggc build --release src/main.egg -o build/firecracker   # for the jailer
 eggc build --release src/jailer.egg -o build/jailer
+eggc build --release tools/uffd_handler.egg --pkg firecracker=src -o build/uffd_handler   # a page fault handler for Uffd loads
 ./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--cpu-template T2|C3|None | --cpu-config FILE] [--no-seccomp | --seccomp-log] [CMDLINE]
 ./build/firecracker --api-sock PATH [--no-seccomp | --seccomp-log]
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
