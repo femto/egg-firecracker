@@ -260,6 +260,47 @@ fn string_list(a: Allocator, s: []u8, key: str) !?Buf(Buf(u8)) {
     return out
 }
 
+// A value's place in the text: from its first byte to past its last.
+const Span = struct {
+    from: i64
+    to: i64
+}
+
+// The member key, an array, as its elements' places in s (each element
+// any value: an object, read with these same functions on
+// s[from..to]); error.NotAList for anything else.
+fn items(a: Allocator, s: []u8, key: str) !?Buf(Span) {
+    const at = find(s, key)
+    if (at == -1) {
+        return null
+    }
+    if (at < 0) {
+        return error.BadJson
+    }
+    if (s[at] != '[') {
+        return error.NotAList
+    }
+    var out = Buf(Span).empty
+    errdefer a.free(out)
+    var i = skip_blank(s, at + 1)
+    if (s[i] == ']') {
+        return out
+    }
+    while (true) {
+        const end = skip_value(s, i, 1)
+        if (end < 0) {
+            return error.BadJson
+        }
+        a.push(&out, Span{ .from = i, .to = end })
+        i = skip_blank(s, end)
+        if (s[i] == ']') {
+            return out
+        }
+        i = skip_blank(s, i + 1)
+    }
+    return out
+}
+
 // One member of an object: its key's quotes at key and key_end - 1, its
 // value from val to val_end.
 const Member = struct {

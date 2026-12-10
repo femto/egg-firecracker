@@ -150,6 +150,7 @@ const TCSANOW: i32 = 0
 // ioctl numbers: _IO(0xAE, n), or _IOR/_IOW/_IOWR with the struct's size.
 const KVM_GET_API_VERSION: u64 = 0xAE00
 const KVM_CREATE_VM: u64 = 0xAE01
+const KVM_CHECK_EXTENSION: u64 = 0xAE03
 const KVM_GET_VCPU_MMAP_SIZE: u64 = 0xAE04
 const KVM_GET_SUPPORTED_CPUID: u64 = 0xC008AE05
 const KVM_CREATE_VCPU: u64 = 0xAE41
@@ -1328,6 +1329,11 @@ const Kvm = struct {
             tries = tries + 1
         }
         return error.KvmFailed
+    }
+
+    // Whether KVM has capability cap (KVM_CAP_*, KVM_CHECK_EXTENSION).
+    fn has_cap(self: Kvm, cap: u64) bool {
+        return ioctl(self.fd, KVM_CHECK_EXTENSION, cap) > 0
     }
 
     // struct kvm_cpuid2: nent, padding, then nent kvm_cpuid_entry2.

@@ -1,0 +1,461 @@
+// CPU templates, as Firecracker's: what the guest is told of its CPU,
+// changed from what KVM would tell it, so that guests on hosts of several
+// CPU models see one set of features, and a snapshot taken on one host
+// runs on another (docs: Firecracker's cpu-templates.md). A template is a
+// list of modifiers, each a bitmap over a CPUID register (leaf, subleaf)
+// or an MSR: a 0 clears the bit, a 1 sets it, an x leaves it as it is.
+// The CPUID modifiers apply to the CPUID KVM supports, before each vCPU's
+// own (its APIC ID and topology, kvm.cpuid_for) is written over it; an
+// entry KVM does not have is an error, as in Firecracker. The MSR
+// modifiers apply to each vCPU's MSRs as KVM has them; kvm_capabilities
+// adds KVM capabilities the host must have ("N"; "!N" takes one off the
+// checks, of which this VMM makes none of its own).
+//
+// A custom template is PUT /cpu-config's JSON; the static ones, T2 and C3
+// (PUT /machine-config's cpu_template), are Firecracker's, as the same
+// JSON (its tests/data/custom_cpu_templates), for Intel hosts only. A
+// template is not a defence against a guest: one told a feature is not
+// there may still use it.
+uses alloc, fs
+const json = @import("json.egg")
+const kvm = @import("kvm.egg")
+
+// A register's bits: those set in filter take value's, the rest stay.
+const Bits = struct {
+    filter: u64
+    value: u64
+
+    fn apply(self: Bits, v: u64) u64 {
+        return (v & ~self.filter) | self.value
+    }
+}
+
+// One CPUID register's modifier (reg 0 to 3: eax, ebx, ecx, edx), or,
+// with reg -1, a leaf given with none, whose entry must still be there and
+// whose flags are still set.
+const CpuidMod = struct {
+    leaf: u64
+    subleaf: u64
+    flags: u64
+    reg: i64
+    bits: Bits
+}
+
+const MsrMod = struct {
+    addr: u64
+    bits: Bits
+}
+
+const Template = owned struct {
+    // "T2" or "C3" for a static template, "" for a custom one or none.
+    name: str
+    cpuid: Buf(CpuidMod)
+    msrs: Buf(MsrMod)
+    // KVM capabilities the host must have.
+    caps: Buf(u64)
+
+    fn none() Template {
+        return Template{ .name = "", .cpuid = Buf(CpuidMod).empty, .msrs = Buf(MsrMod).empty, .caps = Buf(u64).empty }
+    }
+
+    fn deinit(sink self: Template, a: Allocator) void {
+        a.free(self.cpuid)
+        a.free(self.msrs)
+        a.free(self.caps)
+        @forget(self)
+    }
+
+    fn empty(self: Template) bool {
+        return @len(self.cpuid) == 0 and @len(self.msrs) == 0 and @len(self.caps) == 0
+    }
+
+    fn set_name(inout self: Template, name: str) void {
+        self.name = name
+    }
+}
+
+// Firecracker's static templates, as its custom-template JSON.
+const T2 = "{\"cpuid_modifiers\":[{\"leaf\":\"0x1\",\"subleaf\":\"0x0\",\"flags\":0,\"modifiers\":[{\"register\":\"eax\",\"bitmap\":\"0bxxxx000000000011xx00011011110010\"},{\"register\":\"ecx\",\"bitmap\":\"0bxxxxxxxxxxxxx0xx00xx00x0000000xx\"},{\"register\":\"edx\",\"bitmap\":\"0b000x0xxxx00xx0xxxxx1xxxx1xxxxxxx\"}]},{\"leaf\":\"0x7\",\"subleaf\":\"0x0\",\"flags\":1,\"modifiers\":[{\"register\":\"ebx\",\"bitmap\":\"0b00000000000x000000x00x1xxxx0x0xx\"},{\"register\":\"ecx\",\"bitmap\":\"0bx0xxxxxxx0xxxxx0x0x00000x0x0000x\"},{\"register\":\"edx\",\"bitmap\":\"0bxxxxxxxxxxxxxxxxxxxxxxx0xxx000xx\"}]},{\"leaf\":\"0xd\",\"subleaf\":\"0x0\",\"flags\":1,\"modifiers\":[{\"register\":\"eax\",\"bitmap\":\"0bxxxxxxxxxxxxxxxxxxxxxx0x00000xxx\"}]},{\"leaf\":\"0xd\",\"subleaf\":\"0x1\",\"flags\":1,\"modifiers\":[{\"register\":\"eax\",\"bitmap\":\"0bxxxxxxxxxxxxxxxxxxxxxxxxxxxx000x\"}]},{\"leaf\":\"0x80000001\",\"subleaf\":\"0x0\",\"flags\":0,\"modifiers\":[{\"register\":\"ecx\",\"bitmap\":\"0bxx0xxxxxxxxxxxxxxxxxxxx0xxxxxxxx\"},{\"register\":\"edx\",\"bitmap\":\"0bxxxxx0xxxxxxxxxxxxxxxxxxxxxxxxxx\"}]},{\"leaf\":\"0x80000008\",\"subleaf\":\"0x0\",\"flags\":0,\"modifiers\":[{\"register\":\"ebx\",\"bitmap\":\"0bxxxxxxxxxxxxxxxxxxxxxx0xxxxxxxxx\"}]}],\"msr_modifiers\":[]}"
+const C3 = "{\"cpuid_modifiers\":[{\"leaf\":\"0x1\",\"subleaf\":\"0x0\",\"flags\":0,\"modifiers\":[{\"register\":\"eax\",\"bitmap\":\"0bxxxx000000000011xx00011011100100\"},{\"register\":\"ecx\",\"bitmap\":\"0bxxxxxxxxx0xxxxxx00x000x0xx0000xx\"},{\"register\":\"edx\",\"bitmap\":\"0b0x0x0xxxx00xx0xxxxx1xxxx1xxxxxxx\"}]},{\"leaf\":\"0x7\",\"subleaf\":\"0x0\",\"flags\":1,\"modifiers\":[{\"register\":\"ebx\",\"bitmap\":\"0b000000000x0x000000x000x0xx0000xx\"},{\"register\":\"ecx\",\"bitmap\":\"0bx0xxxxxxx0xxxxx0x0xx0xxxxxx0000x\"},{\"register\":\"edx\",\"bitmap\":\"0bxxxxxxxxxxxxxxxxxxxxxxxxxxxx00xx\"}]},{\"leaf\":\"0xd\",\"subleaf\":\"0x0\",\"flags\":1,\"modifiers\":[{\"register\":\"eax\",\"bitmap\":\"0bxxxxxxxxxxxxxxxxxxxxxx0x00000xxx\"}]},{\"leaf\":\"0xd\",\"subleaf\":\"0x1\",\"flags\":1,\"modifiers\":[{\"register\":\"eax\",\"bitmap\":\"0bxxxxxxxxxxxxxxxxxxxxxxxxxxxx000x\"}]},{\"leaf\":\"0x80000001\",\"subleaf\":\"0x0\",\"flags\":0,\"modifiers\":[{\"register\":\"ecx\",\"bitmap\":\"0bxxxxxxxxxxxxxxxxxxxxxxx0xx0xxxxx\"},{\"register\":\"edx\",\"bitmap\":\"0bxxxxx0xxxxxxxxxxxxxxxxxxxxxxxxxx\"}]}],\"msr_modifiers\":[]}"
+
+// The static template name's JSON; "" for none of them.
+fn static_json(name: []u8) str {
+    if (name == "T2") {
+        return T2
+    }
+    if (name == "C3") {
+        return C3
+    }
+    return ""
+}
+
+// The template in text (a custom template's JSON) into t, which starts
+// as none; what is wrong with it, or "" when nothing is.
+fn parse(a: Allocator, text: []u8, inout t: Template) str {
+    if (!json.only(text, "kvm_capabilities cpuid_modifiers msr_modifiers")) {
+        return "A CPU template takes kvm_capabilities, cpuid_modifiers and msr_modifiers, each once (and no others on x86_64)."
+    }
+    const caps = (json.items(a, text, "kvm_capabilities") catch {
+        return "kvm_capabilities must be a list of strings."
+    }) orelse Buf(json.Span).empty
+    defer a.free(caps)
+    var i = 0
+    while (i < @len(caps)) {
+        const c = caps[i]
+        if (text[c.from] != '"' or c.to - c.from < 3) {
+            return "kvm_capabilities must be strings: a number, or ! and a number."
+        }
+        const inner = text[c.from + 1..c.to - 1]
+        if (inner[0] == '!') {
+            // Off the checks: this VMM makes none of its own.
+            if (number(inner[1..]) < 0) {
+                return "kvm_capabilities must be strings: a number, or ! and a number."
+            }
+        } else {
+            const n = number(inner)
+            if (n < 0) {
+                return "kvm_capabilities must be strings: a number, or ! and a number."
+            }
+            a.push(&t.caps, @as(u64, n))
+        }
+        i = i + 1
+    }
+    const leaves = (json.items(a, text, "cpuid_modifiers") catch {
+        return "cpuid_modifiers must be a list of objects."
+    }) orelse Buf(json.Span).empty
+    defer a.free(leaves)
+    i = 0
+    while (i < @len(leaves)) {
+        const bad = leaf_mod(a, text[leaves[i].from..leaves[i].to], &t)
+        if (@len(bad) > 0) {
+            return bad
+        }
+        i = i + 1
+    }
+    const msrs = (json.items(a, text, "msr_modifiers") catch {
+        return "msr_modifiers must be a list of objects."
+    }) orelse Buf(json.Span).empty
+    defer a.free(msrs)
+    i = 0
+    while (i < @len(msrs)) {
+        const m = text[msrs[i].from..msrs[i].to]
+        if (!json.only(m, "addr bitmap")) {
+            return "An MSR modifier takes addr and bitmap, each once."
+        }
+        const addr = hex_member(a, m, "addr")
+        if (addr < 0 or addr > 0xffffffff) {
+            return "An MSR modifier's addr must be a string holding a number below 2^32, as \"0x10a\"."
+        }
+        var bits = Bits{ .filter = 0, .value = 0 }
+        if (!bitmap_member(a, m, "bitmap", 64, &bits)) {
+            return "An MSR modifier's bitmap must be 0b and at most 64 of 0, 1 and x (_ between them allowed)."
+        }
+        a.push(&t.msrs, MsrMod{ .addr = @as(u64, addr), .bits = bits })
+        i = i + 1
+    }
+    return ""
+}
+
+// One of cpuid_modifiers: leaf, subleaf, flags and its registers'
+// modifiers, into t.
+fn leaf_mod(a: Allocator, m: []u8, inout t: Template) str {
+    if (!json.only(m, "leaf subleaf flags modifiers")) {
+        return "A CPUID modifier takes leaf, subleaf, flags and modifiers, each once."
+    }
+    const leaf = hex_member(a, m, "leaf")
+    const subleaf = hex_member(a, m, "subleaf")
+    if (leaf < 0 or leaf > 0xffffffff or subleaf < 0 or subleaf > 0xffffffff) {
+        return "A CPUID modifier's leaf and subleaf must be strings holding numbers below 2^32, as \"0x7\"."
+    }
+    const flags = (json.int(m, "flags") catch {
+        return "A CPUID modifier's flags must be an integer."
+    }) orelse 0
+    if (flags < 0 or flags > 0xffffffff) {
+        return "A CPUID modifier's flags must be from 0 to 2^32 - 1."
+    }
+    const regs = (json.items(a, m, "modifiers") catch {
+        return "A CPUID modifier's modifiers must be a list of objects."
+    }) orelse Buf(json.Span).empty
+    defer a.free(regs)
+    if (@len(regs) == 0) {
+        a.push(&t.cpuid, CpuidMod{ .leaf = @as(u64, leaf), .subleaf = @as(u64, subleaf), .flags = @as(u64, flags), .reg = -1, .bits = Bits{ .filter = 0, .value = 0 } })
+    }
+    var i = 0
+    while (i < @len(regs)) {
+        const r = m[regs[i].from..regs[i].to]
+        if (!json.only(r, "register bitmap")) {
+            return "A CPUID register modifier takes register and bitmap, each once."
+        }
+        const name = (json.string(a, r, "register") catch {
+            return "A CPUID register modifier's register must be eax, ebx, ecx or edx."
+        }) orelse a.concat("", "")
+        defer a.free(name)
+        var reg = -1
+        if (name == "eax") {
+            reg = 0
+        } else if (name == "ebx") {
+            reg = 1
+        } else if (name == "ecx") {
+            reg = 2
+        } else if (name == "edx") {
+            reg = 3
+        }
+        if (reg < 0) {
+            return "A CPUID register modifier's register must be eax, ebx, ecx or edx."
+        }
+        var bits = Bits{ .filter = 0, .value = 0 }
+        if (!bitmap_member(a, r, "bitmap", 32, &bits)) {
+            return "A CPUID register modifier's bitmap must be 0b and at most 32 of 0, 1 and x (_ between them allowed)."
+        }
+        a.push(&t.cpuid, CpuidMod{ .leaf = @as(u64, leaf), .subleaf = @as(u64, subleaf), .flags = @as(u64, flags), .reg = reg, .bits = bits })
+        i = i + 1
+    }
+    return ""
+}
+
+// The string member key as a number (0x and hex digits, or decimal); -1
+// when it is not one.
+fn hex_member(a: Allocator, m: []u8, key: str) i64 {
+    const s = (json.string(a, m, key) catch {
+        return -1
+    }) orelse a.concat("", "")
+    defer a.free(s)
+    return number(s[0..])
+}
+
+// s as a number: 0x and 1 to 8 hex digits, or 1 to 10 decimal ones; -1
+// for anything else.
+fn number(s: []u8) i64 {
+    var v = 0
+    if (@len(s) > 2 and s[0] == '0' and (s[1] == 'x' or s[1] == 'X')) {
+        if (@len(s) > 10) {
+            return -1
+        }
+        var i = 2
+        while (i < @len(s)) {
+            const c = s[i]
+            var d = -1
+            if (c >= '0' and c <= '9') {
+                d = @as(i64, c - '0')
+            } else if (c >= 'a' and c <= 'f') {
+                d = @as(i64, c - 'a') + 10
+            } else if (c >= 'A' and c <= 'F') {
+                d = @as(i64, c - 'A') + 10
+            }
+            if (d < 0) {
+                return -1
+            }
+            v = v * 16 + d
+            i = i + 1
+        }
+        return v
+    }
+    if (@len(s) == 0 or @len(s) > 10) {
+        return -1
+    }
+    var i = 0
+    while (i < @len(s)) {
+        if (s[i] < '0' or s[i] > '9') {
+            return -1
+        }
+        v = v * 10 + @as(i64, s[i] - '0')
+        i = i + 1
+    }
+    return v
+}
+
+// The string member key, a bitmap of at most width bits, into bits;
+// whether it is one.
+fn bitmap_member(a: Allocator, m: []u8, key: str, width: i64, inout bits: Bits) bool {
+    const s = (json.string(a, m, key) catch {
+        return false
+    }) orelse a.concat("", "")
+    defer a.free(s)
+    return bitmap(s[0..], width, &bits)
+}
+
+// 0b, then 0, 1 and x, most significant first, _ between them ignored;
+// fewer than width are the low bits, those above them x. Whether s is
+// one.
+fn bitmap(s: []u8, width: i64, inout bits: Bits) bool {
+    if (@len(s) < 3 or s[0] != '0' or s[1] != 'b') {
+        return false
+    }
+    var filter: u64 = 0
+    var value: u64 = 0
+    var n = 0
+    var i = 2
+    while (i < @len(s)) {
+        const c = s[i]
+        if (c != '_') {
+            if (c != '0' and c != '1' and c != 'x') {
+                return false
+            }
+            n = n + 1
+            if (n > width) {
+                return false
+            }
+            filter = filter << 1
+            value = value << 1
+            if (c != 'x') {
+                filter = filter | 1
+            }
+            if (c == '1') {
+                value = value | 1
+            }
+        }
+        i = i + 1
+    }
+    if (n == 0) {
+        return false
+    }
+    bits = Bits{ .filter = filter, .value = value }
+    return true
+}
+
+// t's CPUID modifiers onto cpuid (struct kvm_cpuid2: nent, padding, the
+// entries), each entry found by leaf and subleaf, its flags set to the
+// modifier's; the index of the first modifier whose entry is not there,
+// or -1.
+fn apply_cpuid(inout cpuid: Buf(u8), t: Template) i64 {
+    const total = @as(i64, kvm.le(cpuid[0..], 0, 4))
+    var m = 0
+    while (m < @len(t.cpuid)) {
+        const x = t.cpuid[m]
+        var found = false
+        var i = 0
+        while (i < total and 8 + (i + 1) * kvm.CPUID_ENTRY_SIZE <= @len(cpuid)) {
+            const e = 8 + i * kvm.CPUID_ENTRY_SIZE
+            if (kvm.le(cpuid[0..], e, 4) == x.leaf and kvm.le(cpuid[0..], e + 4, 4) == x.subleaf) {
+                found = true
+                kvm.put_le(&cpuid[0..], e + 8, 4, x.flags)
+                if (x.reg >= 0) {
+                    // eax, ebx, ecx, edx at 12, 16, 20, 24.
+                    const at = e + 12 + 4 * x.reg
+                    const v = x.bits.apply(kvm.le(cpuid[0..], at, 4)) & 0xffffffff
+                    kvm.put_le(&cpuid[0..], at, 4, v)
+                }
+            }
+            i = i + 1
+        }
+        if (!found) {
+            return m
+        }
+        m = m + 1
+    }
+    return -1
+}
+
+// t's MSR modifiers onto vcpu's MSRs, as KVM has them: error.MsrNotSupported
+// for one KVM does not have.
+fn apply_msrs(a: Allocator, vcpu: kvm.Vcpu, t: Template) !void {
+    if (@len(t.msrs) == 0) {
+        return
+    }
+    var want = Buf(u64).empty
+    defer a.free(want)
+    var i = 0
+    while (i < @len(t.msrs)) {
+        a.push(&want, t.msrs[i].addr)
+        i = i + 1
+    }
+    const have = try vcpu.get_msrs(a, want)
+    defer a.free(have)
+    var pairs = Buf(u8).empty
+    defer a.free(pairs)
+    i = 0
+    while (i < @len(t.msrs)) {
+        const x = t.msrs[i]
+        var found = false
+        var k = 0
+        while (k + 1 < @len(have)) {
+            if (have[k] == x.addr) {
+                found = true
+                append_u64(a, &pairs, x.addr)
+                append_u64(a, &pairs, x.bits.apply(have[k + 1]))
+            }
+            k = k + 2
+        }
+        if (!found) {
+            return error.MsrNotSupported
+        }
+        i = i + 1
+    }
+    try vcpu.set_msrs(a, pairs[0..])
+}
+
+// v as 0x and hex digits, for the log.
+fn hex(a: Allocator, v: u64) Buf(u8) {
+    const digits = "0123456789abcdef"
+    var out = a.concat("0x", "")
+    var shift: u64 = 60
+    var started = false
+    while (true) {
+        const d = (v >> shift) & 0xf
+        if (d != 0 or started or shift == 0) {
+            a.push(&out, digits[@as(i64, d)])
+            started = true
+        }
+        if (shift == 0) {
+            break
+        }
+        shift = shift - 4
+    }
+    return out
+}
+
+fn append_u64(a: Allocator, inout b: Buf(u8), v: u64) void {
+    var i: u64 = 0
+    while (i < 8) {
+        a.push(&b, @as(u8, (v >> (i * 8)) & 0xff))
+        i = i + 1
+    }
+}
+
+// Whether leaf 0 of cpuid names Intel: "GenuineIntel" in EBX, EDX and
+// ECX, in that order.
+fn intel(cpuid: Buf(u8)) bool {
+    const e = entry_at(cpuid, 0, 0)
+    return e >= 0 and kvm.le(cpuid[0..], e + 16, 4) == 0x756e6547 and kvm.le(cpuid[0..], e + 24, 4) == 0x49656e69 and kvm.le(cpuid[0..], e + 20, 4) == 0x6c65746e
+}
+
+// The host's family and model from leaf 1's EAX (the extended fields
+// added as Intel says), as family * 256 + model; -1 without a leaf 1.
+fn family_model(cpuid: Buf(u8)) i64 {
+    const e = entry_at(cpuid, 1, 0)
+    if (e < 0) {
+        return -1
+    }
+    const eax = kvm.le(cpuid[0..], e + 12, 4)
+    var family = (eax >> 8) & 0xf
+    var model = (eax >> 4) & 0xf
+    if (family == 0xf) {
+        family = family + ((eax >> 20) & 0xff)
+    }
+    if (family == 6 or family == 0xf) {
+        model = model | ((eax >> 12) & 0xf0)
+    }
+    return @as(i64, family * 256 + model)
+}
+
+// Whether Firecracker has qualified its static templates on the host's
+// model: Skylake and Cascade Lake servers (family 6, model 0x55) and Ice
+// Lake ones (0x6a).
+fn qualified(cpuid: Buf(u8)) bool {
+    const fm = family_model(cpuid)
+    return fm == 6 * 256 + 0x55 or fm == 6 * 256 + 0x6a
+}
+
+// The entry for leaf and subleaf in cpuid, as an offset; -1 for none.
+fn entry_at(cpuid: Buf(u8), leaf: u64, subleaf: u64) i64 {
+    const total = @as(i64, kvm.le(cpuid[0..], 0, 4))
+    var i = 0
+    while (i < total and 8 + (i + 1) * kvm.CPUID_ENTRY_SIZE <= @len(cpuid)) {
+        const e = 8 + i * kvm.CPUID_ENTRY_SIZE
+        if (kvm.le(cpuid[0..], e, 4) == leaf and kvm.le(cpuid[0..], e + 4, 4) == subleaf) {
+            return e
+        }
+        i = i + 1
+    }
+    return -1
+}

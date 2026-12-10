@@ -12,7 +12,10 @@
 //                                      tx_rate_limiter (running)
 //     PUT /machine-config              vcpu_count (1 to 32), mem_size_mib,
 //                                      track_dirty_pages, huge_pages (None,
-//                                      2M)
+//                                      2M), cpu_template (None, T2, C3)
+//     PUT /cpu-config                  a custom CPU template:
+//                                      kvm_capabilities, cpuid_modifiers,
+//                                      msr_modifiers
 //     PUT /actions                     action_type: InstanceStart,
 //                                      SendCtrlAltDel, FlushMetrics
 //     PUT /logger                      log_path, level, show_level
@@ -51,6 +54,7 @@ const snapshot = @import("snapshot.egg")
 const virtio = @import("virtio.egg")
 const balloon = @import("balloon.egg")
 const entropy = @import("entropy.egg")
+const cputemplate = @import("cputemplate.egg")
 const limiter = @import("limiter.egg")
 const mmds = @import("mmds.egg")
 const log = @import("log.egg")
@@ -137,6 +141,11 @@ const Config = owned struct {
     snap_diff: bool
     // Guest memory in huge pages of 2 MiB (huge_pages "2M").
     huge_pages: bool
+    // The CPU template, as its JSON (cputemplate.egg): the last of PUT
+    // /cpu-config's and PUT /machine-config's cpu_template; and the
+    // latter's name ("T2", "C3"), empty for the former or none.
+    cpu_template: Buf(u8)
+    cpu_template_name: Buf(u8)
     // A vsock device (PUT /vsock): the guest's CID and the host's socket;
     // none while the path is empty.
     vsock_cid: u64
@@ -184,13 +193,15 @@ const Config = owned struct {
     mmds_store: Buf(u8)
 
     fn init() Config {
-        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .huge_pages = false, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .has_entropy = false, .entropy_rates = limiter.no_rates(), .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
+        return Config{ .kernel = Buf(u8).empty, .initrd = Buf(u8).empty, .boot_args = Buf(u8).empty, .has_args = false, .drives = Buf(Drive).empty, .ifaces = Buf(Iface).empty, .vcpus = 1, .mem_mib = DEFAULT_MEM_MIB, .started = false, .ctrl_alt_del = false, .paused = false, .want = 0, .snap_state = Buf(u8).empty, .snap_mem = Buf(u8).empty, .restoring = false, .track_dirty = false, .huge_pages = false, .cpu_template = Buf(u8).empty, .cpu_template_name = Buf(u8).empty, .snap_diff = false, .vsock_cid = 0, .vsock_path = Buf(u8).empty, .has_balloon = false, .balloon_mib = 0, .balloon_deflate = false, .balloon_interval = 0, .balloon_link = Buf(balloon.Link).empty, .balloon_irq = 0, .balloon_kick = false, .has_entropy = false, .entropy_rates = limiter.no_rates(), .rates_target = 0, .rates_index = 0, .rates_set_rx = false, .rates_rx = limiter.no_rates(), .rates_set_tx = false, .rates_tx = limiter.no_rates(), .log_path = Buf(u8).empty, .log = log.default(), .log_now = false, .log_want_path = Buf(u8).empty, .log_want = log.default(), .metrics_path = Buf(u8).empty, .mmds_v2 = false, .mmds_ip = mmds.DEFAULT_IP, .mmds_store = Buf(u8).empty }
     }
 
     fn deinit(sink self: Config, a: Allocator) void {
         a.free(self.kernel)
         a.free(self.initrd)
         a.free(self.boot_args)
+        a.free(self.cpu_template)
+        a.free(self.cpu_template_name)
         // a.free frees what each element holds too: the ids, paths and
         // TAP names.
         a.free(self.drives)
@@ -639,6 +650,13 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
         } else {
             a.append_str(&body, "false")
         }
+        a.append_str(&body, ", \"cpu_template\": \"")
+        if (@len(cfg.cpu_template_name) > 0) {
+            a.append_str(&body, cfg.cpu_template_name[0..])
+        } else {
+            a.append_str(&body, "None")
+        }
+        a.append_str(&body, "\"")
         // A snapshot loaded is in ordinary pages (kvm.Vm.add_memory_from_file).
         if (cfg.huge_pages and !cfg.restoring) {
             a.append_str(&body, ", \"huge_pages\": \"2M\"}")
@@ -683,7 +701,7 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     if (m != "PUT") {
         return unknown(a, req)
     }
-    const known = p == "/boot-source" or p == "/machine-config" or p == "/actions" or p == "/vsock" or p == "/entropy" or under(p, "/drives/") or under(p, "/network-interfaces/")
+    const known = p == "/boot-source" or p == "/machine-config" or p == "/actions" or p == "/vsock" or p == "/entropy" or p == "/cpu-config" or under(p, "/drives/") or under(p, "/network-interfaces/")
     if (!known) {
         return unknown(a, req)
     }
@@ -710,6 +728,9 @@ fn handle(a: Allocator, inout cfg: Config, req: Request) Reply {
     }
     if (p == "/entropy") {
         return entropy_device(a, &cfg, req.body)
+    }
+    if (p == "/cpu-config") {
+        return cpu_config(a, &cfg, req.body)
     }
     return interface(a, &cfg, p[@len("/network-interfaces/")..], req.body)
 }
@@ -790,6 +811,17 @@ fn machine_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "huge_pages must be \"None\" or \"2M\".")
     }
     const huge = pages == "2M"
+    // A static CPU template, replacing the CPU template there is; left out,
+    // that one stays.
+    const n = (json.string(a, body, "cpu_template") catch {
+        return fault(a, "cpu_template must be \"None\", \"T2\" or \"C3\".")
+    }) orelse a.concat("", "")
+    defer a.free(n)
+    // Given, it must name one: only leaving it out keeps the template.
+    const given = json.has(body, "cpu_template")
+    if (given and n != "None" and @len(cputemplate.static_json(n[0..])) == 0) {
+        return fault(a, "cpu_template must be \"None\", \"T2\" or \"C3\" (T2S, T2CL and T2A are not here; a custom template goes to PUT /cpu-config).")
+    }
     if (huge and mem % 2 != 0) {
         return fault(a, "With huge_pages \"2M\", mem_size_mib must be a whole number of 2 MiB pages: an even number.")
     }
@@ -797,6 +829,13 @@ fn machine_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
     cfg.mem_mib = mem
     cfg.track_dirty = track
     cfg.huge_pages = huge
+    if (n == "None") {
+        set(a, &cfg.cpu_template, "")
+        set(a, &cfg.cpu_template_name, "")
+    } else if (given) {
+        set(a, &cfg.cpu_template, cputemplate.static_json(n[0..]))
+        set(a, &cfg.cpu_template_name, n[0..])
+    }
     return done()
 }
 
@@ -1427,6 +1466,11 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
     if (cfg.started) {
         return fault(a, "The microVM is already running.")
     }
+    // The guest's CPU is the snapshot's (its CPUID and MSRs, restored):
+    // a CPU template would not be applied, so it is refused, not ignored.
+    if (@len(cfg.cpu_template) > 0) {
+        return fault(a, "A snapshot keeps the CPU its guest had, so a CPU template does not apply to it: set cpu_template to \"None\" in PUT /machine-config, or leave out PUT /cpu-config, before loading one.")
+    }
     const state_path = (json.string(a, body, "snapshot_path") catch {
         return fault(a, "snapshot_path must be a string.")
     }) orelse {
@@ -1548,6 +1592,20 @@ fn vsock_device(a: Allocator, inout cfg: Config, body: []u8) Reply {
     }
     cfg.vsock_cid = @as(u64, cid)
     set(a, &cfg.vsock_path, path)
+    return done()
+}
+
+// PUT /cpu-config: a custom CPU template (cputemplate.egg), checked here
+// and applied as the microVM starts, replacing the CPU template there is.
+fn cpu_config(a: Allocator, inout cfg: Config, body: []u8) Reply {
+    var t = cputemplate.Template.none()
+    defer t.deinit(a)
+    const bad = cputemplate.parse(a, body, &t)
+    if (@len(bad) > 0) {
+        return fault(a, bad)
+    }
+    set(a, &cfg.cpu_template, body)
+    set(a, &cfg.cpu_template_name, "")
     return done()
 }
 
