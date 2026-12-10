@@ -234,9 +234,11 @@ PUT /snapshot/load -> 400 {"fault_message": "huge_pages \"2M\" on a load needs t
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "huge_pages must be \"None\" or \"2M\"."}
   (0 bytes wait for more)
-PUT /snapshot/load -> 400 {"fault_message": "backend_path is not a Unix socket: the page fault handler must be listening there before the load."}
-  (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "The memory file (mem_file_path, or a File mem_backend's backend_path) is not the snapshot's memory: its size differs, or it cannot be read."}
+  (0 bytes wait for more)
+PUT /balloon -> 204 
+  (0 bytes wait for more)
+PUT /snapshot/load -> 400 {"fault_message": "The balloon does not work with huge_pages: load with huge_pages \"None\", or without the balloon."}
   (0 bytes wait for more)
 PUT /snapshot/load -> 400 {"fault_message": "The snapshot had a balloon device and none is configured, or the reverse."}
   (0 bytes wait for more)

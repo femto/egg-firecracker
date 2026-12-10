@@ -393,8 +393,7 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     try state_file(a, threads, st, 1)
     one(io, a, &withv, "PUT", "/snapshot/load", load)
     // The memory's source: mem_file_path or mem_backend, one of them;
-    // backend_type File or Uffd; huge_pages 2M only with Uffd; Uffd's
-    // backend_path a socket, which here it is not.
+    // backend_type File or Uffd; huge_pages 2M only with Uffd.
     const sp = "\"snapshot_path\": \"/tmp/egg-firecracker-api-test.state\""
     var mb = api.Config.init()
     defer mb.deinit(a)
@@ -433,16 +432,22 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     a.append_str(&lb, sp)
     a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"Uffd\", \"backend_path\": \"/tmp\"}, \"huge_pages\": \"1G\"}")
     one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
-    a.resize(&lb, 0, 0)
-    a.append_str(&lb, "{")
-    a.append_str(&lb, sp)
-    a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"Uffd\", \"backend_path\": \"/tmp\"}, \"huge_pages\": \"2M\"}")
-    one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    // (A Uffd backend_path that is not a socket is refused on Linux; on
+    // another system, Uffd is: one message would not serve both.)
     a.resize(&lb, 0, 0)
     a.append_str(&lb, "{")
     a.append_str(&lb, sp)
     a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"File\", \"backend_path\": \"/no/such/mem\"}}")
     one(io, a, &mb, "PUT", "/snapshot/load", lb[0..])
+    // Uffd and 2M with a balloon configured: refused, as at the start.
+    var bl2 = api.Config.init()
+    defer bl2.deinit(a)
+    one(io, a, &bl2, "PUT", "/balloon", "{\"amount_mib\": 0, \"deflate_on_oom\": false}")
+    a.resize(&lb, 0, 0)
+    a.append_str(&lb, "{")
+    a.append_str(&lb, sp)
+    a.append_str(&lb, ", \"mem_backend\": {\"backend_type\": \"Uffd\", \"backend_path\": \"/tmp\"}, \"huge_pages\": \"2M\"}")
+    one(io, a, &bl2, "PUT", "/snapshot/load", lb[0..])
     // A balloon in the snapshot (deflate_on_oom, no statistics): none
     // configured; one without deflate_on_oom; one asking more than the
     // snapshot's 512 MiB; one alike, refused only for the memory file.

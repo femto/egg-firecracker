@@ -1619,6 +1619,9 @@ fn snapshot_load(a: Allocator, inout cfg: Config, body: []u8) Reply {
         return fault(a, "huge_pages \"2M\" needs a whole number of 2 MiB pages, and the snapshot's memory is not one.")
     }
     if (use_uffd) {
+        if (!kvm.on_linux(a)) {
+            return fault(a, "The Uffd memory backend needs Linux: userfaultfd is Linux's.")
+        }
         if (!kvm.is_socket(a, a.leak(mem_path))) {
             return fault(a, "backend_path is not a Unix socket: the page fault handler must be listening there before the load.")
         }

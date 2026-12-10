@@ -888,7 +888,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     const start = time.monotonic()
     var mem = guest_memory(a, vm, mem_size, snap, snap_mem, huge, from_uffd) catch |e| {
         if (e == error.UffdNotAllowed and rep.lg.on(log.ERROR)) {
-            io.eprint(rep.lg.tag(log.ERROR), "[vmm] userfaultfd is not this user's to use: let it at /dev/userfaultfd (sudo setfacl -m u:$USER:rw /dev/userfaultfd), or set vm.unprivileged_userfaultfd = 1")
+            io.eprint(rep.lg.tag(log.ERROR), "[vmm] userfaultfd is not this user's to use: let it at /dev/userfaultfd (sudo setfacl -m u:$USER:rw /dev/userfaultfd), set vm.unprivileged_userfaultfd = 1, or run it with CAP_SYS_PTRACE")
         } else if (e == error.UffdHandlerUnreachable and rep.lg.on(log.ERROR)) {
             io.eprint(rep.lg.tag(log.ERROR), "[vmm] no page fault handler answers at ", snap_mem)
         }

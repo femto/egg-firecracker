@@ -6,7 +6,9 @@
 // range the balloon gives back is unregistered, so that the guest finds
 // it zero. It ends when the VMM does (a pidfd of the VMM's, from the
 // socket's peer: the VMM closes the socket once it has sent the
-// descriptor), saying how many faults it served.
+// descriptor), saying how many faults it served. A fault it cannot serve
+// kills the VMM (through the pidfd), whose faulting thread would otherwise
+// wait for ever, and ends it with an error.
 //
 //     eggc build tools/uffd_handler.egg --pkg firecracker=src -o build/uffd_handler
 //     build/uffd_handler SOCKET MEM_FILE &
@@ -53,22 +55,42 @@ fn main(io: Io, a: Allocator, args: Args) !void {
     defer a.free(maps)
     if (@len(maps) == 0) {
         io.eprint("[uffd] the VMM's layout is not one: ", text[0..])
+        give_up(io, vmm)
         return error.BadLayout
     }
     var i = 0
     while (i < @len(maps)) {
         if (maps[i].offset + maps[i].size > @as(u64, size)) {
             io.eprint("[uffd] a region runs past the memory file's end")
+            give_up(io, vmm)
             return error.BadLayout
         }
         io.eprint("[uffd] region at ", maps[i].base, ": ", maps[i].size / 1048576, " MiB in pages of ", maps[i].page, " bytes")
         i = i + 1
     }
     const served = serve(io, a, fd, vmm, maps, @as(u64, @intFromPtr(mem)))
+    if (served.failed) {
+        give_up(io, vmm)
+        return error.FaultNotServed
+    }
     io.eprint("[uffd] the VMM is gone: served ", served.faults, " faults (", served.bytes / 1048576, " MiB), ", served.removes, " ranges removed")
 }
 
+// The handler stops short of serving the VMM's memory: whoever faults
+// would wait for ever, so the VMM is ended instead, as Firecracker's docs
+// ask of a handler.
+fn give_up(io: Io, vmm: i32) void {
+    if (uffd.kill(vmm)) {
+        io.eprint("[uffd] the VMM's memory cannot be served: the VMM is killed")
+    } else {
+        io.eprint("[uffd] the VMM's memory cannot be served, and the VMM cannot be killed from here: it will wait for its pages")
+    }
+}
+
 const Served = struct {
+    // A fault it could not serve: outside guest memory, or a copy that
+    // failed other than for a remove event waiting.
+    failed: bool
     faults: i64
     bytes: u64
     removes: i64
@@ -78,7 +100,7 @@ const Served = struct {
 // file at mem; one copy that must wait for a remove event (EAGAIN) tried
 // again once the events waiting are read, as Firecracker's handler does.
 fn serve(io: Io, a: Allocator, fd: i32, vmm: i32, maps: Buf(uffd.Mapping), mem: u64) Served {
-    var s = Served{ .faults = 0, .bytes = 0, .removes = 0 }
+    var s = Served{ .failed = false, .faults = 0, .bytes = 0, .removes = 0 }
     // struct pollfd for each: fd, events, revents.
     var fds = a.alloc(16, @as(u8, 0))
     defer a.free(fds)
@@ -128,6 +150,9 @@ fn serve(io: Io, a: Allocator, fd: i32, vmm: i32, maps: Buf(uffd.Mapping), mem: 
             const m = find(maps, addr)
             if (m < 0) {
                 io.eprint("[uffd] a fault outside guest memory, at ", addr)
+                s.failed = true
+                a.free(left)
+                return s
             } else {
                 const map = maps[m]
                 const dst = addr & ~(map.page - 1)
@@ -137,6 +162,9 @@ fn serve(io: Io, a: Allocator, fd: i32, vmm: i32, maps: Buf(uffd.Mapping), mem: 
                     a.push(&left, addr)
                 } else if (r == uffd.FAILED) {
                     io.eprint("[uffd] UFFDIO_COPY failed at ", dst)
+                    s.failed = true
+                    a.free(left)
+                    return s
                 } else {
                     s.faults = s.faults + 1
                     s.bytes = s.bytes + map.page

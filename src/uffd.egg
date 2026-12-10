@@ -33,6 +33,8 @@ const SYS_SENDMSG = 46
 const SYS_RECVMSG = 47
 const SYS_GETSOCKOPT = 55
 const SYS_PIDFD_OPEN = 434
+const SYS_PIDFD_SEND_SIGNAL = 424
+const SIGKILL = 9
 const SO_PEERCRED = 17
 // struct uffd_msg's event, and its size.
 const EVENT_PAGEFAULT: u64 = 0x12
@@ -211,6 +213,17 @@ fn peer_pidfd(a: Allocator, sock: i32) i32 {
         return -1
     }
     return @as(i32, fd)
+}
+
+// The VMM killed through its pidfd (pidfd_send_signal, SIGKILL): what a
+// handler that cannot serve a fault does, as Firecracker's docs ask, since
+// whoever faulted would otherwise wait for the page for ever. Whether it
+// was.
+fn kill(pidfd: i32) bool {
+    if (pidfd < 0) {
+        return false
+    }
+    return kvm.syscall(SYS_PIDFD_SEND_SIGNAL, @as(i64, pidfd), SIGKILL, 0, 0, 0) == 0
 }
 
 // One region of the layout, as the handler reads it.

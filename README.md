@@ -201,12 +201,15 @@ back makes a remove event for the handler. With `huge_pages: "2M"` the
 memory is in huge pages, filled 2 MiB at a time (not with a balloon); a
 memory file cannot be. The user needs `/dev/userfaultfd` (`setfacl -m
 u:$USER:rw /dev/userfaultfd`, as Firecracker's docs have it) or
-`vm.unprivileged_userfaultfd = 1`, and the jailer makes
+`vm.unprivileged_userfaultfd = 1` (or `CAP_SYS_PTRACE`, for the system
+call), and the jailer makes
 `/dev/userfaultfd` in the jail when the host has one.
 `tools/uffd_handler.egg SOCKET MEM_FILE` is a handler, as Firecracker's
 example `on_demand_handler` is: each page from the memory file as it is
 first touched, a page whose copy must wait for a remove event tried
-again, a removed range unregistered so that the guest finds it zero; it
+again, a removed range unregistered so that the guest finds it zero, a
+fault it cannot serve ending the VMM (`SIGKILL` through its pidfd)
+rather than leaving it waiting for ever; it
 watches the VMM through a pidfd (the socket's peer), as the VMM closes
 the socket once it has sent the descriptor. On Omarchy, a snapshot of
 Ubuntu with 512 MiB is restored in 2 ms, the VMM then holding 2 MB; the
