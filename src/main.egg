@@ -36,6 +36,7 @@ const log = @import("log.egg")
 const metrics = @import("metrics.egg")
 const mmds = @import("mmds.egg")
 const seccomp = @import("seccomp.egg")
+const cputemplate = @import("cputemplate.egg")
 const virtq = @import("virtq.egg")
 const api = @import("api.egg")
 const i8042 = @import("i8042.egg")
@@ -43,7 +44,7 @@ const devices = @import("devices.egg")
 const snapshot = @import("snapshot.egg")
 
 const MEM_SIZE = 512 * 1024 * 1024
-const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
+const USAGE = "usage: firecracker VMLINUX [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--cpu-template T2|C3 | --cpu-config FILE] [--no-seccomp | --seccomp-log] [CMDLINE]\n       firecracker --api-sock PATH [--no-seccomp | --seccomp-log]"
 // Frames from the TAP device waiting for the guest's receive buffers.
 const RX_FRAMES = 256
 // Messages between the vsock device and its muxer, waiting at most: the
@@ -96,10 +97,14 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     var seccomp_set = false
     var rng = false
     var huge = false
+    // The last of --cpu-template and --cpu-config, as Firecracker takes
+    // the last of its two.
+    var tmpl_name = ""
+    var tmpl_path = ""
     var i = 2
     while (i < args.len()) {
         const arg = args.get(i)
-        if (arg == "--initrd" or arg == "--drive" or arg == "--ro-drive" or arg == "--tap" or arg == "--vsock" or arg == "--vcpus") {
+        if (arg == "--initrd" or arg == "--drive" or arg == "--ro-drive" or arg == "--tap" or arg == "--vsock" or arg == "--vcpus" or arg == "--cpu-template" or arg == "--cpu-config") {
             if (i + 1 == args.len()) {
                 io.eprint(USAGE)
                 return
@@ -115,6 +120,18 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
                     io.eprint("firecracker: --vsock takes a path of 1 to 96 bytes")
                     return
                 }
+            } else if (arg == "--cpu-template") {
+                tmpl_name = args.get(i + 1)
+                if (tmpl_name == "None") {
+                    tmpl_name = ""
+                } else if (@len(cputemplate.static_json(tmpl_name)) == 0) {
+                    io.eprint("firecracker: --cpu-template takes T2, C3 or None")
+                    return
+                }
+                tmpl_path = ""
+            } else if (arg == "--cpu-config") {
+                tmpl_path = args.get(i + 1)
+                tmpl_name = ""
             } else if (arg == "--vcpus") {
                 vcpus = count(args.get(i + 1))
                 if (vcpus < 1 or vcpus > MAX_VCPUS) {
@@ -169,7 +186,7 @@ fn main(io: Io, args: Args, files: Fs, a: Allocator, threads: Threads) void {
     // Kept for the whole run, as the arguments are.
     const full = a.leak(line)
     a.free(line)
-    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full, level, rng, huge) catch |e| {
+    from_args(io, files, a, threads, args.get(1), initrd, drives, read_only, taps, macs, vsock_path, vcpus, full, level, rng, huge, tmpl_name, tmpl_path) catch |e| {
         io.eprint("firecracker: ", @errorName(e))
     }
 }
@@ -377,7 +394,7 @@ fn pausable(ids: Buf(i64)) bool {
 // The guest booted from its kernel: loaded where its ELF says, its boot
 // data and ACPI tables written, and its vCPUs made, vCPU 0 at the kernel's
 // entry.
-fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), kernel: str, initrd: str, drives: i64, taps: i64, vsocks: i64, vcpus: i64, cmdline: str) !void {
+fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kvm.GuestMemory, inout cpus: Buf(kvm.Vcpu), kernel: str, initrd: str, drives: i64, taps: i64, vsocks: i64, vcpus: i64, cmdline: str, tmpl: cputemplate.Template) !void {
     const image = try kvm.read_file(a, kernel)
     defer a.free(image)
     const loaded = try boot.load_elf(mem, image[0..])
@@ -401,14 +418,23 @@ fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kv
     // The vCPUs: each with its APIC ID in its CPUID, as the MADT lists
     // them. vCPU 0, the bootstrap processor, starts at the kernel's entry;
     // the others wait, in KVM, for the kernel to start them (INIT, SIPI).
-    const cpuid = try k.supported_cpuid(a)
+    // The CPU template (cputemplate.egg) changes the CPUID KVM supports
+    // first; each vCPU's own entries are written over it.
+    var cpuid = try k.supported_cpuid(a)
     defer a.free(cpuid)
+    try apply_template(io, a, lg, k, &cpuid, tmpl)
     var id = 0
     while (id < vcpus) {
         const vcpu = try vm.create_vcpu(@as(u64, id))
         const own = kvm.cpuid_for(a, cpuid, @as(u64, id), @as(u64, vcpus))
         defer a.free(own)
         try vcpu.set_cpuid(own)
+        cputemplate.apply_msrs(a, vcpu, tmpl) catch |e| {
+            if (lg.on(log.ERROR)) {
+                io.eprint(lg.tag(log.ERROR), "[vmm] the CPU template changes an MSR KVM does not have, or KVM refused it")
+            }
+            return e
+        }
         if (id == 0) {
             var sregs = try vcpu.get_sregs(a)
             defer a.free(sregs)
@@ -437,6 +463,56 @@ fn boot_guest(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, vm: kvm.Vm, mem: kv
 // kvm.Vm.add_memory_from_file); for a boot, anonymous memory the kernel is
 // loaded into, in huge pages of 2 MiB when huge (kvm.Vm.add_huge_memory).
 // A snapshot's memory is the file's pages, huge or not before.
+// The CPU template onto cpuid, KVM's: a static one (T2, C3) only on an
+// Intel host, with a warning on a model Firecracker has not qualified it
+// on; the KVM capabilities it asks for, there; each CPUID entry it
+// changes, there.
+fn apply_template(io: Io, a: Allocator, lg: log.Log, k: kvm.Kvm, inout cpuid: Buf(u8), t: cputemplate.Template) !void {
+    if (t.empty() and @len(t.name) == 0) {
+        return
+    }
+    if (@len(t.name) > 0) {
+        if (!cputemplate.intel(cpuid)) {
+            if (lg.on(log.ERROR)) {
+                io.eprint(lg.tag(log.ERROR), "[vmm] the CPU template ", t.name, " is for Intel CPUs, and this host's is not one")
+            }
+            return error.CpuVendorMismatched
+        }
+        if (!cputemplate.qualified(cpuid) and lg.on(log.WARN)) {
+            const fm = cputemplate.family_model(cpuid)
+            io.eprint(lg.tag(log.WARN), "[vmm] Firecracker qualifies the CPU template ", t.name, " on Skylake, Cascade Lake and Ice Lake; this host is family ", fm / 256, ", model ", fm % 256)
+        }
+    }
+    var i = 0
+    while (i < @len(t.caps)) {
+        if (!k.has_cap(t.caps[i])) {
+            if (lg.on(log.ERROR)) {
+                io.eprint(lg.tag(log.ERROR), "[vmm] the CPU template asks for KVM capability ", t.caps[i], ", which this host's KVM has not")
+            }
+            return error.KvmCapabilityMissing
+        }
+        i = i + 1
+    }
+    const missing = cputemplate.apply_cpuid(&cpuid, t)
+    if (missing >= 0) {
+        if (lg.on(log.ERROR)) {
+            const leaf = cputemplate.hex(a, t.cpuid[missing].leaf)
+            defer a.free(leaf)
+            const sub = cputemplate.hex(a, t.cpuid[missing].subleaf)
+            defer a.free(sub)
+            io.eprint(lg.tag(log.ERROR), "[vmm] the CPU template changes CPUID leaf ", leaf, ", subleaf ", sub, ", which KVM does not have")
+        }
+        return error.CpuidFeatureNotSupported
+    }
+    if (lg.on(log.INFO)) {
+        if (@len(t.name) > 0) {
+            io.eprint(lg.tag(log.INFO), "[vmm] CPU template ", t.name)
+        } else {
+            io.eprint(lg.tag(log.INFO), "[vmm] custom CPU template: ", @len(t.cpuid), " CPUID and ", @len(t.msrs), " MSR modifiers")
+        }
+    }
+}
+
 fn guest_memory(a: Allocator, vm: kvm.Vm, size: i64, snap: Buf(u8), snap_mem: str, huge: bool) !kvm.GuestMemory {
     if (@len(snap) > 0) {
         return vm.add_memory_from_file(a, 0, 0, size, snap_mem)
@@ -695,6 +771,11 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str, level:
     const cfg_resume = !cfg.paused
     const cfg_track = cfg.track_dirty
     const cfg_huge = cfg.huge_pages
+    // The CPU template, checked as PUT (cpu-config, machine-config).
+    var tmpl = cputemplate.Template.none()
+    defer tmpl.deinit(a)
+    _ = cputemplate.parse(a, cfg.cpu_template[0..], &tmpl)
+    tmpl.set_name(a.leak(cfg.cpu_template_name))
     const vsock_cid = cfg.vsock_cid
     const vsock_path = a.leak(cfg.vsock_path)
     const snap_state = a.leak(cfg.snap_state)
@@ -725,10 +806,10 @@ fn from_api(io: Io, files: Fs, a: Allocator, threads: Threads, path: str, level:
         snap_mem = snap_mem_path
     }
     defer a.free(snap)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, ecfg, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track, cfg_huge)
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock_cid, vsock_path, bcfg, blink, ecfg, lims, report, vcpus, mem_size, cmdline, snap, snap_mem, cfg_resume, cfg_track, cfg_huge, tmpl)
 }
 
-fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str, level: i64, rng: bool, huge: bool) !void {
+fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_path: str, vcpus: i64, cmdline: str, level: i64, rng: bool, huge: bool, tmpl_name: str, tmpl_path: str) !void {
     const k = try kvm.Kvm.init(a)
     const vm = try k.create_vm()
     try vm.create_irqchip(a)
@@ -753,7 +834,22 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
     defer lims.deinit(a)
     const report = Report.none(level)
     defer report.deinit(a)
-    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, ecfg, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false, huge)
+    // --cpu-template's static template, or --cpu-config's file.
+    var tmpl = cputemplate.Template.none()
+    defer tmpl.deinit(a)
+    if (@len(tmpl_name) > 0) {
+        _ = cputemplate.parse(a, cputemplate.static_json(tmpl_name), &tmpl)
+        tmpl.set_name(tmpl_name)
+    } else if (@len(tmpl_path) > 0) {
+        const text = try kvm.read_file(a, tmpl_path)
+        defer a.free(text)
+        const bad = cputemplate.parse(a, text[0..], &tmpl)
+        if (@len(bad) > 0) {
+            io.eprint("firecracker: ", tmpl_path, ": ", bad)
+            return error.BadCpuTemplate
+        }
+    }
+    try run(io, files, a, threads, k, vm, keys, kbd_on, cmds, answer, kernel, initrd, drives, read_only, taps, macs, vsock.DEFAULT_CID, vsock_path, off, unused, ecfg, lims, report, vcpus, MEM_SIZE, cmdline, none, "", true, false, huge, tmpl)
 }
 
 // keys: a SendCtrlAltDel from the API thread, for the i8042; kbd_on, kept
@@ -765,7 +861,7 @@ fn from_args(io: Io, files: Fs, a: Allocator, threads: Threads, kernel: str, ini
 // Then vsock, the balloon (bcfg, its state shared with the API thread
 // in blink) and the entropy device (ecfg). They take the slots in that
 // order (virtq.slot_base).
-fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, ecfg: EntropyCfg, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool, track_dirty: bool, huge: bool) !void {
+fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm, keys: Atomic, kbd_on: Atomic, cmds: Receiver(api.Command), replies: Sender(Buf(u8)), kernel: str, initrd: str, drives: Buf(str), read_only: Buf(bool), taps: Buf(str), macs: Buf(u64), vsock_cid: u64, vsock_path: str, bcfg: BalloonCfg, blink: balloon.Link, ecfg: EntropyCfg, lims: Limits, rep: Report, vcpus: i64, mem_size: i64, cmdline: str, snap: Buf(u8), snap_mem: str, resume: bool, track_dirty: bool, huge: bool, tmpl: cputemplate.Template) !void {
     const start = time.monotonic()
     var mem = guest_memory(a, vm, mem_size, snap, snap_mem, huge) catch |e| {
         if (e == error.TooFewHugePages and rep.lg.on(log.ERROR)) {
@@ -786,7 +882,7 @@ fn run(io: Io, files: Fs, a: Allocator, threads: Threads, k: kvm.Kvm, vm: kvm.Vm
     var cpus = Buf(kvm.Vcpu).empty
     defer a.free(cpus)
     if (@len(snap) == 0) {
-        try boot_guest(io, a, rep.lg, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path) + balloon_count(bcfg) + bool_count(ecfg.on), vcpus, cmdline)
+        try boot_guest(io, a, rep.lg, k, vm, mem, &cpus, kernel, initrd, @len(drives), @len(taps), vsock_count(vsock_path) + balloon_count(bcfg) + bool_count(ecfg.on), vcpus, cmdline, tmpl)
     } else {
         try restore_guest(io, a, rep.lg, vm, mem, &cpus, snap, snap_mem, vcpus, start)
     }

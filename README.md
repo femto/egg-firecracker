@@ -130,7 +130,7 @@ From the host, `ssh -i ubuntu-24.04.id_rsa root@172.16.0.2` logs in.
 With `--api-sock PATH`, the guest is configured and started through
 Firecracker's API on a Unix socket, as Firecracker is (`src/api.egg`):
 `PUT /boot-source`, `/drives/{id}`, `/network-interfaces/{id}`,
-`/machine-config`, `/vsock`, `/balloon`, `/entropy`, `/logger`, `/metrics`, `/mmds/config`, `/mmds` and `/actions` with `InstanceStart`, `SendCtrlAltDel` or `FlushMetrics`,
+`/machine-config`, `/cpu-config`, `/vsock`, `/balloon`, `/entropy`, `/logger`, `/metrics`, `/mmds/config`, `/mmds` and `/actions` with `InstanceStart`, `SendCtrlAltDel` or `FlushMetrics`,
 `PATCH /vm`, `/balloon`, `/balloon/statistics`, `/drives/{id}`,
 `/network-interfaces/{id}` and `/mmds`, `PUT /snapshot/create`,
 `PUT /snapshot/load`, and `GET /`, `/machine-config`, `/balloon` and
@@ -185,6 +185,27 @@ Firecracker's. Two things are left out: XSAVE
 is the fixed 4 KiB form, without the AMX state of hosts that have it, and
 a packet from the TAP device still waiting for room in the guest's
 receive buffers is lost, as if dropped on the wire.
+
+CPU templates change what the guest is told of its CPU, as Firecracker's
+do (`src/cputemplate.egg`), so that guests on hosts of several CPU models
+see one set of features, and a snapshot taken on one runs on another. A
+template is a list of bitmaps over CPUID registers (leaf, subleaf, `eax`
+to `edx`) and MSRs, each bit `0` (cleared), `1` (set) or `x` (left);
+`PUT /cpu-config` takes Firecracker's custom-template JSON
+(`kvm_capabilities`, `cpuid_modifiers`, `msr_modifiers`), and
+`cpu_template` in `PUT /machine-config` the static `T2` and `C3`, which
+are Firecracker's, as its own JSON for them, for Intel hosts; the last of
+the two is the one applied. The CPUID modifiers change the CPUID KVM
+supports before each vCPU's own entries (its APIC ID and topology) are
+written over it, a modifier for an entry KVM does not have stopping the
+start; the MSR modifiers change each vCPU's MSRs as KVM has them; a
+capability in `kvm_capabilities` must be one KVM has (`"!N"` takes one
+off this VMM's checks, of which it has none). Firecracker refuses `T2` and
+`C3` on a host other than a Skylake, Cascade Lake or Ice Lake; here that
+is a warning, and only a host that is not Intel is refused. On the
+command line, `--cpu-template T2|C3` or `--cpu-config FILE`. A snapshot
+keeps the CPUID and MSRs its guest had, whatever template there is when
+it is loaded.
 
 With `huge_pages: "2M"` in `PUT /machine-config` (`"None"`, the
 default, otherwise), or `--huge-pages` on the command line, the guest's
@@ -488,7 +509,7 @@ compiler. Nested virtualization works, e.g. a Linux VM in VMware Fusion with
 eggc build --release src/main.egg -o build/firecracker
 CC=tools/cc-static.sh eggc build --release src/main.egg -o build/firecracker   # for the jailer
 eggc build --release src/jailer.egg -o build/jailer
-./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--no-seccomp | --seccomp-log] [CMDLINE]
+./build/firecracker vmlinux [--initrd FILE] [--drive FILE | --ro-drive FILE]... [--tap NAME]... [--vsock PATH] [--vcpus N] [--entropy] [--huge-pages] [--cpu-template T2|C3 | --cpu-config FILE] [--no-seccomp | --seccomp-log] [CMDLINE]
 ./build/firecracker --api-sock PATH [--no-seccomp | --seccomp-log]
 tools/mkinitramfs.sh build/initramfs.cpio   # a busybox initramfs for --initrd
 eggc run test/real_mode.egg --pkg firecracker=src
@@ -497,7 +518,7 @@ eggc run test/real_mode.egg --pkg firecracker=src
 `test/console.egg`, `test/initrd.egg`, `test/serial.egg`,
 `test/virtio_blk.egg`, `test/virtio_net.egg`, `test/acpi.egg`,
 `test/json.egg`, `test/i8042.egg`, `test/cpuid.egg`, `test/snapshot.egg`,
-`test/vsock.egg`, `test/balloon.egg`, `test/entropy.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/jail.egg`, `test/seccomp.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
+`test/vsock.egg`, `test/balloon.egg`, `test/entropy.egg`, `test/cputemplate.egg`, `test/limiter.egg`, `test/metrics.egg`, `test/mmds.egg`, `test/jail.egg`, `test/seccomp.egg`, `test/diff.egg` and `test/api.egg` need no KVM (`test/diff.egg` needs Linux, for its holes) (the API test makes a round
 trip over a real Unix socket): the virtio tests drive the devices as Linux's drivers do, on a buffer
 as guest memory, with a temporary file as the disk and a pipe as the TAP
 device; the balloon test holds the API's side of the device's state; the entropy test drives the device as Linux's virtio_rng does; the vsock test plays the muxer over the device's channels; the seccomp test runs the filter's program as the kernel would; and the ACPI test follows the tables from the RSDP.

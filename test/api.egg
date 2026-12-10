@@ -256,6 +256,30 @@ fn main(io: Io, a: Allocator, threads: Threads) !void {
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 33, \"mem_size_mib\": 1024}")
     one(io, a, &cfg, "PUT", "/machine-config", "{\"vcpu_count\": 4, \"mem_size_mib\": 1024}")
     one(io, a, &cfg, "GET", "/machine-config", "")
+    // CPU templates: T2 and C3 by name; others refused; a custom one at
+    // /cpu-config, checked, and the last of the two kept; a machine-config
+    // without cpu_template leaves the template; None clears it; refused
+    // once running.
+    var ct = api.Config.init()
+    defer ct.deinit(a)
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"cpu_template\": \"T2\"}")
+    io.print("T2: ", @len(ct.cpu_template) > 0, " ", ct.cpu_template_name)
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"cpu_template\": \"T2S\"}")
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 1, \"mem_size_mib\": 128, \"cpu_template\": 2}")
+    one(io, a, &ct, "PUT", "/cpu-config", "{\"cpuid_modifiers\": [{\"leaf\": \"0x7\", \"subleaf\": \"0x0\", \"flags\": 1, \"modifiers\": [{\"register\": \"ebx\", \"bitmap\": \"0bxxxxxxxxxxxxxxxxxxxxxxxxxx0xxxxx\"}]}]}")
+    io.print("custom after T2: name [", ct.cpu_template_name, "], ", @len(ct.cpu_template), " bytes")
+    one(io, a, &ct, "PUT", "/cpu-config", "{\"cpuid_modifiers\": [{\"leaf\": \"0x7\", \"subleaf\": \"0x0\", \"flags\": 1, \"modifiers\": [{\"register\": \"xmm0\", \"bitmap\": \"0b0\"}]}]}")
+    one(io, a, &ct, "PUT", "/cpu-config", "{\"vcpu_features\": []}")
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256}")
+    one(io, a, &ct, "GET", "/machine-config", "")
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"cpu_template\": \"C3\"}")
+    one(io, a, &ct, "GET", "/machine-config", "")
+    one(io, a, &ct, "PUT", "/machine-config", "{\"vcpu_count\": 2, \"mem_size_mib\": 256, \"cpu_template\": \"None\"}")
+    io.print("None: ", @len(ct.cpu_template), " bytes, name [", ct.cpu_template_name, "]")
+    one(io, a, &ct, "PUT", "/boot-source", "{\"kernel_image_path\": \"/k\"}")
+    one(io, a, &ct, "PUT", "/actions", "{\"action_type\": \"InstanceStart\"}")
+    one(io, a, &ct, "PUT", "/cpu-config", "{}")
+
     // Huge pages: "2M" or "None", 2M with an even number of MiB; a PUT
     // leaving it out goes back to None; with a balloon, refused at the
     // start.

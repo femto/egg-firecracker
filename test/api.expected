@@ -49,7 +49,38 @@ PUT /machine-config -> 400 {"fault_message": "vcpu_count must be from 1 to 32."}
   (0 bytes wait for more)
 PUT /machine-config -> 204 
   (0 bytes wait for more)
-GET /machine-config -> 200 {"vcpu_count": 4, "mem_size_mib": 1024, "smt": false, "track_dirty_pages": false, "huge_pages": "None"}
+GET /machine-config -> 200 {"vcpu_count": 4, "mem_size_mib": 1024, "smt": false, "track_dirty_pages": false, "cpu_template": "None", "huge_pages": "None"}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+T2: true T2
+PUT /machine-config -> 400 {"fault_message": "cpu_template must be \"None\", \"T2\" or \"C3\" (T2S, T2CL and T2A are not here; a custom template goes to PUT /cpu-config)."}
+  (0 bytes wait for more)
+PUT /machine-config -> 400 {"fault_message": "cpu_template must be \"None\", \"T2\" or \"C3\"."}
+  (0 bytes wait for more)
+PUT /cpu-config -> 204 
+  (0 bytes wait for more)
+custom after T2: name [], 152 bytes
+PUT /cpu-config -> 400 {"fault_message": "A CPUID register modifier's register must be eax, ebx, ecx or edx."}
+  (0 bytes wait for more)
+PUT /cpu-config -> 400 {"fault_message": "A CPU template takes kvm_capabilities, cpuid_modifiers and msr_modifiers, each once (and no others on x86_64)."}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "cpu_template": "None", "huge_pages": "None"}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "cpu_template": "C3", "huge_pages": "None"}
+  (0 bytes wait for more)
+PUT /machine-config -> 204 
+  (0 bytes wait for more)
+None: 0 bytes, name []
+PUT /boot-source -> 204 
+  (0 bytes wait for more)
+PUT /actions -> 204 
+  (0 bytes wait for more)
+PUT /cpu-config -> 400 {"fault_message": "The requested operation is not supported after starting the microVM."}
   (0 bytes wait for more)
 PUT /machine-config -> 400 {"fault_message": "With huge_pages \"2M\", mem_size_mib must be a whole number of 2 MiB pages: an even number."}
   (0 bytes wait for more)
@@ -61,7 +92,7 @@ PUT /machine-config -> 204
   (0 bytes wait for more)
 PUT /machine-config -> 204 
   (0 bytes wait for more)
-GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "huge_pages": "2M"}
+GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "cpu_template": "None", "huge_pages": "2M"}
   (0 bytes wait for more)
 PUT /boot-source -> 204 
   (0 bytes wait for more)
@@ -71,7 +102,7 @@ PUT /actions -> 400 {"fault_message": "The balloon does not work with huge_pages
   (0 bytes wait for more)
 PUT /machine-config -> 204 
   (0 bytes wait for more)
-GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "huge_pages": "None"}
+GET /machine-config -> 200 {"vcpu_count": 2, "mem_size_mib": 256, "smt": false, "track_dirty_pages": false, "cpu_template": "None", "huge_pages": "None"}
   (0 bytes wait for more)
 DELETE /drives/rootfs -> 400 {"fault_message": "Invalid request method and/or path: DELETE /drives/rootfs"}
   (0 bytes wait for more)
@@ -344,7 +375,7 @@ PUT /snapshot/create -> 400 {"fault_message": "snapshot_type must be Full or Dif
   (0 bytes wait for more)
 PUT /machine-config -> 204 
   (0 bytes wait for more)
-GET /machine-config -> 200 {"vcpu_count": 1, "mem_size_mib": 256, "smt": false, "track_dirty_pages": true, "huge_pages": "None"}
+GET /machine-config -> 200 {"vcpu_count": 1, "mem_size_mib": 256, "smt": false, "track_dirty_pages": true, "cpu_template": "None", "huge_pages": "None"}
   (0 bytes wait for more)
 PUT /snapshot/create -> 400 {"fault_message": "The microVM must be paused for a snapshot: PATCH /vm first."}
   (0 bytes wait for more)
